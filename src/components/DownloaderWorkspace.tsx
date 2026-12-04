@@ -1,10 +1,13 @@
 import {
+  ArrowUpDown,
   Check,
   CheckCircle2,
+  Clock,
   Download,
   Eye,
   FileArchive,
   FileSpreadsheet,
+  FileText,
   Film,
   FolderArchive,
   Heart,
@@ -12,6 +15,7 @@ import {
   Layers,
   Loader2,
   MessageCircle,
+  PlaySquare,
   Search,
   Sparkles,
   User,
@@ -25,21 +29,29 @@ import type {
   DownloadJobStatus,
   DownloadOptions,
   InspectJobStatus,
+  InspectTab,
   InstagramMediaItem,
   InstagramProfile,
+  PlatformType,
   ThemeId,
+  YouTubeFormat,
+  YouTubeQuality,
 } from '../types/instagram';
 import { CarouselLightbox } from './CarouselLightbox';
 import { SinglePostView } from './SinglePostView';
 import { ThemeControls } from './ThemeControls';
 
-export type SourceTab = 'posts' | 'reels' | 'stories' | 'highlights';
-export type TypeFilter = 'all' | 'photo' | 'video' | 'carousel';
+export type SourceTab = InspectTab;
+export type TypeFilter = 'all' | 'photo' | 'video' | 'carousel' | 'short';
+export type SortOrder = 'newest' | 'views';
 
 interface DownloaderWorkspaceProps {
   initialQuery?: string;
+  initialPlatform?: PlatformType;
   initialTab?: SourceTab;
   initialFilter?: TypeFilter;
+  initialYtFormat?: YouTubeFormat;
+  initialYtQuality?: YouTubeQuality;
   initialMetadataOnly?: boolean;
   initialIncludeCsv?: boolean;
   pageTitle?: string;
@@ -56,16 +68,44 @@ interface DownloaderWorkspaceProps {
   onModeToggle: () => void;
 }
 
-const FETCH_LIMITS = [25, 50, 100, 250, 500, 1000];
+const IG_LIMITS = [25, 50, 100, 250, 500, 1000];
+const YT_LIMITS = [15, 30, 50, 100, 250, 500];
+const YT_QUALITIES: Array<{ id: YouTubeQuality; label: string }> = [
+  { id: '2160p', label: '2160p 4K' },
+  { id: '1440p', label: '1440p' },
+  { id: '1080p', label: '1080p HD' },
+  { id: '720p', label: '720p' },
+  { id: '480p', label: '480p' },
+  { id: '360p', label: '360p' },
+];
+const YT_FORMATS: Array<{ id: YouTubeFormat; label: string }> = [
+  { id: 'mp4', label: 'MP4 Video' },
+  { id: 'mp3', label: 'MP3 Audio' },
+  { id: 'm4a', label: 'M4A Audio' },
+  { id: 'webm', label: 'WebM' },
+];
+
+function looksLikeYouTube(value: string): boolean {
+  const s = value.toLowerCase();
+  return s.includes('youtube.com') || s.includes('youtu.be');
+}
+
+function looksLikeInstagram(value: string): boolean {
+  const s = value.toLowerCase();
+  return s.includes('instagram.com') || s.includes('instagr.am');
+}
 
 export function DownloaderWorkspace({
   initialQuery = '',
+  initialPlatform = 'instagram',
   initialTab = 'posts',
   initialFilter = 'all',
+  initialYtFormat = 'mp4',
+  initialYtQuality = '1080p',
   initialMetadataOnly = false,
   initialIncludeCsv = false,
-  pageTitle = 'Instagram Bulk Downloader',
-  pageSubtitle = 'Paste any public @username, profile URL, or post/reel/story link. Select unlimited items and download in full original quality.',
+  pageTitle = 'Media Bulk Downloader',
+  pageSubtitle = 'Paste any Instagram or YouTube URL, channel, handle, or search topic.',
   prefetched = null,
   onClearPrefetched,
   activeJob,
@@ -77,20 +117,25 @@ export function DownloaderWorkspace({
   onThemeChange,
   onModeToggle,
 }: DownloaderWorkspaceProps) {
+  const [platform, setPlatform] = useState<PlatformType>(initialPlatform);
   const [query, setQuery] = useState(initialQuery);
-  const [fetchLimit, setFetchLimit] = useState<number>(50);
+  const [fetchLimit, setFetchLimit] = useState<number>(initialPlatform === 'youtube' ? 30 : 50);
   const [activeTab, setActiveTab] = useState<SourceTab>(initialTab);
   const [typeFilter, setTypeFilter] = useState<TypeFilter>(initialFilter);
+  const [sortOrder, setSortOrder] = useState<SortOrder>('newest');
 
   const [loading, setLoading] = useState(false);
   const [tabLoading, setTabLoading] = useState(false);
   const [inspectStatus, setInspectStatus] = useState<{ label: string; percent: number } | null>(null);
   const [error, setError] = useState('');
 
-  const [modeKind, setModeKind] = useState<'profile' | 'post'>('profile');
+  const [modeKind, setModeKind] = useState<'profile' | 'post' | 'channel' | 'video' | 'playlist'>(
+    initialPlatform === 'youtube' ? 'channel' : 'profile'
+  );
   const [profile, setProfile] = useState<InstagramProfile | null>(null);
   const [items, setItems] = useState<InstagramMediaItem[]>([]);
   const [hasMore, setHasMore] = useState(false);
+  const [lastSearchedQuery, setLastSearchedQuery] = useState('');
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [previewItem, setPreviewItem] = useState<InstagramMediaItem | null>(null);
@@ -98,6 +143,10 @@ export function DownloaderWorkspace({
 
   // Export options
   const [quality, setQuality] = useState<'original' | 'hd'>('original');
+  const [ytFormat, setYtFormat] = useState<YouTubeFormat>(initialYtFormat);
+  const [ytQuality, setYtQuality] = useState<YouTubeQuality>(initialYtQuality);
+  const [includeThumbnails, setIncludeThumbnails] = useState(true);
+  const [includeSubtitles, setIncludeSubtitles] = useState(false);
   const [organizeFolders, setOrganizeFolders] = useState(true);
   const [includeCaptions, setIncludeCaptions] = useState(true);
   const [includeMetadata, setIncludeMetadata] = useState(true);
@@ -124,20 +173,26 @@ export function DownloaderWorkspace({
 
   // Sync route-driven defaults when switching specialized tool routes
   useEffect(() => {
+    setPlatform(initialPlatform);
     setActiveTab(initialTab);
     setTypeFilter(initialFilter);
+    setYtFormat(initialYtFormat);
+    setYtQuality(initialYtQuality);
     setMetadataOnly(initialMetadataOnly);
     setIncludeCsv(initialIncludeCsv);
-  }, [initialTab, initialFilter, initialMetadataOnly, initialIncludeCsv]);
+    setFetchLimit(initialPlatform === 'youtube' ? 30 : 50);
+  }, [initialPlatform, initialTab, initialFilter, initialYtFormat, initialYtQuality, initialMetadataOnly, initialIncludeCsv]);
 
   // Apply prefetched handoff from Profile Picture page
   useEffect(() => {
     if (prefetched) {
       stopPolling();
+      setPlatform('instagram');
       setModeKind('profile');
       setProfile(prefetched.profile);
       setItems(prefetched.items);
       setQuery(`@${prefetched.profile.username}`);
+      setLastSearchedQuery(`@${prefetched.profile.username}`);
       setZipName(`${prefetched.profile.username}_instagram`);
       setSelectedIds(new Set());
       setHasMore(prefetched.profile.postsCount > prefetched.items.length);
@@ -147,6 +202,7 @@ export function DownloaderWorkspace({
 
   const startStreamingInspect = async (
     targetQuery: string,
+    targetPlatform: PlatformType,
     tabToUse: SourceTab,
     limitToUse: number,
     existingProf: InstagramProfile | null = null,
@@ -154,13 +210,18 @@ export function DownloaderWorkspace({
   ) => {
     const trimmed = targetQuery.trim();
     if (!trimmed) {
-      setError('Enter an Instagram @username, profile URL, or post/reel URL.');
+      setError(
+        targetPlatform === 'youtube'
+          ? 'Enter a YouTube video, Short, playlist, @channel URL, or search topic.'
+          : 'Enter an Instagram @username, profile URL, or post/reel URL.'
+      );
       return;
     }
 
     stopPolling();
     setError('');
     setFailedImages(new Set());
+    setLastSearchedQuery(trimmed);
     if (isTabSwitch) {
       setTabLoading(true);
     } else {
@@ -174,6 +235,7 @@ export function DownloaderWorkspace({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           query: trimmed,
+          platform: targetPlatform,
           tab: tabToUse,
           limit: limitToUse,
           existingProfile: existingProf,
@@ -186,31 +248,37 @@ export function DownloaderWorkspace({
 
       const job = startData as InspectJobStatus;
       activeInspectIdRef.current = job.jobId;
+      setPlatform(job.platform);
+      setActiveTab(job.tab);
+      setModeKind(job.kind);
       setInspectStatus({ label: job.stageLabel, percent: job.percent });
 
       const applyJobUpdate = (data: InspectJobStatus) => {
         if (activeInspectIdRef.current !== data.jobId) return;
 
+        setPlatform(data.platform);
+        setActiveTab(data.tab);
+        setModeKind(data.kind);
         setInspectStatus({ label: data.stageLabel, percent: data.percent });
 
-        if (data.kind === 'post') {
+        const isSingle = data.kind === 'post' || data.kind === 'video';
+        if (isSingle) {
           if (data.profile) setProfile(data.profile);
           if (data.items.length > 0) {
-            setModeKind('post');
             setItems(data.items);
             setSelectedIds(new Set(data.items.map((x) => x.id)));
-            setZipName(`${data.profile?.username || 'instagram'}_${data.items[0]?.shortcode || 'post'}`);
+            setZipName(`${data.profile?.username || data.platform}_${data.items[0]?.shortcode || 'media'}`);
           }
         } else {
-          setModeKind('profile');
           if (data.profile) {
             setProfile(data.profile);
             setZipName(`${data.profile.username}_${data.tab}`);
+          } else if (!zipName) {
+            setZipName(`${data.platform}_${data.tab}`);
           }
           if (data.items.length > 0 || data.status === 'done') {
             setItems(data.items);
             setHasMore(Boolean(data.hasMore));
-            // Once items start appearing during tab switch, reveal grid immediately
             if (isTabSwitch && data.items.length > 0) {
               setTabLoading(false);
             }
@@ -222,12 +290,15 @@ export function DownloaderWorkspace({
           setLoading(false);
           setTabLoading(false);
           setInspectStatus(null);
-          if (data.kind === 'post') {
-            onToast('Loaded post media', 'success');
+          if (isSingle) {
+            onToast(data.platform === 'youtube' ? 'Loaded YouTube video' : 'Loaded post media', 'success');
           } else if (data.items.length === 0) {
-            onToast(`Loaded @${data.profile?.username || ''} — no public items found in ${data.tab}`, 'info');
+            onToast(`No public items found in ${data.tab}`, 'info');
           } else {
-            onToast(`Loaded ${data.items.length} ${data.tab} from @${data.profile?.username || ''}`, 'success');
+            onToast(
+              `Loaded ${data.items.length} ${data.tab}${data.profile?.username ? ` from @${data.profile.username}` : ''}`,
+              'success'
+            );
           }
         } else if (data.status === 'error') {
           stopPolling();
@@ -266,15 +337,60 @@ export function DownloaderWorkspace({
   useEffect(() => {
     if (initialQuery && initialQuery !== lastAutoQueryRef.current) {
       lastAutoQueryRef.current = initialQuery;
+      const detectedPlat = looksLikeYouTube(initialQuery) ? 'youtube' : initialPlatform;
+      const defaultTab: SourceTab =
+        detectedPlat === 'youtube'
+          ? initialTab === 'shorts' || initialTab === 'playlists'
+            ? initialTab
+            : 'videos'
+          : initialTab;
+      setPlatform(detectedPlat);
       setQuery(initialQuery);
-      void startStreamingInspect(initialQuery, initialTab, fetchLimit);
+      void startStreamingInspect(initialQuery, detectedPlat, defaultTab, fetchLimit);
     }
-  }, [initialQuery]);
+  }, [initialQuery, initialPlatform]);
+
+  const handleQueryChange = (val: string) => {
+    setQuery(val);
+    if (looksLikeYouTube(val) && platform !== 'youtube') {
+      setPlatform('youtube');
+      setActiveTab('videos');
+      setFetchLimit(30);
+    } else if (looksLikeInstagram(val) && platform !== 'instagram') {
+      setPlatform('instagram');
+      setActiveTab('posts');
+      setFetchLimit(50);
+    }
+  };
+
+  const handlePlatformToggle = (nextPlat: PlatformType) => {
+    setPlatform(nextPlat);
+    if (nextPlat === 'youtube') {
+      if (!['videos', 'shorts', 'playlists'].includes(activeTab)) {
+        setActiveTab('videos');
+      }
+      setFetchLimit((prev) => (prev > 500 ? 50 : prev));
+    } else {
+      if (!['posts', 'reels', 'stories', 'highlights'].includes(activeTab)) {
+        setActiveTab('posts');
+      }
+    }
+    setTypeFilter('all');
+  };
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     setSelectedIds(new Set());
-    void startStreamingInspect(query, activeTab, fetchLimit, null, false);
+    const effectivePlat = looksLikeYouTube(query) ? 'youtube' : platform;
+    const effectiveTab: SourceTab =
+      effectivePlat === 'youtube'
+        ? ['videos', 'shorts', 'playlists'].includes(activeTab)
+          ? activeTab
+          : 'videos'
+        : ['posts', 'reels', 'stories', 'highlights'].includes(activeTab)
+          ? activeTab
+          : 'posts';
+    void startStreamingInspect(query, effectivePlat, effectiveTab, fetchLimit, null, false);
   };
 
   const handleCancelFetch = () => {
@@ -288,23 +404,41 @@ export function DownloaderWorkspace({
   const handleTabSwitch = (nextTab: SourceTab) => {
     setActiveTab(nextTab);
     setTypeFilter('all');
-    if (!profile || modeKind !== 'profile') return;
+    const targetQuery =
+      platform === 'youtube'
+        ? profile?.channelUrl || lastSearchedQuery || (profile ? `@${profile.username}` : '')
+        : profile
+          ? `@${profile.username}`
+          : '';
+    if (!targetQuery || modeKind === 'post' || modeKind === 'video') return;
     setSelectedIds(new Set());
     setItems([]);
-    void startStreamingInspect(`@${profile.username}`, nextTab, fetchLimit, profile, true);
+    void startStreamingInspect(targetQuery, platform, nextTab, fetchLimit, profile, true);
   };
 
   const handleLoadMore = () => {
-    if (!profile || loading || tabLoading) return;
-    const nextLimit = Math.min(1000, Math.max(items.length + 100, fetchLimit * 2));
+    if (loading || tabLoading) return;
+    const targetQuery =
+      platform === 'youtube'
+        ? profile?.channelUrl || lastSearchedQuery || (profile ? `@${profile.username}` : '')
+        : profile
+          ? `@${profile.username}`
+          : '';
+    if (!targetQuery) return;
+    const maxCap = platform === 'youtube' ? 500 : 1000;
+    const nextLimit = Math.min(maxCap, Math.max(items.length + 50, fetchLimit * 2));
     setFetchLimit(nextLimit);
-    void startStreamingInspect(`@${profile.username}`, activeTab, nextLimit, profile, false);
+    void startStreamingInspect(targetQuery, platform, activeTab, nextLimit, profile, false);
   };
 
   const filteredItems = useMemo(() => {
-    if (typeFilter === 'all') return items;
-    return items.filter((item) => item.type === typeFilter);
-  }, [items, typeFilter]);
+    const list =
+      typeFilter === 'all' ? items : items.filter((item) => item.type === typeFilter);
+    if (platform === 'youtube' && sortOrder === 'views') {
+      return [...list].sort((a, b) => (b.views || 0) - (a.views || 0));
+    }
+    return list;
+  }, [items, typeFilter, platform, sortOrder]);
 
   const toggleSelect = (id: string) => {
     setSelectedIds((prev) => {
@@ -327,13 +461,12 @@ export function DownloaderWorkspace({
     setSelectedIds(new Set());
   };
 
-  // Ctrl+A / Cmd+A to select all visible posts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
         const tag = (e.target as HTMLElement)?.tagName?.toLowerCase();
         if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
-        if (filteredItems.length > 0 && modeKind === 'profile') {
+        if (filteredItems.length > 0 && modeKind !== 'post' && modeKind !== 'video') {
           e.preventDefault();
           selectAllVisible();
           onToast(`Selected all ${filteredItems.length} visible items`, 'info');
@@ -349,37 +482,45 @@ export function DownloaderWorkspace({
     [items, selectedIds]
   );
 
+  const isYouTubeActive = platform === 'youtube' || items.some((x) => x.platform === 'youtube');
+  const isAudioOnly = isYouTubeActive && (ytFormat === 'mp3' || ytFormat === 'm4a');
+
+  const buildCurrentOptions = (suffix = ''): DownloadOptions => ({
+    platform: isYouTubeActive ? 'youtube' : 'instagram',
+    quality,
+    organizeFolders,
+    includeCaptions,
+    includeMetadata,
+    includeCsv,
+    metadataOnly,
+    zipName: (zipName.trim() || `${profile?.username || platform}_${activeTab}`) + suffix,
+    ytFormat,
+    ytQuality,
+    includeThumbnails,
+    includeSubtitles,
+  });
+
   const handleDownloadSelected = async () => {
     if (selectedItems.length === 0) {
       onToast('Select at least one item first.', 'error');
       return;
     }
-    await onStartJob(selectedItems, {
-      quality,
-      organizeFolders,
-      includeCaptions,
-      includeMetadata,
-      includeCsv,
-      metadataOnly,
-      zipName: zipName.trim() || `${profile?.username || 'instagram'}_${activeTab}`,
-    });
+    await onStartJob(selectedItems, buildCurrentOptions());
   };
 
   const handleOneClickFullArchive = async () => {
     if (items.length === 0) return;
     setSelectedIds(new Set(items.map((x) => x.id)));
-    await onStartJob(items, {
-      quality,
-      organizeFolders,
-      includeCaptions,
-      includeMetadata,
-      includeCsv,
-      metadataOnly,
-      zipName: zipName.trim() || `${profile?.username || 'instagram'}_${activeTab}_full`,
-    });
+    await onStartJob(items, buildCurrentOptions('_full'));
   };
 
   const stepNum = items.length === 0 ? 1 : selectedItems.length === 0 ? 2 : 3;
+  const isSingleMode = modeKind === 'post' || modeKind === 'video';
+  const showResultsArea = !isSingleMode && (Boolean(profile) || items.length > 0 || tabLoading || loading);
+  const isWidescreenGrid =
+    isYouTubeActive && activeTab !== 'shorts' && typeFilter !== 'short';
+
+  const limitsList = platform === 'youtube' ? YT_LIMITS : IG_LIMITS;
 
   return (
     <div className="mx-auto max-w-6xl space-y-8 px-4 py-8 sm:px-6">
@@ -407,24 +548,53 @@ export function DownloaderWorkspace({
         />
       </div>
 
-      {/* Search Form */}
+      {/* Search Form with Inline Platform Toggle */}
       <form
         onSubmit={handleSubmit}
-        className="surface-card flex flex-col gap-2 rounded-2xl p-2 sm:flex-row sm:items-center"
+        className="surface-card flex flex-col gap-2 rounded-2xl p-2 lg:flex-row lg:items-center"
       >
+        <div className="flex items-center gap-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1 self-start lg:self-auto">
+          <button
+            type="button"
+            onClick={() => handlePlatformToggle('instagram')}
+            className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              platform === 'instagram'
+                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            Instagram
+          </button>
+          <button
+            type="button"
+            onClick={() => handlePlatformToggle('youtube')}
+            className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              platform === 'youtube'
+                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            YouTube
+          </button>
+        </div>
+
         <div className="flex flex-1 items-center gap-2.5 px-3">
           <Search className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
           <input
             type="text"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Paste @username, profile URL, or post / reel / story link"
-            aria-label="Instagram username or URL"
+            onChange={(e) => handleQueryChange(e.target.value)}
+            placeholder={
+              platform === 'youtube'
+                ? 'Paste YouTube video, Shorts, playlist, @channel URL, or search query'
+                : 'Paste @username, profile URL, or post / reel / story link'
+            }
+            aria-label="Instagram or YouTube URL, handle, or search query"
             className="w-full bg-transparent py-2.5 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
           />
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 px-2 sm:px-0">
+        <div className="flex flex-wrap items-center gap-2 px-2 lg:px-0">
           <label className="flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-2 text-xs text-[var(--text-secondary)]">
             <span className="whitespace-nowrap">Fetch up to</span>
             <select
@@ -433,7 +603,7 @@ export function DownloaderWorkspace({
               aria-label="Maximum items to fetch"
               className="bg-transparent font-mono font-semibold text-[var(--text-primary)] focus:outline-none"
             >
-              {FETCH_LIMITS.map((n) => (
+              {limitsList.map((n) => (
                 <option key={n} value={n} className="bg-[var(--bg-surface)] text-[var(--text-primary)]">
                   {n}
                 </option>
@@ -453,7 +623,7 @@ export function DownloaderWorkspace({
           ) : (
             <button
               type="submit"
-              className="accent-btn inline-flex flex-1 items-center justify-center gap-2 rounded-xl px-5 py-2.5 text-sm font-semibold whitespace-nowrap sm:flex-initial"
+              className="accent-btn inline-flex flex-1 items-center justify-center gap-2 rounded-xl px-5 py-2.5 text-sm font-semibold whitespace-nowrap lg:flex-initial"
             >
               <Download className="h-4 w-4" />
               <span>Fetch Media</span>
@@ -487,102 +657,167 @@ export function DownloaderWorkspace({
         </div>
       )}
 
-      {/* Single Post / Reel Mode */}
-      {modeKind === 'post' && profile && items[0] && (
-        <SinglePostView
-          profile={profile}
-          item={items[0]}
-          onBrowseAllPosts={(uname) => {
-            setQuery(`@${uname}`);
-            setModeKind('profile');
-            setActiveTab('posts');
-            setSelectedIds(new Set());
-            void startStreamingInspect(`@${uname}`, 'posts', fetchLimit);
-          }}
-          onStartJob={onStartJob}
-          activeJob={activeJob}
-        />
+      {/* Single Post / Single YouTube Video Mode */}
+      {isSingleMode && profile && items[0] && (
+        <div className="space-y-4">
+          <SinglePostView
+            profile={profile}
+            item={items[0]}
+            onBrowseAllPosts={(target) => {
+              const targetPlatform: PlatformType = items[0].platform === 'youtube' ? 'youtube' : 'instagram';
+              const targetTab: SourceTab = targetPlatform === 'youtube' ? 'videos' : 'posts';
+              setPlatform(targetPlatform);
+              setQuery(target);
+              setModeKind(targetPlatform === 'youtube' ? 'channel' : 'profile');
+              setActiveTab(targetTab);
+              setSelectedIds(new Set());
+              void startStreamingInspect(target, targetPlatform, targetTab, fetchLimit);
+            }}
+            onStartJob={onStartJob}
+            activeJob={activeJob}
+          />
+
+          {activeJob && (
+            <div className="surface-card mx-auto max-w-4xl rounded-xl p-4 text-xs">
+              <div className="flex items-center justify-between font-semibold text-[var(--text-primary)] tabular-nums">
+                <span className="truncate pr-2">{activeJob.currentLabel}</span>
+                <span>{activeJob.percent}%</span>
+              </div>
+              <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
+                <div
+                  className="accent-gradient-bg h-full transition-all duration-300"
+                  style={{ width: `${activeJob.percent}%` }}
+                />
+              </div>
+              {activeJob.status === 'ready' && activeJob.downloadUrl && (
+                <div className="mt-3 flex gap-2">
+                  <a
+                    href={activeJob.downloadUrl}
+                    download={activeJob.fileName}
+                    className="accent-btn inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Save {activeJob.fileName}</span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={onResetJob}
+                    className="rounded-lg border border-[var(--border-hairline)] px-3 py-2 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                  >
+                    Clear
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       )}
 
-      {/* Profile Bulk Mode */}
-      {modeKind === 'profile' && profile && (
+      {/* Bulk Profile / Channel / Playlist / Search Mode */}
+      {showResultsArea && (profile || items.length > 0) && (
         <div className="space-y-6">
-          {/* Profile Summary Card */}
-          <div className="surface-card flex flex-col justify-between gap-5 rounded-2xl p-5 md:flex-row md:items-center">
-            <div className="flex items-center gap-4">
-              <div className="h-16 w-16 shrink-0 overflow-hidden rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)]">
-                {profile.profilePicUrl ? (
-                  <img
-                    src={proxyMediaUrl(profile.profilePicUrlHd || profile.profilePicUrl)}
-                    alt={profile.username}
-                    referrerPolicy="no-referrer"
-                    className="h-full w-full object-cover"
-                  />
-                ) : (
-                  <div className="flex h-full w-full items-center justify-center text-[var(--text-muted)]">
-                    <User className="h-7 w-7" />
-                  </div>
-                )}
-              </div>
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5">
-                  <h2 className="truncate font-display text-lg font-bold text-[var(--text-primary)]">
-                    {profile.fullName || profile.username}
-                  </h2>
-                  {profile.isVerified && <CheckCircle2 className="h-4 w-4 shrink-0 accent-text" />}
-                </div>
-                <p className="text-xs text-[var(--text-muted)]">@{profile.username}</p>
-                <div className="mt-1.5 flex flex-wrap gap-4 text-xs text-[var(--text-secondary)] tabular-nums">
-                  <span>
-                    <strong className="text-[var(--text-primary)]">{formatCount(profile.postsCount)}</strong> posts
-                  </span>
-                  <span>
-                    <strong className="text-[var(--text-primary)]">{formatCount(profile.followersCount)}</strong> followers
-                  </span>
-                  <span>
-                    <strong className="text-[var(--text-primary)]">{formatCount(profile.followingCount)}</strong> following
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2.5">
-              {(profile.profilePicUrlHd || profile.profilePicUrl) && (
-                <a
-                  href={proxyDownloadUrl(
-                    profile.profilePicUrlHd || profile.profilePicUrl,
-                    `${profile.username}_avatar_hd.jpg`
+          {/* Profile / Channel Summary Card */}
+          {profile && (
+            <div className="surface-card flex flex-col justify-between gap-5 rounded-2xl p-5 md:flex-row md:items-center">
+              <div className="flex items-center gap-4">
+                <div className="h-16 w-16 shrink-0 overflow-hidden rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)]">
+                  {profile.profilePicUrl ? (
+                    <img
+                      src={proxyMediaUrl(profile.profilePicUrlHd || profile.profilePicUrl)}
+                      alt={profile.username}
+                      referrerPolicy="no-referrer"
+                      className="h-full w-full object-cover"
+                    />
+                  ) : (
+                    <div className="flex h-full w-full items-center justify-center text-[var(--text-muted)]">
+                      <User className="h-7 w-7" />
+                    </div>
                   )}
-                  download={`${profile.username}_avatar_hd.jpg`}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] px-3.5 py-2 text-xs font-semibold text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)]"
-                >
-                  <ImageIcon className="h-3.5 w-3.5" />
-                  <span>HD Avatar</span>
-                </a>
-              )}
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <h2 className="truncate font-display text-lg font-bold text-[var(--text-primary)]">
+                      {profile.fullName || profile.username}
+                    </h2>
+                    {profile.isVerified && <CheckCircle2 className="h-4 w-4 shrink-0 accent-text" />}
+                  </div>
+                  <p className="text-xs text-[var(--text-muted)]">
+                    {isYouTubeActive ? `YouTube · @${profile.username}` : `@${profile.username}`}
+                  </p>
+                  <div className="mt-1.5 flex flex-wrap gap-4 text-xs text-[var(--text-secondary)] tabular-nums">
+                    {isYouTubeActive ? (
+                      <>
+                        <span>
+                          <strong className="text-[var(--text-primary)]">
+                            {formatCount(profile.subscribersCount ?? profile.followersCount)}
+                          </strong>{' '}
+                          subscribers
+                        </span>
+                        <span>
+                          <strong className="text-[var(--text-primary)]">{formatCount(profile.postsCount || items.length)}</strong>{' '}
+                          videos
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span>
+                          <strong className="text-[var(--text-primary)]">{formatCount(profile.postsCount)}</strong> posts
+                        </span>
+                        <span>
+                          <strong className="text-[var(--text-primary)]">{formatCount(profile.followersCount)}</strong> followers
+                        </span>
+                        <span>
+                          <strong className="text-[var(--text-primary)]">{formatCount(profile.followingCount)}</strong> following
+                        </span>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
 
-              <button
-                type="button"
-                onClick={handleOneClickFullArchive}
-                disabled={items.length === 0 || activeJob?.status === 'processing'}
-                className="accent-btn inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-50"
-              >
-                <Zap className="h-3.5 w-3.5" />
-                <span>One-Click Download All ({items.length})</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2.5">
+                {(profile.profilePicUrlHd || profile.profilePicUrl) && (
+                  <a
+                    href={proxyDownloadUrl(
+                      profile.profilePicUrlHd || profile.profilePicUrl,
+                      `${profile.username}_avatar_hd.jpg`
+                    )}
+                    download={`${profile.username}_avatar_hd.jpg`}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] px-3.5 py-2 text-xs font-semibold text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)]"
+                  >
+                    <ImageIcon className="h-3.5 w-3.5" />
+                    <span>HD Avatar</span>
+                  </a>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleOneClickFullArchive}
+                  disabled={items.length === 0 || activeJob?.status === 'processing'}
+                  className="accent-btn inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-50"
+                >
+                  <Zap className="h-3.5 w-3.5" />
+                  <span>One-Click Download All ({items.length})</span>
+                </button>
+              </div>
             </div>
-          </div>
+          )}
 
           {/* Source Tabs + Filters Toolbar */}
           <div className="flex flex-col justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 lg:flex-row lg:items-center">
             <div className="flex flex-wrap items-center gap-1 rounded-lg bg-[var(--bg-subtle)] p-1">
-              {(
-                [
-                  { id: 'posts', label: 'Posts' },
-                  { id: 'reels', label: 'Reels' },
-                  { id: 'stories', label: 'Stories' },
-                  { id: 'highlights', label: 'Highlights' },
-                ] as Array<{ id: SourceTab; label: string }>
+              {(isYouTubeActive
+                ? ([
+                    { id: 'videos', label: 'Videos' },
+                    { id: 'shorts', label: 'Shorts' },
+                    { id: 'playlists', label: 'Playlists' },
+                  ] as Array<{ id: SourceTab; label: string }>)
+                : ([
+                    { id: 'posts', label: 'Posts' },
+                    { id: 'reels', label: 'Reels' },
+                    { id: 'stories', label: 'Stories' },
+                    { id: 'highlights', label: 'Highlights' },
+                  ] as Array<{ id: SourceTab; label: string }>)
               ).map((tab) => (
                 <button
                   key={tab.id}
@@ -602,13 +837,18 @@ export function DownloaderWorkspace({
 
             <div className="flex flex-wrap items-center gap-2">
               <div className="flex items-center gap-1 rounded-lg bg-[var(--bg-subtle)] p-1">
-                {(
-                  [
-                    { id: 'all', label: 'All' },
-                    { id: 'photo', label: 'Photos' },
-                    { id: 'video', label: 'Videos' },
-                    { id: 'carousel', label: 'Carousels' },
-                  ] as Array<{ id: TypeFilter; label: string }>
+                {(isYouTubeActive
+                  ? ([
+                      { id: 'all', label: 'All' },
+                      { id: 'video', label: 'Videos' },
+                      { id: 'short', label: 'Shorts' },
+                    ] as Array<{ id: TypeFilter; label: string }>)
+                  : ([
+                      { id: 'all', label: 'All' },
+                      { id: 'photo', label: 'Photos' },
+                      { id: 'video', label: 'Videos' },
+                      { id: 'carousel', label: 'Carousels' },
+                    ] as Array<{ id: TypeFilter; label: string }>)
                 ).map((f) => (
                   <button
                     key={f.id}
@@ -624,6 +864,17 @@ export function DownloaderWorkspace({
                   </button>
                 ))}
               </div>
+
+              {isYouTubeActive && (
+                <button
+                  type="button"
+                  onClick={() => setSortOrder((s) => (s === 'newest' ? 'views' : 'newest'))}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                >
+                  <ArrowUpDown className="h-3.5 w-3.5" />
+                  <span>{sortOrder === 'views' ? 'Most Viewed' : 'Newest'}</span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -647,11 +898,15 @@ export function DownloaderWorkspace({
 
           {/* Media Grid */}
           {(tabLoading || (loading && items.length === 0)) ? (
-            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
-              {Array.from({ length: 8 }).map((_, i) => (
+            <div
+              className={`grid gap-4 ${
+                isWidescreenGrid ? 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3' : 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-4'
+              }`}
+            >
+              {Array.from({ length: 6 }).map((_, i) => (
                 <div
                   key={i}
-                  className="aspect-[4/5] animate-pulse rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)]"
+                  className={`${isWidescreenGrid ? 'aspect-video' : 'aspect-[4/5]'} animate-pulse rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)]`}
                 />
               ))}
             </div>
@@ -661,14 +916,20 @@ export function DownloaderWorkspace({
                 No public items found in {activeTab}
               </p>
               <p className="mt-1 text-sm text-[var(--text-secondary)]">
-                Try switching tabs (Posts, Reels, Stories) or clearing the type filter.
+                Try switching tabs or clearing the type filter.
               </p>
             </div>
           ) : (
-            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
+            <div
+              className={`grid gap-4 ${
+                isWidescreenGrid ? 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3' : 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-4'
+              }`}
+            >
               {filteredItems.map((item) => {
                 const isSelected = selectedIds.has(item.id);
                 const imageBroken = failedImages.has(item.id) || !item.displayUrl;
+                const isYtItem = item.platform === 'youtube';
+                const cardAspect = isYtItem && item.source !== 'short' ? 'aspect-video' : 'aspect-[4/5]';
 
                 return (
                   <div
@@ -688,11 +949,11 @@ export function DownloaderWorkspace({
                         : 'border-[var(--border-hairline)] hover:border-[var(--text-muted)]'
                     } bg-[var(--bg-surface)]`}
                   >
-                    <div className="relative aspect-[4/5] w-full overflow-hidden bg-[var(--bg-subtle)]">
+                    <div className={`relative ${cardAspect} w-full overflow-hidden bg-[var(--bg-subtle)]`}>
                       {!imageBroken ? (
                         <img
                           src={proxyMediaUrl(item.displayUrl)}
-                          alt={item.caption ? item.caption.slice(0, 60) : item.shortcode}
+                          alt={(item.title || item.caption || item.shortcode).slice(0, 80)}
                           loading="lazy"
                           referrerPolicy="no-referrer"
                           onError={() =>
@@ -706,7 +967,9 @@ export function DownloaderWorkspace({
                         />
                       ) : (
                         <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-4 text-center text-[var(--text-muted)]">
-                          {item.type === 'video' ? (
+                          {isYtItem ? (
+                            <PlaySquare className="h-8 w-8" />
+                          ) : item.type === 'video' ? (
                             <Film className="h-8 w-8" />
                           ) : item.type === 'carousel' ? (
                             <Layers className="h-8 w-8" />
@@ -738,7 +1001,12 @@ export function DownloaderWorkspace({
                         aria-label="Preview item"
                         className="absolute right-2.5 top-2.5 flex items-center gap-1 rounded-md bg-black/65 px-2 py-1 text-[11px] font-medium text-white transition hover:bg-black/85"
                       >
-                        {item.type === 'carousel' ? (
+                        {isYtItem ? (
+                          <>
+                            <PlaySquare className="h-3 w-3" />
+                            <span>{item.source === 'short' ? 'Short' : 'Preview'}</span>
+                          </>
+                        ) : item.type === 'carousel' ? (
                           <>
                             <Layers className="h-3 w-3" />
                             <span className="tabular-nums">{item.slides.length}</span>
@@ -754,23 +1022,52 @@ export function DownloaderWorkspace({
                       </button>
 
                       <div className="absolute inset-x-0 bottom-2 flex items-center justify-between px-2.5 text-[11px] font-medium text-white tabular-nums">
-                        <div className="flex items-center gap-2.5">
-                          <span className="inline-flex items-center gap-1">
-                            <Heart className="h-3 w-3" />
-                            {formatCount(item.likes)}
-                          </span>
-                          <span className="inline-flex items-center gap-1">
-                            <MessageCircle className="h-3 w-3" />
-                            {formatCount(item.comments)}
-                          </span>
-                        </div>
-                        {item.highlightTitle && (
-                          <span className="max-w-[90px] truncate text-[10px] text-white/90">
-                            {item.highlightTitle}
-                          </span>
+                        {isYtItem ? (
+                          <>
+                            <span className="inline-flex items-center gap-1">
+                              <Eye className="h-3 w-3" />
+                              {formatCount(item.views || 0)}
+                            </span>
+                            {item.duration && (
+                              <span className="inline-flex items-center gap-1 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[10px]">
+                                <Clock className="h-2.5 w-2.5" />
+                                {item.duration}
+                              </span>
+                            )}
+                          </>
+                        ) : (
+                          <>
+                            <div className="flex items-center gap-2.5">
+                              <span className="inline-flex items-center gap-1">
+                                <Heart className="h-3 w-3" />
+                                {formatCount(item.likes)}
+                              </span>
+                              <span className="inline-flex items-center gap-1">
+                                <MessageCircle className="h-3 w-3" />
+                                {formatCount(item.comments)}
+                              </span>
+                            </div>
+                            {item.highlightTitle && (
+                              <span className="max-w-[90px] truncate text-[10px] text-white/90">
+                                {item.highlightTitle}
+                              </span>
+                            )}
+                          </>
                         )}
                       </div>
                     </div>
+
+                    {isYtItem && (
+                      <div className="space-y-1 p-3">
+                        <p className="line-clamp-2 font-display text-xs font-bold leading-snug text-[var(--text-primary)]">
+                          {item.title || item.shortcode}
+                        </p>
+                        <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] tabular-nums">
+                          <span className="truncate pr-2">{item.channelName || item.ownerUsername}</span>
+                          {item.subtitlesText && <span className="shrink-0 font-mono">SRT</span>}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -805,48 +1102,97 @@ export function DownloaderWorkspace({
                     Review &amp; Download Options
                   </h3>
                   <p className="text-xs text-[var(--text-secondary)]">
-                    Configure archive structure, metadata exports, and download your entire selection as one ZIP.
+                    {isYouTubeActive
+                      ? 'Pick MP4/WebM resolution or MP3/M4A audio, thumbnails, and SRT subtitles for your ZIP archive.'
+                      : 'Configure archive structure, metadata exports, and download your entire selection as one ZIP.'}
                   </p>
                 </div>
 
-                <div className="grid gap-4 sm:grid-cols-2">
-                  <div className="space-y-1.5">
-                    <span className="text-xs font-semibold text-[var(--text-primary)]">Media Quality</span>
-                    <div className="flex gap-2">
-                      {(['original', 'hd'] as const).map((q) => (
-                        <button
-                          key={q}
-                          type="button"
-                          onClick={() => setQuality(q)}
-                          className={`flex-1 rounded-lg border px-3 py-2 text-xs font-semibold transition ${
-                            quality === q
-                              ? 'border-[var(--accent)] accent-soft-bg accent-text'
-                              : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
-                          }`}
-                        >
-                          {q === 'original' ? 'Original Resolution' : 'HD Balanced'}
-                        </button>
-                      ))}
+                {isYouTubeActive ? (
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <span className="text-xs font-semibold text-[var(--text-primary)]">Output Format</span>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {YT_FORMATS.map((f) => (
+                          <button
+                            key={f.id}
+                            type="button"
+                            onClick={() => setYtFormat(f.id)}
+                            className={`rounded-lg border px-2.5 py-2 text-xs font-semibold transition ${
+                              ytFormat === f.id
+                                ? 'border-[var(--accent)] accent-soft-bg accent-text'
+                                : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
+                            }`}
+                          >
+                            {f.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <span className="text-xs font-semibold text-[var(--text-primary)]">
+                        Video Quality {isAudioOnly ? '(N/A for audio)' : ''}
+                      </span>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {YT_QUALITIES.map((q) => (
+                          <button
+                            key={q.id}
+                            type="button"
+                            disabled={isAudioOnly}
+                            onClick={() => setYtQuality(q.id)}
+                            className={`rounded-lg border px-2 py-2 text-xs font-semibold transition disabled:opacity-40 ${
+                              ytQuality === q.id && !isAudioOnly
+                                ? 'border-[var(--accent)] accent-soft-bg accent-text'
+                                : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
+                            }`}
+                          >
+                            {q.label}
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   </div>
-
-                  <div className="space-y-1.5">
-                    <label htmlFor="zip-name-input" className="text-xs font-semibold text-[var(--text-primary)]">
-                      Archive Name
-                    </label>
-                    <div className="flex items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3">
-                      <input
-                        id="zip-name-input"
-                        type="text"
-                        value={zipName}
-                        onChange={(e) => setZipName(e.target.value)}
-                        placeholder={`${profile.username}_${activeTab}`}
-                        className="w-full bg-transparent py-2 text-xs text-[var(--text-primary)] focus:outline-none"
-                      />
-                      <span className="font-mono text-xs text-[var(--text-muted)]">
-                        {metadataOnly ? '.json' : '.zip'}
-                      </span>
+                ) : (
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <span className="text-xs font-semibold text-[var(--text-primary)]">Media Quality</span>
+                      <div className="flex gap-2">
+                        {(['original', 'hd'] as const).map((q) => (
+                          <button
+                            key={q}
+                            type="button"
+                            onClick={() => setQuality(q)}
+                            className={`flex-1 rounded-lg border px-3 py-2 text-xs font-semibold transition ${
+                              quality === q
+                                ? 'border-[var(--accent)] accent-soft-bg accent-text'
+                                : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
+                            }`}
+                          >
+                            {q === 'original' ? 'Original Resolution' : 'HD Balanced'}
+                          </button>
+                        ))}
+                      </div>
                     </div>
+                  </div>
+                )}
+
+                <div className="space-y-1.5">
+                  <label htmlFor="zip-name-input" className="text-xs font-semibold text-[var(--text-primary)]">
+                    Archive Name
+                  </label>
+                  <div className="flex items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3">
+                    <input
+                      id="zip-name-input"
+                      type="text"
+                      value={zipName}
+                      onChange={(e) => setZipName(e.target.value)}
+                      placeholder={`${profile?.username || platform}_${activeTab}`}
+                      className="w-full bg-transparent py-2 text-xs text-[var(--text-primary)] focus:outline-none"
+                    />
+                    <span className="font-mono text-xs text-[var(--text-muted)]">
+                      {metadataOnly ? '.json' : '.zip'}
+                    </span>
                   </div>
                 </div>
 
@@ -864,10 +1210,48 @@ export function DownloaderWorkspace({
                         <FolderArchive className="h-3.5 w-3.5" /> Organize into folders
                       </span>
                       <span className="text-[11px] text-[var(--text-muted)]">
-                        Group by photos/, videos/, reels/, carousels/, stories/
+                        {isYouTubeActive
+                          ? 'Group by videos/, shorts/, audio/, thumbnails/, subtitles/'
+                          : 'Group by photos/, videos/, reels/, carousels/, stories/'}
                       </span>
                     </div>
                   </label>
+
+                  {isYouTubeActive && (
+                    <>
+                      <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-[var(--border-hairline)] p-3 hover:bg-[var(--bg-subtle)]">
+                        <input
+                          type="checkbox"
+                          checked={includeThumbnails}
+                          onChange={(e) => setIncludeThumbnails(e.target.checked)}
+                          disabled={metadataOnly}
+                          className="mt-0.5 accent-[var(--accent)]"
+                        />
+                        <div>
+                          <span className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+                            <ImageIcon className="h-3.5 w-3.5" /> Include HD thumbnails (.jpg)
+                          </span>
+                          <span className="text-[11px] text-[var(--text-muted)]">Save maxres video thumbnails inside archive</span>
+                        </div>
+                      </label>
+
+                      <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-[var(--border-hairline)] p-3 hover:bg-[var(--bg-subtle)]">
+                        <input
+                          type="checkbox"
+                          checked={includeSubtitles}
+                          onChange={(e) => setIncludeSubtitles(e.target.checked)}
+                          disabled={metadataOnly}
+                          className="mt-0.5 accent-[var(--accent)]"
+                        />
+                        <div>
+                          <span className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+                            <FileText className="h-3.5 w-3.5" /> Include subtitles (.srt)
+                          </span>
+                          <span className="text-[11px] text-[var(--text-muted)]">Export English transcripts when available</span>
+                        </div>
+                      </label>
+                    </>
+                  )}
 
                   <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-[var(--border-hairline)] p-3 hover:bg-[var(--bg-subtle)]">
                     <input
@@ -877,8 +1261,10 @@ export function DownloaderWorkspace({
                       className="mt-0.5 accent-[var(--accent)]"
                     />
                     <div>
-                      <span className="text-xs font-semibold text-[var(--text-primary)]">Include captions</span>
-                      <p className="text-[11px] text-[var(--text-muted)]">Save post captions inside metadata.json</p>
+                      <span className="text-xs font-semibold text-[var(--text-primary)]">
+                        {isYouTubeActive ? 'Include descriptions' : 'Include captions'}
+                      </span>
+                      <p className="text-[11px] text-[var(--text-muted)]">Save full text inside metadata.json</p>
                     </div>
                   </label>
 
@@ -891,7 +1277,7 @@ export function DownloaderWorkspace({
                     />
                     <div>
                       <span className="text-xs font-semibold text-[var(--text-primary)]">Include metadata</span>
-                      <p className="text-[11px] text-[var(--text-muted)]">Likes, comments, views &amp; dates in JSON</p>
+                      <p className="text-[11px] text-[var(--text-muted)]">Views, likes, comments, duration &amp; dates in JSON</p>
                     </div>
                   </label>
 
@@ -906,7 +1292,7 @@ export function DownloaderWorkspace({
                       <span className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
                         <FileSpreadsheet className="h-3.5 w-3.5" /> Spreadsheet (CSV)
                       </span>
-                      <span className="text-[11px] text-[var(--text-muted)]">Also include metadata.csv for Excel/Sheets</span>
+                      <span className="text-[11px] text-[var(--text-muted)]">Include metadata.csv for Excel/Sheets</span>
                     </div>
                   </label>
                 </div>
@@ -918,7 +1304,7 @@ export function DownloaderWorkspace({
                     onChange={(e) => setMetadataOnly(e.target.checked)}
                     className="accent-[var(--accent)]"
                   />
-                  <span>Captions &amp; metadata only (skip photos &amp; videos — export JSON/CSV directly)</span>
+                  <span>Metadata &amp; descriptions only (skip media files — export JSON/CSV directly)</span>
                 </label>
               </div>
 
@@ -931,13 +1317,21 @@ export function DownloaderWorkspace({
                       <span className="font-semibold text-[var(--text-primary)]">{selectedItems.length}</span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-[var(--text-secondary)]">Plan &amp; Limits</span>
-                      <span className="font-semibold accent-text">Free · Unlimited</span>
+                      <span className="text-[var(--text-secondary)]">Platform</span>
+                      <span className="font-semibold capitalize text-[var(--text-primary)]">
+                        {isYouTubeActive ? 'YouTube' : 'Instagram'}
+                      </span>
                     </div>
                     <div className="flex justify-between">
                       <span className="text-[var(--text-secondary)]">Format</span>
                       <span className="font-mono text-[var(--text-primary)]">
-                        {metadataOnly ? (includeCsv && !includeCaptions && !includeMetadata ? 'CSV' : 'JSON') : 'ZIP Archive'}
+                        {metadataOnly
+                          ? includeCsv && !includeCaptions && !includeMetadata
+                            ? 'CSV'
+                            : 'JSON'
+                          : isYouTubeActive
+                            ? `ZIP (${ytFormat.toUpperCase()}${isAudioOnly ? '' : ` · ${ytQuality}`})`
+                            : 'ZIP Archive'}
                       </span>
                     </div>
                   </div>

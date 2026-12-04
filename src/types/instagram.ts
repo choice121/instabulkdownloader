@@ -1,5 +1,9 @@
-export type MediaType = 'photo' | 'video' | 'carousel';
-export type ContentSource = 'post' | 'reel' | 'story' | 'highlight';
+export type PlatformType = 'instagram' | 'youtube';
+export type MediaType = 'photo' | 'video' | 'carousel' | 'short' | 'audio';
+export type ContentSource = 'post' | 'reel' | 'story' | 'highlight' | 'video' | 'short' | 'playlist';
+
+export type YouTubeQuality = '2160p' | '1440p' | '1080p' | '720p' | '480p' | '360p';
+export type YouTubeFormat = 'mp4' | 'mp3' | 'm4a' | 'webm';
 
 export interface MediaSlide {
   id: string;
@@ -31,6 +35,14 @@ export interface InstagramMediaItem {
   slides: MediaSlide[];
   highlightTitle?: string;
   ownerUsername?: string;
+  // YouTube-specific metadata
+  platform?: PlatformType;
+  title?: string;
+  duration?: string;
+  channelName?: string;
+  channelUrl?: string;
+  subtitlesText?: string;
+  downloadUrl?: string;
 }
 
 export interface InstagramProfile {
@@ -45,6 +57,9 @@ export interface InstagramProfile {
   isVerified: boolean;
   isPrivate: boolean;
   externalUrl?: string;
+  platform?: PlatformType;
+  subscribersCount?: number;
+  channelUrl?: string;
 }
 
 export interface FetchResult {
@@ -56,6 +71,7 @@ export interface FetchResult {
 }
 
 export interface DownloadOptions {
+  platform?: PlatformType;
   quality: 'original' | 'hd';
   organizeFolders: boolean;
   includeCaptions: boolean;
@@ -63,6 +79,10 @@ export interface DownloadOptions {
   includeCsv: boolean;
   metadataOnly: boolean;
   zipName: string;
+  ytQuality?: YouTubeQuality;
+  ytFormat?: YouTubeFormat;
+  includeThumbnails?: boolean;
+  includeSubtitles?: boolean;
 }
 
 export interface DownloadJobStatus {
@@ -87,11 +107,14 @@ export interface DownloadJobStatus {
 export type ThemeId = 'indigo' | 'sunset' | 'ocean' | 'emerald' | 'violet' | 'amber';
 export type ColorMode = 'light' | 'dark';
 
+export type InspectTab = 'posts' | 'reels' | 'stories' | 'highlights' | 'videos' | 'shorts' | 'playlists';
+
 export interface InspectJobStatus {
   jobId: string;
   status: 'running' | 'done' | 'error';
-  kind: 'profile' | 'post';
-  tab: 'posts' | 'reels' | 'stories' | 'highlights';
+  platform: PlatformType;
+  kind: 'profile' | 'post' | 'channel' | 'video' | 'playlist';
+  tab: InspectTab;
   stageLabel: string;
   percent: number;
   profile: InstagramProfile | null;

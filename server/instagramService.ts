@@ -1,12 +1,15 @@
 import crypto from 'node:crypto';
 import { apifyPool } from './apifyPool';
+import { isYouTubeInput, parseYouTubeInput, scrapeYouTubeTarget } from './youtubeService';
 import type {
   ContentSource,
   FetchResult,
   InspectJobStatus,
+  InspectTab,
   InstagramMediaItem,
   InstagramProfile,
   MediaSlide,
+  PlatformType,
 } from '../src/types/instagram';
 
 export interface ParsedInstagramTarget {
@@ -533,18 +536,89 @@ function mergeUniqueMedia(existing: InstagramMediaItem[], incoming: InstagramMed
 
 export function startInspectJob(
   query: string,
-  tab: 'posts' | 'reels' | 'stories' | 'highlights' = 'posts',
+  tab: InspectTab = 'posts',
   limit = 50,
-  existingProfile: InstagramProfile | null = null
+  existingProfile: InstagramProfile | null = null,
+  requestedPlatform?: PlatformType
 ): InspectJobStatus {
+  const detectedPlatform: PlatformType =
+    isYouTubeInput(query) ? 'youtube' : requestedPlatform === 'youtube' ? 'youtube' : 'instagram';
+
+  if (detectedPlatform === 'youtube') {
+    const ytParsed = parseYouTubeInput(query);
+    const ytTab: 'videos' | 'shorts' | 'playlists' =
+      ytParsed.kind === 'short' || tab === 'shorts'
+        ? 'shorts'
+        : ytParsed.kind === 'playlist' || tab === 'playlists'
+          ? 'playlists'
+          : 'videos';
+    const desiredLimit = Math.max(1, Math.min(Number(limit) || 50, 500));
+
+    const jobId = crypto.randomUUID();
+    const job: InspectJobStatus = {
+      jobId,
+      status: 'running',
+      platform: 'youtube',
+      kind:
+        ytParsed.kind === 'video' || ytParsed.kind === 'short'
+          ? 'video'
+          : ytParsed.kind === 'playlist'
+            ? 'playlist'
+            : 'channel',
+      tab: ytTab,
+      stageLabel:
+        ytParsed.kind === 'video' || ytParsed.kind === 'short'
+          ? 'Fetching YouTube video details…'
+          : ytParsed.kind === 'playlist'
+            ? 'Loading YouTube playlist…'
+            : `Loading YouTube ${ytTab}…`,
+      percent: 12,
+      profile: existingProfile,
+      items: [],
+      hasMore: false,
+      createdAt: Date.now(),
+    };
+
+    inspectJobs.set(jobId, job);
+
+    void (async () => {
+      try {
+        const result = await scrapeYouTubeTarget(ytParsed, ytTab, desiredLimit, (partialProf, partialItems) => {
+          if (partialProf && !job.profile) job.profile = partialProf;
+          job.items = partialItems.slice(0, desiredLimit);
+          job.percent = Math.min(92, 20 + Math.round((job.items.length / desiredLimit) * 72));
+          job.stageLabel = `Loaded ${job.items.length} YouTube ${ytTab}…`;
+        });
+
+        if (result.profile) job.profile = result.profile;
+        job.items = result.items.slice(0, desiredLimit);
+        job.hasMore = result.hasMore;
+        job.percent = 100;
+        job.stageLabel = `Loaded ${job.items.length} YouTube ${ytTab}`;
+        job.status = 'done';
+      } catch (err) {
+        job.status = 'error';
+        job.error = err instanceof Error ? err.message : 'Failed to load YouTube target.';
+      }
+    })();
+
+    return job;
+  }
+
   const parsed = parseInstagramInput(query);
-  const effectiveTab = parsed.kind === 'story' ? 'stories' : tab;
+  const effectiveTab: 'posts' | 'reels' | 'stories' | 'highlights' =
+    parsed.kind === 'story'
+      ? 'stories'
+      : tab === 'reels' || tab === 'stories' || tab === 'highlights'
+        ? tab
+        : 'posts';
   const desiredLimit = Math.max(1, Math.min(Number(limit) || 50, 1000));
 
   const jobId = crypto.randomUUID();
   const job: InspectJobStatus = {
     jobId,
     status: 'running',
+    platform: 'instagram',
     kind: parsed.kind === 'post' ? 'post' : 'profile',
     tab: effectiveTab,
     stageLabel:
@@ -684,11 +758,18 @@ export function isAllowedInstagramMediaUrl(rawUrl: string): URL {
     '.instagram.com',
     '.apify.com',
     '.apifyusercontent.com',
+    '.ytimg.com',
+    '.ggpht.com',
+    '.googleusercontent.com',
+    '.googlevideo.com',
+    '.youtube.com',
+    '.r2.cloudflarestorage.com',
+    '.cloudflarestorage.com',
   ];
 
   const isAllowed = allowedSuffixes.some((suffix) => host === suffix.slice(1) || host.endsWith(suffix));
   if (!isAllowed) {
-    throw new Error('Host not in Instagram/CDN allowlist');
+    throw new Error('Host not in allowed media CDN allowlist');
   }
 
   return parsed;

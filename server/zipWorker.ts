@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Archiver, ArchiverOptions } from 'archiver';
 import { isAllowedInstagramMediaUrl } from './instagramService';
+import { resolveYouTubeMediaUrls } from './youtubeService';
 import type { DownloadJobStatus, DownloadOptions, InstagramMediaItem } from '../src/types/instagram';
 
 const require = createRequire(import.meta.url);
@@ -33,7 +34,7 @@ setInterval(() => {
   }
 }, 15 * 60 * 1000).unref();
 
-function sanitizeFileSegment(name: string, fallback = 'instagram_archive'): string {
+function sanitizeFileSegment(name: string, fallback = 'media_archive'): string {
   const cleaned = String(name || fallback)
     .replace(/[^a-zA-Z0-9._-]+/g, '_')
     .replace(/^_+|_+$/g, '')
@@ -50,25 +51,33 @@ function escapeCsvCell(val: unknown): string {
 }
 
 function buildMetadataCsv(items: InstagramMediaItem[], includeCaptions: boolean, includeMetadata: boolean): string {
-  const headers = ['shortcode', 'type', 'source', 'url'];
+  const headers = ['platform', 'id', 'title', 'type', 'source', 'url'];
   if (includeMetadata) {
-    headers.push('taken_at', 'likes', 'comments', 'views', 'slides_count', 'owner');
+    headers.push('taken_at', 'duration', 'likes', 'comments', 'views', 'slides_count', 'owner_or_channel');
   }
   if (includeCaptions) {
-    headers.push('caption');
+    headers.push('caption_or_description');
   }
 
   const rows = [headers.join(',')];
   for (const item of items) {
-    const cols: unknown[] = [item.shortcode, item.type, item.source, item.url];
+    const cols: unknown[] = [
+      item.platform || 'instagram',
+      item.shortcode,
+      item.title || '',
+      item.type,
+      item.source,
+      item.url,
+    ];
     if (includeMetadata) {
       cols.push(
         item.timestamp,
+        item.duration || '',
         item.likes ?? 'hidden',
         item.comments,
         item.views ?? 0,
         item.slides.length || 1,
-        item.ownerUsername || ''
+        item.channelName || item.ownerUsername || ''
       );
     }
     if (includeCaptions) {
@@ -83,8 +92,10 @@ function buildMetadataCsv(items: InstagramMediaItem[], includeCaptions: boolean,
 function buildMetadataJson(items: InstagramMediaItem[], includeCaptions: boolean, includeMetadata: boolean): string {
   const exported = items.map((item) => {
     const entry: Record<string, unknown> = {
+      platform: item.platform || 'instagram',
       id: item.id,
       shortcode: item.shortcode,
+      title: item.title || null,
       type: item.type,
       source: item.source,
       url: item.url,
@@ -94,17 +105,18 @@ function buildMetadataJson(items: InstagramMediaItem[], includeCaptions: boolean
     }
     if (includeMetadata) {
       entry.timestamp = item.timestamp;
+      entry.duration = item.duration || null;
       entry.likes = item.likes;
       entry.comments = item.comments;
       entry.views = item.views ?? null;
       entry.width = item.width ?? null;
       entry.height = item.height ?? null;
       entry.slidesCount = item.slides.length || 1;
-      entry.ownerUsername = item.ownerUsername || null;
+      entry.ownerOrChannel = item.channelName || item.ownerUsername || null;
       entry.mediaUrls =
         item.slides.length > 0
           ? item.slides.map((s) => s.videoUrl || s.displayUrl)
-          : [item.videoUrl || item.displayUrl];
+          : [item.downloadUrl || item.videoUrl || item.displayUrl];
     }
     return entry;
   });
@@ -120,11 +132,48 @@ interface MediaDownloadTask {
 
 function buildFileTasks(items: InstagramMediaItem[], options: DownloadOptions): MediaDownloadTask[] {
   const tasks: MediaDownloadTask[] = [];
+  const ytFormat = options.ytFormat || 'mp4';
+  const isAudioOnly = ytFormat === 'mp3' || ytFormat === 'm4a';
 
   items.forEach((item, idx) => {
     const datePrefix = item.timestamp ? item.timestamp.slice(0, 10) : 'media';
-    const baseName = `${String(idx + 1).padStart(4, '0')}_${datePrefix}_${sanitizeFileSegment(item.shortcode, item.id)}`;
+    const rawLabel = item.title ? sanitizeFileSegment(item.title, item.shortcode) : sanitizeFileSegment(item.shortcode, item.id);
+    const baseName = `${String(idx + 1).padStart(4, '0')}_${datePrefix}_${rawLabel}`;
 
+    if (item.platform === 'youtube') {
+      const folder = options.organizeFolders
+        ? isAudioOnly
+          ? 'audio/'
+          : item.source === 'short'
+            ? 'shorts/'
+            : 'videos/'
+        : '';
+
+      const mediaUrl = item.downloadUrl || item.videoUrl;
+      if (mediaUrl) {
+        const fileName = `${baseName}.${ytFormat}`;
+        tasks.push({
+          archivePath: `${folder}${fileName}`,
+          remoteUrl: mediaUrl,
+          itemIndex: idx,
+          label: fileName,
+        });
+      }
+
+      if (options.includeThumbnails && item.displayUrl) {
+        const thumbFolder = options.organizeFolders ? 'thumbnails/' : '';
+        const thumbFile = `${baseName}_thumb.jpg`;
+        tasks.push({
+          archivePath: `${thumbFolder}${thumbFile}`,
+          remoteUrl: item.displayUrl,
+          itemIndex: idx,
+          label: thumbFile,
+        });
+      }
+      return;
+    }
+
+    // Instagram media tasks
     let folder = '';
     if (options.organizeFolders) {
       if (item.source === 'story') folder = 'stories/';
@@ -146,7 +195,7 @@ function buildFileTasks(items: InstagramMediaItem[], options: DownloadOptions): 
           archivePath: `${slideSubfolder}${fileName}`,
           remoteUrl,
           itemIndex: idx,
-          label: `${fileName}`,
+          label: fileName,
         });
       });
     } else {
@@ -197,7 +246,7 @@ async function fetchMediaBuffer(rawUrl: string): Promise<Buffer> {
 
 export function startDownloadJob(items: InstagramMediaItem[], options: DownloadOptions): DownloadJobStatus {
   const jobId = crypto.randomUUID();
-  const baseZipName = sanitizeFileSegment(options.zipName.replace(/\.(zip|json|csv)$/i, ''), 'instagram_archive');
+  const baseZipName = sanitizeFileSegment(options.zipName.replace(/\.(zip|json|csv)$/i, ''), 'media_archive');
 
   if (options.metadataOnly) {
     const isCsvOnly = options.includeCsv && !options.includeCaptions && !options.includeMetadata;
@@ -235,25 +284,26 @@ export function startDownloadJob(items: InstagramMediaItem[], options: DownloadO
     return status;
   }
 
-  const tasks = buildFileTasks(items, options);
   const fileName = `${baseZipName}.zip`;
   const zipPath = path.resolve(JOBS_DIR, `${jobId}.zip`);
   if (!zipPath.startsWith(JOBS_DIR + path.sep)) {
     throw new Error('Invalid output path');
   }
 
+  const hasYouTube = items.some((i) => i.platform === 'youtube') || options.platform === 'youtube';
+
   const status: DownloadJobStatus = {
     jobId,
     status: 'processing',
     totalItems: items.length,
     processedItems: 0,
-    totalFiles: tasks.length,
+    totalFiles: items.length,
     processedFiles: 0,
     failedFiles: 0,
     bytesDownloaded: 0,
     speedBps: 0,
-    percent: 0,
-    currentLabel: 'Initializing parallel ZIP engine…',
+    percent: 2,
+    currentLabel: hasYouTube ? 'Resolving YouTube HD streams…' : 'Initializing parallel ZIP engine…',
     fileName,
     createdAt: Date.now(),
   };
@@ -261,7 +311,7 @@ export function startDownloadJob(items: InstagramMediaItem[], options: DownloadO
   jobs.set(jobId, status);
   jobFilePaths.set(jobId, zipPath);
 
-  void processZipJob(jobId, zipPath, items, tasks, options);
+  void processZipJob(jobId, zipPath, items, options, hasYouTube);
 
   return status;
 }
@@ -270,8 +320,8 @@ async function processZipJob(
   jobId: string,
   zipPath: string,
   items: InstagramMediaItem[],
-  tasks: MediaDownloadTask[],
-  options: DownloadOptions
+  options: DownloadOptions,
+  hasYouTube: boolean
 ): Promise<void> {
   const job = jobs.get(jobId);
   if (!job) return;
@@ -289,6 +339,33 @@ async function processZipJob(
   archive.pipe(output);
 
   try {
+    let workingItems = items;
+    const progressBase = hasYouTube ? 45 : 0;
+
+    if (hasYouTube) {
+      const ytItems = items.filter((i) => i.platform === 'youtube' && !i.downloadUrl);
+      if (ytItems.length > 0) {
+        const resolvedMap = await resolveYouTubeMediaUrls(
+          ytItems,
+          options.ytQuality || '1080p',
+          options.ytFormat || 'mp4',
+          (resolved, total) => {
+            job.currentLabel = `Extracting YouTube streams (${resolved}/${total})…`;
+            job.percent = Math.min(44, Math.round((resolved / Math.max(1, total)) * 44));
+          }
+        );
+
+        workingItems = items.map((item) => {
+          if (item.platform !== 'youtube' || item.downloadUrl) return item;
+          const match = resolvedMap.get(item.id) || resolvedMap.get(item.shortcode);
+          return match ? { ...item, downloadUrl: match } : item;
+        });
+      }
+    }
+
+    const tasks = buildFileTasks(workingItems, options);
+    job.totalFiles = tasks.length;
+
     const completedItemIndices = new Set<number>();
     const concurrency = 6;
     let cursor = 0;
@@ -310,20 +387,34 @@ async function processZipJob(
           job.processedItems = completedItemIndices.size;
           const elapsedSecs = Math.max(0.2, (Date.now() - startedAt) / 1000);
           job.speedBps = Math.round(job.bytesDownloaded / elapsedSecs);
-          job.percent = tasks.length > 0 ? Math.min(98, Math.round((job.processedFiles / tasks.length) * 98)) : 98;
+          const span = 98 - progressBase;
+          job.percent =
+            tasks.length > 0
+              ? Math.min(98, progressBase + Math.round((job.processedFiles / tasks.length) * span))
+              : 98;
         }
       }
     };
 
     await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, tasks.length)) }, () => worker()));
 
+    if (options.includeSubtitles) {
+      const subFolder = options.organizeFolders ? 'subtitles/' : '';
+      workingItems.forEach((item, idx) => {
+        if (item.subtitlesText) {
+          const name = `${String(idx + 1).padStart(4, '0')}_${sanitizeFileSegment(item.title || item.shortcode, item.id)}.srt`;
+          archive.append(item.subtitlesText, { name: `${subFolder}${name}` });
+        }
+      });
+    }
+
     if (options.includeCaptions || options.includeMetadata) {
-      const jsonStr = buildMetadataJson(items, options.includeCaptions, options.includeMetadata);
+      const jsonStr = buildMetadataJson(workingItems, options.includeCaptions, options.includeMetadata);
       archive.append(jsonStr, { name: 'metadata.json' });
     }
 
     if (options.includeCsv) {
-      const csvStr = buildMetadataCsv(items, options.includeCaptions, options.includeMetadata);
+      const csvStr = buildMetadataCsv(workingItems, options.includeCaptions, options.includeMetadata);
       archive.append(csvStr, { name: 'metadata.csv' });
     }
 
@@ -333,7 +424,7 @@ async function processZipJob(
 
     job.status = 'ready';
     job.percent = 100;
-    job.processedItems = items.length;
+    job.processedItems = workingItems.length;
     job.currentLabel = 'Ready to download';
     job.downloadUrl = `/api/v1/instagram/download/${jobId}/file`;
   } catch (err) {

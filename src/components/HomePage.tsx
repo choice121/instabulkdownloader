@@ -2,23 +2,24 @@ import {
   ArrowRight,
   CircleDashed,
   Download,
-  FileArchive,
   FileSpreadsheet,
   Film,
   Image as ImageIcon,
   Layers,
   Link2,
+  ListVideo,
+  Music,
+  PlaySquare,
   ShieldCheck,
   Sparkles,
-  UserCircle2,
   Zap,
 } from 'lucide-react';
 import { FormEvent, useState } from 'react';
-import type { ColorMode, ThemeId } from '../types/instagram';
+import type { ColorMode, PlatformType, ThemeId } from '../types/instagram';
 import { ThemeControls } from './ThemeControls';
 
 interface HomePageProps {
-  onLaunchSearch: (query: string) => void;
+  onLaunchSearch: (query: string, platform: PlatformType) => void;
   onNavigate: (path: string) => void;
   theme: ThemeId;
   mode: ColorMode;
@@ -28,61 +29,72 @@ interface HomePageProps {
 
 const TOOL_CARDS = [
   {
-    path: '/instagram-downloader',
-    title: 'Bulk Profile Downloader',
-    desc: 'Load an entire profile and download unlimited posts, videos, and carousels in one ZIP.',
-    icon: Layers,
+    path: '/youtube-downloader',
+    title: 'YouTube 4K & HD Downloader',
+    desc: 'Save YouTube videos, full channels, or search results in muxed 4K/1080p MP4 with thumbnails and SRT subtitles.',
+    icon: PlaySquare,
+    tag: 'YouTube',
   },
   {
-    path: '/instagram-reels-downloader',
-    title: 'Reels Downloader',
-    desc: 'Save MP4 Instagram Reels with original audio and zero watermarks in bulk.',
+    path: '/youtube-shorts-downloader',
+    title: 'YouTube Shorts Bulk Saver',
+    desc: 'Extract all vertical Shorts from any creator channel or single Shorts link in full MP4 quality.',
     icon: Film,
+    tag: 'YouTube',
+  },
+  {
+    path: '/youtube-mp3-extractor',
+    title: 'YouTube MP3 & Playlist Archiver',
+    desc: 'Convert videos or entire YouTube playlists into MP3 / M4A audio files packaged cleanly in one ZIP.',
+    icon: Music,
+    tag: 'YouTube',
+  },
+  {
+    path: '/instagram-downloader',
+    title: 'Instagram Bulk Profile Downloader',
+    desc: 'Load an entire Instagram profile and download unlimited posts, videos, and carousels in one ZIP.',
+    icon: Layers,
+    tag: 'Instagram',
   },
   {
     path: '/instagram-story-downloader',
-    title: 'Stories & Highlights',
-    desc: 'Archive active 24-hour stories and permanent profile highlights by username or link.',
+    title: 'Reels, Stories & Highlights',
+    desc: 'Archive MP4 Reels, active 24-hour stories, and permanent highlights by @username or direct link.',
     icon: CircleDashed,
-  },
-  {
-    path: '/instagram-carousel-downloader',
-    title: 'Carousel Downloader',
-    desc: 'Preview and grab every slide from multi-photo and multi-video carousel posts.',
-    icon: FileArchive,
-  },
-  {
-    path: '/instagram-profile-picture-downloader',
-    title: 'HD Profile Picture',
-    desc: 'View and save any Instagram avatar at maximum original resolution.',
-    icon: UserCircle2,
+    tag: 'Instagram',
   },
   {
     path: '/instagram-scraper',
     title: 'CSV & JSON Metadata Scraper',
-    desc: 'Export captions, likes, comment counts, dates, and media links to Excel or Sheets.',
+    desc: 'Export titles, captions, views, likes, comments, durations, and URLs from both platforms to CSV/JSON.',
     icon: FileSpreadsheet,
+    tag: 'Both Platforms',
   },
 ];
 
 const FAQS = [
   {
     q: 'Do I need an account, login, or credits?',
-    a: 'No. Every tool is completely free and unlimited—no signup, no Instagram password, and no credit limits. Paste a username or URL and download immediately.',
+    a: 'No. Every Instagram and YouTube tool is completely free and unlimited—no signup, no passwords, and no credit limits.',
   },
   {
-    q: 'What links and inputs are supported?',
-    a: 'You can enter any public @username, full profile URL (instagram.com/username), single post URL (/p/...), Reel URL (/reel/...), or Story URL (/stories/username/...).',
+    q: 'What YouTube links and resolutions are supported?',
+    a: 'Paste any YouTube watch URL, Shorts link, youtu.be link, playlist URL, @channel handle, or search topic. Download muxed MP4/WebM up to 2160p (4K), MP3/M4A audio, HD thumbnails, and .srt subtitles.',
   },
   {
-    q: 'Can I download Stories, Reels, Videos, and Carousels?',
-    a: 'Yes. Switch between Posts, Reels, Stories, and Highlights inside the workspace, filter by Photos, Videos, or Carousels, and bundle everything into one organized ZIP.',
+    q: 'What Instagram links and inputs are supported?',
+    a: 'Enter any public @username, profile URL (instagram.com/username), single post URL (/p/...), Reel URL (/reel/...), or Story URL (/stories/username/...).',
   },
   {
-    q: 'How are files packaged and named?',
-    a: 'All selected media is downloaded concurrently in full original quality and organized cleanly into folders (photos/, videos/, reels/, carousels/, stories/) with optional metadata.json and metadata.csv.',
+    q: 'How are bulk ZIP archives organized?',
+    a: 'Instagram items group cleanly into photos/, videos/, reels/, carousels/, stories/. YouTube exports group into videos/, shorts/, audio/, thumbnails/, and subtitles/ alongside metadata.json and metadata.csv.',
   },
 ];
+
+function looksLikeYouTube(value: string): boolean {
+  const s = value.toLowerCase();
+  return s.includes('youtube.com') || s.includes('youtu.be');
+}
 
 export function HomePage({
   onLaunchSearch,
@@ -93,11 +105,22 @@ export function HomePage({
   onModeToggle,
 }: HomePageProps) {
   const [heroInput, setHeroInput] = useState('');
+  const [platform, setPlatform] = useState<PlatformType>('instagram');
+
+  const handleInputChange = (val: string) => {
+    setHeroInput(val);
+    if (looksLikeYouTube(val)) {
+      setPlatform('youtube');
+    } else if (val.toLowerCase().includes('instagram.com') || val.toLowerCase().includes('instagr.am')) {
+      setPlatform('instagram');
+    }
+  };
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (!heroInput.trim()) return;
-    onLaunchSearch(heroInput.trim());
+    const detected = looksLikeYouTube(heroInput) ? 'youtube' : platform;
+    onLaunchSearch(heroInput.trim(), detected);
   };
 
   return (
@@ -106,27 +129,67 @@ export function HomePage({
       <section className="border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-16 sm:px-6 lg:py-24">
         <div className="mx-auto max-w-4xl text-center">
           <p className="text-xs font-semibold uppercase tracking-wider accent-text">
-            Free · Unlimited · No Login Required
+            Instagram + YouTube · Free · Unlimited · No Login
           </p>
           <h1 className="mt-3 font-display text-4xl font-extrabold tracking-tight text-[var(--text-primary)] [text-wrap:balance] sm:text-5xl">
-            Instagram bulk downloader — <span className="accent-text">save an entire profile in one click</span>
+            Bulk download <span className="accent-text">Instagram &amp; YouTube</span> in one click
           </h1>
           <p className="mx-auto mt-4 max-w-2xl text-base leading-relaxed text-[var(--text-secondary)]">
-            Posts, reels, videos, carousels, stories, and highlights in full original quality. Paste any @username or Instagram link and download unlimited items as a single organized ZIP.
+            Archive Instagram posts, reels, stories, and carousels — plus YouTube 4K MP4 videos, Shorts, playlists, MP3 audio, and subtitles in one organized ZIP.
           </p>
+
+          {/* Platform Toggle */}
+          <div className="mt-8 flex justify-center">
+            <div
+              className="inline-flex rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1"
+              role="tablist"
+              aria-label="Target platform"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={platform === 'instagram'}
+                onClick={() => setPlatform('instagram')}
+                className={`rounded-lg px-4 py-1.5 text-xs font-semibold transition ${
+                  platform === 'instagram'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                Instagram
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={platform === 'youtube'}
+                onClick={() => setPlatform('youtube')}
+                className={`rounded-lg px-4 py-1.5 text-xs font-semibold transition ${
+                  platform === 'youtube'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                YouTube
+              </button>
+            </div>
+          </div>
 
           <form
             onSubmit={handleSubmit}
-            className="surface-subtle mx-auto mt-8 flex max-w-2xl flex-col gap-2 rounded-2xl p-2 shadow-sm sm:flex-row sm:items-center"
+            className="surface-subtle mx-auto mt-3 flex max-w-2xl flex-col gap-2 rounded-2xl p-2 shadow-sm sm:flex-row sm:items-center"
           >
             <div className="flex flex-1 items-center gap-2.5 px-3">
               <Link2 className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
               <input
                 type="text"
                 value={heroInput}
-                onChange={(e) => setHeroInput(e.target.value)}
-                placeholder="Paste profile URL, @username, or post / reel link"
-                aria-label="Instagram profile URL or username"
+                onChange={(e) => handleInputChange(e.target.value)}
+                placeholder={
+                  platform === 'youtube'
+                    ? 'Paste YouTube video, Shorts, playlist, @channel URL, or search topic'
+                    : 'Paste Instagram @username, profile URL, or post / reel / story link'
+                }
+                aria-label="Media URL or handle"
                 className="w-full bg-transparent py-2.5 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
               />
             </div>
@@ -142,19 +205,19 @@ export function HomePage({
 
           <div className="mt-5 flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-xs font-medium text-[var(--text-secondary)]">
             <span className="inline-flex items-center gap-1.5">
-              <ImageIcon className="h-3.5 w-3.5 accent-text" /> Photos
+              <PlaySquare className="h-3.5 w-3.5 accent-text" /> YouTube 4K MP4 &amp; Shorts
             </span>
             <span aria-hidden="true">·</span>
             <span className="inline-flex items-center gap-1.5">
-              <Film className="h-3.5 w-3.5 accent-text" /> Reels &amp; Videos
+              <Music className="h-3.5 w-3.5 accent-text" /> MP3 / M4A Audio
             </span>
             <span aria-hidden="true">·</span>
             <span className="inline-flex items-center gap-1.5">
-              <Layers className="h-3.5 w-3.5 accent-text" /> Carousels
+              <ListVideo className="h-3.5 w-3.5 accent-text" /> Playlists &amp; Channels
             </span>
             <span aria-hidden="true">·</span>
             <span className="inline-flex items-center gap-1.5">
-              <CircleDashed className="h-3.5 w-3.5 accent-text" /> Stories &amp; Highlights
+              <ImageIcon className="h-3.5 w-3.5 accent-text" /> IG Posts, Reels &amp; Stories
             </span>
           </div>
 
@@ -176,38 +239,38 @@ export function HomePage({
             Download in 3 simple steps
           </h2>
           <p className="mt-2 text-sm text-[var(--text-secondary)]">
-            No extensions, no passwords, and no post limits.
+            Automatic platform detection for Instagram and YouTube — zero extensions, no passwords.
           </p>
         </div>
 
         <div className="mt-10 grid gap-6 md:grid-cols-3">
           <article className="surface-card rounded-2xl p-6">
-            <p className="font-mono text-xs font-semibold accent-text">01. Paste Username or Link</p>
+            <p className="font-mono text-xs font-semibold accent-text">01. Paste Any Link or Handle</p>
             <h3 className="mt-2 font-display text-lg font-bold text-[var(--text-primary)]">
-              Instant profile &amp; URL detection
+              Auto-detects YouTube &amp; Instagram
             </h3>
             <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">
-              Drop any public @username, profile link, reel URL, or story link into the bar above to load its media immediately.
+              Drop any YouTube video, Short, playlist, @channel, or search keyword—or any public Instagram profile, reel, or story link.
             </p>
           </article>
 
           <article className="surface-card rounded-2xl p-6">
-            <p className="font-mono text-xs font-semibold accent-text">02. Select Unlimited Content</p>
+            <p className="font-mono text-xs font-semibold accent-text">02. Choose Format &amp; Quality</p>
             <h3 className="mt-2 font-display text-lg font-bold text-[var(--text-primary)]">
-              Filter &amp; preview before saving
+              Filter, preview, and pick resolution
             </h3>
             <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">
-              Switch between Posts, Reels, Stories, and Highlights. Inspect carousel slides in the lightbox, select any number of posts, or hit Select All.
+              Preview videos, carousels, and captions. Pick MP4 (up to 2160p 4K), MP3/M4A audio, WebM, HD thumbnails, or SRT subtitles.
             </p>
           </article>
 
           <article className="surface-card rounded-2xl p-6">
-            <p className="font-mono text-xs font-semibold accent-text">03. Download Organized ZIP</p>
+            <p className="font-mono text-xs font-semibold accent-text">03. Save Single File or ZIP</p>
             <h3 className="mt-2 font-display text-lg font-bold text-[var(--text-primary)]">
-              Full resolution + CSV/JSON metadata
+              Muxed media + CSV/JSON metadata
             </h3>
             <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">
-              Our parallel server engine packages every selected photo, video, and carousel slide into a clean ZIP archive with optional captions and CSV spreadsheets.
+              Grab single tracks instantly or let our parallel server engine package dozens of videos, slides, and spreadsheets into one ZIP.
             </p>
           </article>
         </div>
@@ -218,20 +281,30 @@ export function HomePage({
         <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
           <div>
             <h2 className="font-display text-2xl font-bold tracking-tight text-[var(--text-primary)] sm:text-3xl">
-              Every Instagram downloader tool in one workspace
+              Every YouTube &amp; Instagram tool in one workspace
             </h2>
             <p className="mt-2 text-sm text-[var(--text-secondary)]">
-              Jump directly into any specialized format mode.
+              Jump straight into a dedicated workflow for either platform.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => onNavigate('/instagram-downloader')}
-            className="inline-flex items-center gap-1.5 text-sm font-semibold accent-text hover:underline"
-          >
-            <span>Open Full Downloader</span>
-            <ArrowRight className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-4">
+            <button
+              type="button"
+              onClick={() => onNavigate('/youtube-downloader')}
+              className="inline-flex items-center gap-1.5 text-sm font-semibold accent-text hover:underline"
+            >
+              <span>YouTube Studio</span>
+              <ArrowRight className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('/instagram-downloader')}
+              className="inline-flex items-center gap-1.5 text-sm font-semibold accent-text hover:underline"
+            >
+              <span>Instagram Studio</span>
+              <ArrowRight className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         <div className="mt-8 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
@@ -245,8 +318,13 @@ export function HomePage({
                 className="surface-card group flex flex-col justify-between rounded-2xl p-6 text-left transition hover:border-[var(--accent)]"
               >
                 <div>
-                  <div className="accent-soft-bg accent-text inline-flex h-10 w-10 items-center justify-center rounded-xl">
-                    <Icon className="h-5 w-5" />
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="accent-soft-bg accent-text inline-flex h-10 w-10 items-center justify-center rounded-xl">
+                      <Icon className="h-5 w-5" />
+                    </div>
+                    <span className="font-mono text-[11px] font-medium text-[var(--text-muted)]">
+                      {card.tag}
+                    </span>
                   </div>
                   <h3 className="mt-4 font-display text-base font-bold text-[var(--text-primary)]">
                     {card.title}
@@ -271,12 +349,12 @@ export function HomePage({
               Built for fast, uninterrupted bulk archiving
             </h2>
             <p className="text-sm leading-relaxed text-[var(--text-secondary)]">
-              Backed by multi-account Apify token failover and a concurrent ZIP streaming pipeline, the downloader keeps running smoothly across large profiles, reels, and active stories.
+              Backed by multi-account Apify token failover, automatic DASH stream muxing for 1080p/4K YouTube, and a concurrent ZIP streaming pipeline.
             </p>
             <div className="space-y-3 pt-2 text-sm text-[var(--text-secondary)]">
               <div className="flex items-start gap-2.5">
                 <Zap className="mt-0.5 h-4 w-4 shrink-0 accent-text" />
-                <span>Parallel CDN fetching streams photos and MP4 videos straight into one ZIP archive.</span>
+                <span>Parallel CDN fetching streams photos, muxed MP4 videos, and MP3 tracks straight into one ZIP archive.</span>
               </div>
               <div className="flex items-start gap-2.5">
                 <Sparkles className="mt-0.5 h-4 w-4 shrink-0 accent-text" />

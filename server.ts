@@ -15,7 +15,8 @@ import {
   startInspectJob,
 } from './server/instagramService';
 import { getDownloadJob, getDownloadJobFile, startDownloadJob } from './server/zipWorker';
-import type { DownloadOptions, InstagramMediaItem } from './src/types/instagram';
+import { resolveYouTubeMediaUrls } from './server/youtubeService';
+import type { DownloadOptions, InspectTab, InstagramMediaItem, PlatformType } from './src/types/instagram';
 
 async function startServer() {
   await apifyPool.initVault();
@@ -36,18 +37,44 @@ async function startServer() {
     });
   });
 
-  // Non-blocking async inspect start (returns immediately with jobId, streams partial results)
+  // Non-blocking async inspect start (auto-detects Instagram vs YouTube, streams partial results)
   app.post('/api/v1/instagram/inspect/start', (req, res) => {
     try {
-      const { query, limit = 50, tab = 'posts', existingProfile = null } = req.body || {};
-      const validTab = ['posts', 'reels', 'stories', 'highlights'].includes(tab)
-        ? (tab as 'posts' | 'reels' | 'stories' | 'highlights')
-        : 'posts';
-      const job = startInspectJob(String(query || ''), validTab, Number(limit) || 50, existingProfile || null);
+      const { query, limit = 50, tab = 'posts', existingProfile = null, platform } = req.body || {};
+      const validTabs: InspectTab[] = ['posts', 'reels', 'stories', 'highlights', 'videos', 'shorts', 'playlists'];
+      const validTab: InspectTab = validTabs.includes(tab) ? tab : 'posts';
+      const reqPlatform: PlatformType | undefined =
+        platform === 'youtube' ? 'youtube' : platform === 'instagram' ? 'instagram' : undefined;
+      const job = startInspectJob(
+        String(query || ''),
+        validTab,
+        Number(limit) || 50,
+        existingProfile || null,
+        reqPlatform
+      );
       return res.json(job);
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Invalid Instagram username or URL.';
+      const message = err instanceof Error ? err.message : 'Invalid Instagram or YouTube URL.';
       return res.status(400).json({ error: message });
+    }
+  });
+
+  // Resolve a single YouTube video/short into a direct muxed MP4/MP3 stream URL
+  app.post('/api/v1/youtube/resolve', async (req, res) => {
+    try {
+      const { item, quality = '1080p', format = 'mp4' } = req.body || {};
+      if (!item?.url) {
+        return res.status(400).json({ error: 'Missing YouTube item URL.' });
+      }
+      const resolved = await resolveYouTubeMediaUrls([item as InstagramMediaItem], quality, format);
+      const url = resolved.get(item.id) || resolved.get(item.shortcode);
+      if (!url) {
+        return res.status(502).json({ error: 'Could not resolve downloadable YouTube stream. Try 720p or another format.' });
+      }
+      return res.json({ downloadUrl: url });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to resolve YouTube stream.';
+      return res.status(500).json({ error: message });
     }
   });
 
@@ -214,13 +241,18 @@ async function startServer() {
       }
 
       const normalizedOptions: DownloadOptions = {
+        platform: options?.platform,
         quality: options?.quality === 'hd' ? 'hd' : 'original',
         organizeFolders: options?.organizeFolders !== false,
         includeCaptions: Boolean(options?.includeCaptions),
         includeMetadata: Boolean(options?.includeMetadata),
         includeCsv: Boolean(options?.includeCsv),
         metadataOnly: Boolean(options?.metadataOnly),
-        zipName: String(options?.zipName || 'instagram_archive'),
+        zipName: String(options?.zipName || 'media_archive'),
+        ytQuality: options?.ytQuality || '1080p',
+        ytFormat: options?.ytFormat || 'mp4',
+        includeThumbnails: Boolean(options?.includeThumbnails),
+        includeSubtitles: Boolean(options?.includeSubtitles),
       };
 
       const job = startDownloadJob(items, normalizedOptions);

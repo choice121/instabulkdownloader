@@ -1,7 +1,19 @@
-import { Check, ChevronLeft, ChevronRight, Download, Eye, Heart, MessageCircle, X } from 'lucide-react';
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  Eye,
+  FileText,
+  Heart,
+  Loader2,
+  MessageCircle,
+  Play,
+  X,
+} from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { formatCount, proxyDownloadUrl, proxyMediaUrl } from '../lib/format';
-import type { InstagramMediaItem } from '../types/instagram';
+import type { InstagramMediaItem, YouTubeFormat, YouTubeQuality } from '../types/instagram';
 
 interface CarouselLightboxProps {
   item: InstagramMediaItem | null;
@@ -10,12 +22,25 @@ interface CarouselLightboxProps {
   onClose: () => void;
 }
 
+const YT_QUALITIES: YouTubeQuality[] = ['2160p', '1440p', '1080p', '720p', '480p', '360p'];
+const YT_FORMATS: YouTubeFormat[] = ['mp4', 'mp3', 'm4a', 'webm'];
+
 export function CarouselLightbox({ item, selected, onToggleSelect, onClose }: CarouselLightboxProps) {
   const [slideIndex, setSlideIndex] = useState(0);
+  const [ytQuality, setYtQuality] = useState<YouTubeQuality>('1080p');
+  const [ytFormat, setYtFormat] = useState<YouTubeFormat>('mp4');
+  const [resolving, setResolving] = useState(false);
+  const [resolvedUrl, setResolvedUrl] = useState<string | null>(null);
+  const [resolveError, setResolveError] = useState('');
+  const [detailTab, setDetailTab] = useState<'caption' | 'subtitles'>('caption');
 
   useEffect(() => {
     setSlideIndex(0);
-  }, [item?.id]);
+    setResolvedUrl(item?.downloadUrl || null);
+    setResolveError('');
+    setResolving(false);
+    setDetailTab('caption');
+  }, [item?.id, item?.downloadUrl]);
 
   useEffect(() => {
     if (!item) return;
@@ -33,18 +58,77 @@ export function CarouselLightbox({ item, selected, onToggleSelect, onClose }: Ca
 
   if (!item) return null;
 
+  const isYouTube = item.platform === 'youtube';
   const hasSlides = item.slides.length > 0;
   const activeSlide = hasSlides ? item.slides[slideIndex] || item.slides[0] : null;
-  const isVideo = activeSlide ? activeSlide.isVideo && Boolean(activeSlide.videoUrl) : item.type === 'video' && Boolean(item.videoUrl);
-  const mediaSrc = activeSlide
-    ? isVideo
-      ? activeSlide.videoUrl!
-      : activeSlide.displayUrl
-    : isVideo
-      ? item.videoUrl!
-      : item.displayUrl;
+  const isVideo = isYouTube
+    ? Boolean(resolvedUrl)
+    : activeSlide
+      ? activeSlide.isVideo && Boolean(activeSlide.videoUrl)
+      : item.type === 'video' && Boolean(item.videoUrl);
 
-  const singleFileName = `${item.ownerUsername || 'instagram'}_${item.shortcode}${hasSlides ? `_slide_${slideIndex + 1}` : ''}.${isVideo ? 'mp4' : 'jpg'}`;
+  const mediaSrc = isYouTube
+    ? resolvedUrl || item.displayUrl
+    : activeSlide
+      ? isVideo
+        ? activeSlide.videoUrl!
+        : activeSlide.displayUrl
+      : isVideo
+        ? item.videoUrl!
+        : item.displayUrl;
+
+  const baseName = `${(item.channelName || item.ownerUsername || 'media').replace(/[^a-zA-Z0-9._-]+/g, '_')}_${item.shortcode}`;
+  const singleFileName = isYouTube
+    ? `${baseName}_${ytQuality}.${ytFormat}`
+    : `${baseName}${hasSlides ? `_slide_${slideIndex + 1}` : ''}.${isVideo ? 'mp4' : 'jpg'}`;
+
+  const handleResolveYouTube = async (autoTriggerDownload = false) => {
+    setResolving(true);
+    setResolveError('');
+    try {
+      const res = await fetch('/api/v1/youtube/resolve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          item,
+          quality: ytQuality,
+          format: ytFormat,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.downloadUrl) {
+        throw new Error(data.error || 'Could not resolve YouTube stream.');
+      }
+      setResolvedUrl(data.downloadUrl);
+      if (autoTriggerDownload) {
+        const a = document.createElement('a');
+        a.href = proxyDownloadUrl(data.downloadUrl, singleFileName);
+        a.download = singleFileName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
+    } catch (err) {
+      setResolveError(err instanceof Error ? err.message : 'Failed to extract stream.');
+    } finally {
+      setResolving(false);
+    }
+  };
+
+  const handleDownloadSubtitles = () => {
+    if (!item.subtitlesText) return;
+    const blob = new Blob([item.subtitlesText], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${baseName}.srt`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const isAudioOutput = isYouTube && (ytFormat === 'mp3' || ytFormat === 'm4a');
 
   return (
     <div
@@ -60,7 +144,54 @@ export function CarouselLightbox({ item, selected, onToggleSelect, onClose }: Ca
       >
         {/* Media Stage */}
         <div className="relative flex min-h-[320px] flex-1 items-center justify-center bg-black">
-          {isVideo ? (
+          {isYouTube ? (
+            resolvedUrl ? (
+              isAudioOutput ? (
+                <div className="flex w-full flex-col items-center gap-4 p-6">
+                  <img
+                    src={proxyMediaUrl(item.displayUrl)}
+                    alt={item.title || item.shortcode}
+                    referrerPolicy="no-referrer"
+                    className="max-h-60 rounded-xl object-contain"
+                  />
+                  <audio
+                    key={resolvedUrl}
+                    src={proxyMediaUrl(resolvedUrl)}
+                    controls
+                    className="w-full max-w-md"
+                  />
+                </div>
+              ) : (
+                <video
+                  key={resolvedUrl}
+                  src={proxyMediaUrl(resolvedUrl)}
+                  poster={proxyMediaUrl(item.displayUrl)}
+                  controls
+                  playsInline
+                  autoPlay
+                  className="max-h-[70vh] w-full object-contain md:max-h-[85vh]"
+                />
+              )
+            ) : (
+              <div className="relative flex h-full w-full items-center justify-center">
+                <img
+                  src={proxyMediaUrl(item.displayUrl)}
+                  alt={item.title || item.shortcode}
+                  referrerPolicy="no-referrer"
+                  className="max-h-[70vh] w-full object-contain md:max-h-[85vh]"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleResolveYouTube(false)}
+                  disabled={resolving}
+                  className="absolute inline-flex items-center gap-2 rounded-full bg-black/80 px-5 py-3 text-xs font-semibold text-white shadow-lg transition hover:bg-black disabled:opacity-60"
+                >
+                  {resolving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
+                  <span>{resolving ? 'Extracting muxed stream…' : 'Load & Play Stream'}</span>
+                </button>
+              </div>
+            )
+          ) : isVideo ? (
             <video
               key={mediaSrc}
               src={proxyMediaUrl(mediaSrc)}
@@ -78,7 +209,7 @@ export function CarouselLightbox({ item, selected, onToggleSelect, onClose }: Ca
             />
           )}
 
-          {hasSlides && item.slides.length > 1 && (
+          {!isYouTube && hasSlides && item.slides.length > 1 && (
             <>
               <button
                 type="button"
@@ -108,23 +239,25 @@ export function CarouselLightbox({ item, selected, onToggleSelect, onClose }: Ca
         {/* Details & Actions Sidebar */}
         <div className="flex w-full flex-col justify-between border-t border-[var(--border-hairline)] p-5 md:w-80 md:border-l md:border-t-0">
           <div className="space-y-4 overflow-y-auto pr-1">
-            <div className="flex items-center justify-between">
-              <div>
-                <p className="font-display text-sm font-semibold text-[var(--text-primary)]">
-                  @{item.ownerUsername || 'instagram'}
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <p className="truncate font-display text-sm font-semibold text-[var(--text-primary)]">
+                  {isYouTube ? item.channelName || item.ownerUsername : `@${item.ownerUsername || 'instagram'}`}
                 </p>
                 <p className="text-xs text-[var(--text-muted)]">
-                  {item.source === 'story'
-                    ? 'Story'
-                    : item.source === 'highlight'
-                      ? item.highlightTitle || 'Highlight'
-                      : item.isReel
-                        ? 'Reel'
-                        : item.type === 'carousel'
-                          ? `Carousel · ${item.slides.length} slides`
-                          : item.type === 'video'
-                            ? 'Video'
-                            : 'Photo'}
+                  {isYouTube
+                    ? `${item.source === 'short' ? 'YouTube Short' : 'YouTube Video'}${item.duration ? ` · ${item.duration}` : ''}`
+                    : item.source === 'story'
+                      ? 'Story'
+                      : item.source === 'highlight'
+                        ? item.highlightTitle || 'Highlight'
+                        : item.isReel
+                          ? 'Reel'
+                          : item.type === 'carousel'
+                            ? `Carousel · ${item.slides.length} slides`
+                            : item.type === 'video'
+                              ? 'Video'
+                              : 'Photo'}
                 </p>
               </div>
               <button
@@ -137,7 +270,19 @@ export function CarouselLightbox({ item, selected, onToggleSelect, onClose }: Ca
               </button>
             </div>
 
+            {isYouTube && item.title && (
+              <h3 className="font-display text-sm font-bold leading-snug text-[var(--text-primary)]">
+                {item.title}
+              </h3>
+            )}
+
             <div className="flex flex-wrap items-center gap-4 border-y border-[var(--border-hairline)] py-2.5 text-xs text-[var(--text-secondary)] tabular-nums">
+              {item.views ? (
+                <span className="inline-flex items-center gap-1">
+                  <Eye className="h-3.5 w-3.5" />
+                  {formatCount(item.views)}
+                </span>
+              ) : null}
               <span className="inline-flex items-center gap-1">
                 <Heart className="h-3.5 w-3.5" />
                 {formatCount(item.likes)}
@@ -146,15 +291,9 @@ export function CarouselLightbox({ item, selected, onToggleSelect, onClose }: Ca
                 <MessageCircle className="h-3.5 w-3.5" />
                 {formatCount(item.comments)}
               </span>
-              {item.views ? (
-                <span className="inline-flex items-center gap-1">
-                  <Eye className="h-3.5 w-3.5" />
-                  {formatCount(item.views)}
-                </span>
-              ) : null}
             </div>
 
-            {hasSlides && item.slides.length > 1 && (
+            {!isYouTube && hasSlides && item.slides.length > 1 && (
               <div className="grid grid-cols-5 gap-1.5">
                 {item.slides.map((slide, idx) => (
                   <button
@@ -176,12 +315,76 @@ export function CarouselLightbox({ item, selected, onToggleSelect, onClose }: Ca
               </div>
             )}
 
-            <p className="max-h-40 overflow-y-auto whitespace-pre-wrap text-xs leading-relaxed text-[var(--text-secondary)]">
-              {item.caption || 'No caption provided.'}
+            {isYouTube && (
+              <div className="space-y-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3">
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="space-y-1 text-[11px] font-semibold text-[var(--text-secondary)]">
+                    <span>Format</span>
+                    <select
+                      value={ytFormat}
+                      onChange={(e) => {
+                        setYtFormat(e.target.value as YouTubeFormat);
+                        setResolvedUrl(null);
+                      }}
+                      className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs uppercase text-[var(--text-primary)]"
+                    >
+                      {YT_FORMATS.map((f) => (
+                        <option key={f} value={f}>
+                          {f.toUpperCase()}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="space-y-1 text-[11px] font-semibold text-[var(--text-secondary)]">
+                    <span>Quality</span>
+                    <select
+                      value={ytQuality}
+                      disabled={isAudioOutput}
+                      onChange={(e) => {
+                        setYtQuality(e.target.value as YouTubeQuality);
+                        setResolvedUrl(null);
+                      }}
+                      className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs text-[var(--text-primary)] disabled:opacity-50"
+                    >
+                      {YT_QUALITIES.map((q) => (
+                        <option key={q} value={q}>
+                          {q}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+                {resolveError && <p className="text-[11px] text-red-600 dark:text-red-400">{resolveError}</p>}
+              </div>
+            )}
+
+            {isYouTube && item.subtitlesText && (
+              <div className="flex gap-2 border-b border-[var(--border-hairline)] pb-1.5 text-xs font-semibold">
+                <button
+                  type="button"
+                  onClick={() => setDetailTab('caption')}
+                  className={detailTab === 'caption' ? 'accent-text' : 'text-[var(--text-muted)]'}
+                >
+                  Description
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDetailTab('subtitles')}
+                  className={detailTab === 'subtitles' ? 'accent-text' : 'text-[var(--text-muted)]'}
+                >
+                  Subtitles (.srt)
+                </button>
+              </div>
+            )}
+
+            <p className="max-h-36 overflow-y-auto whitespace-pre-wrap text-xs leading-relaxed text-[var(--text-secondary)]">
+              {detailTab === 'subtitles' && item.subtitlesText
+                ? item.subtitlesText
+                : item.caption || 'No description provided.'}
             </p>
           </div>
 
-          <div className="mt-4 flex flex-col gap-2 pt-3 border-t border-[var(--border-hairline)]">
+          <div className="mt-4 flex flex-col gap-2 border-t border-[var(--border-hairline)] pt-3">
             <button
               type="button"
               onClick={() => onToggleSelect(item.id)}
@@ -195,14 +398,62 @@ export function CarouselLightbox({ item, selected, onToggleSelect, onClose }: Ca
               <span>{selected ? 'Selected for Bulk ZIP' : 'Add to Bulk Selection'}</span>
             </button>
 
-            <a
-              href={proxyDownloadUrl(mediaSrc, singleFileName)}
-              download={singleFileName}
-              className="accent-btn inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold"
-            >
-              <Download className="h-4 w-4" />
-              <span>Download {hasSlides ? `Slide ${slideIndex + 1}` : isVideo ? 'MP4' : 'JPG'}</span>
-            </a>
+            {isYouTube ? (
+              <>
+                {resolvedUrl ? (
+                  <a
+                    href={proxyDownloadUrl(resolvedUrl, singleFileName)}
+                    download={singleFileName}
+                    className="accent-btn inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold"
+                  >
+                    <Download className="h-4 w-4" />
+                    <span>Save {ytFormat.toUpperCase()} ({isAudioOutput ? 'Audio' : ytQuality})</span>
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={resolving}
+                    onClick={() => void handleResolveYouTube(true)}
+                    className="accent-btn inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-60"
+                  >
+                    {resolving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+                    <span>{resolving ? 'Resolving Stream…' : `Download ${ytFormat.toUpperCase()}`}</span>
+                  </button>
+                )}
+
+                <div className="flex gap-2">
+                  {item.displayUrl && (
+                    <a
+                      href={proxyDownloadUrl(item.displayUrl, `${baseName}_thumb.jpg`)}
+                      download={`${baseName}_thumb.jpg`}
+                      className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>Thumbnail</span>
+                    </a>
+                  )}
+                  {item.subtitlesText && (
+                    <button
+                      type="button"
+                      onClick={handleDownloadSubtitles}
+                      className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                    >
+                      <FileText className="h-3.5 w-3.5" />
+                      <span>.SRT Subs</span>
+                    </button>
+                  )}
+                </div>
+              </>
+            ) : (
+              <a
+                href={proxyDownloadUrl(mediaSrc, singleFileName)}
+                download={singleFileName}
+                className="accent-btn inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold"
+              >
+                <Download className="h-4 w-4" />
+                <span>Download {hasSlides ? `Slide ${slideIndex + 1}` : isVideo ? 'MP4' : 'JPG'}</span>
+              </a>
+            )}
           </div>
         </div>
       </div>

@@ -7,14 +7,16 @@ interface NavbarProps {
 }
 
 const TOOL_ITEMS = [
-  { path: '/instagram-downloader', label: 'Bulk Profile Downloader' },
-  { path: '/instagram-profile-picture-downloader', label: 'HD Profile Picture' },
-  { path: '/instagram-reels-downloader', label: 'Reels Downloader' },
-  { path: '/instagram-story-downloader', label: 'Stories & Highlights' },
-  { path: '/instagram-carousel-downloader', label: 'Carousel Downloader' },
-  { path: '/instagram-video-downloader', label: 'Video Downloader' },
-  { path: '/instagram-photo-downloader', label: 'Photo Downloader' },
-  { path: '/instagram-scraper', label: 'CSV / JSON Scraper' },
+  { path: '/instagram-downloader', label: 'Instagram Bulk Downloader', group: 'Instagram' },
+  { path: '/instagram-reels-downloader', label: 'Instagram Reels Downloader', group: 'Instagram' },
+  { path: '/instagram-story-downloader', label: 'Stories & Highlights', group: 'Instagram' },
+  { path: '/instagram-carousel-downloader', label: 'Carousel Downloader', group: 'Instagram' },
+  { path: '/instagram-profile-picture-downloader', label: 'HD Profile Picture', group: 'Instagram' },
+  { path: '/instagram-scraper', label: 'Instagram CSV / JSON Scraper', group: 'Instagram' },
+  { path: '/youtube-downloader', label: 'YouTube Video & 4K Downloader', group: 'YouTube' },
+  { path: '/youtube-shorts-downloader', label: 'YouTube Shorts Downloader', group: 'YouTube' },
+  { path: '/youtube-playlist-downloader', label: 'YouTube Playlist & Channel', group: 'YouTube' },
+  { path: '/youtube-mp3-extractor', label: 'YouTube to MP3 / M4A Audio', group: 'YouTube' },
 ];
 
 export function Navbar({ currentPath, onNavigate }: NavbarProps) {
@@ -38,6 +40,9 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
     onNavigate(path);
   };
 
+  const isInstagramRoute = currentPath.startsWith('/instagram-');
+  const isYouTubeRoute = currentPath.startsWith('/youtube-');
+
   return (
     <header className="sticky top-0 z-40 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 backdrop-blur-md">
       <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-8 px-4 sm:px-6">
@@ -51,7 +56,7 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
             <Download className="h-4 w-4" strokeWidth={2.4} />
           </span>
           <span className="font-display text-base font-bold tracking-tight text-[var(--text-primary)]">
-            Insta<span className="accent-text">Bulk</span>Downloader
+            Media<span className="accent-text">Bulk</span>Archiver
           </span>
         </button>
 
@@ -70,12 +75,23 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
             type="button"
             onClick={() => handleLink('/instagram-downloader')}
             className={`whitespace-nowrap shrink-0 text-sm font-medium transition-colors ${
-              currentPath === '/instagram-downloader'
+              isInstagramRoute && currentPath !== '/instagram-scraper'
                 ? 'accent-text'
                 : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
             }`}
           >
-            Downloader
+            Instagram
+          </button>
+          <button
+            type="button"
+            onClick={() => handleLink('/youtube-downloader')}
+            className={`whitespace-nowrap shrink-0 text-sm font-medium transition-colors ${
+              isYouTubeRoute
+                ? 'accent-text'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            YouTube
           </button>
           <div className="relative" ref={dropdownRef}>
             <button
@@ -88,15 +104,36 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
               <ChevronDown className={`h-3.5 w-3.5 transition-transform ${toolsOpen ? 'rotate-180' : ''}`} />
             </button>
             {toolsOpen && (
-              <div className="surface-card absolute left-1/2 top-full mt-3 w-56 -translate-x-1/2 rounded-xl p-1.5 shadow-lg">
-                {TOOL_ITEMS.map((item) => (
+              <div className="surface-card absolute left-1/2 top-full mt-3 w-64 -translate-x-1/2 rounded-xl p-1.5 shadow-lg">
+                <p className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  Instagram
+                </p>
+                {TOOL_ITEMS.filter((t) => t.group === 'Instagram').map((item) => (
                   <button
                     key={item.path}
                     type="button"
                     onClick={() => handleLink(item.path)}
-                    className={`block w-full rounded-lg px-3 py-2 text-left text-sm transition-colors ${
+                    className={`block w-full rounded-lg px-3 py-1.5 text-left text-xs font-medium transition-colors ${
                       currentPath === item.path
-                        ? 'accent-soft-bg accent-text font-medium'
+                        ? 'accent-soft-bg accent-text'
+                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+                <div className="my-1.5 border-t border-[var(--border-hairline)]" />
+                <p className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  YouTube
+                </p>
+                {TOOL_ITEMS.filter((t) => t.group === 'YouTube').map((item) => (
+                  <button
+                    key={item.path}
+                    type="button"
+                    onClick={() => handleLink(item.path)}
+                    className={`block w-full rounded-lg px-3 py-1.5 text-left text-xs font-medium transition-colors ${
+                      currentPath === item.path
+                        ? 'accent-soft-bg accent-text'
                         : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'
                     }`}
                   >
@@ -106,17 +143,6 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
               </div>
             )}
           </div>
-          <button
-            type="button"
-            onClick={() => handleLink('/instagram-profile-picture-downloader')}
-            className={`whitespace-nowrap shrink-0 text-sm font-medium transition-colors ${
-              currentPath === '/instagram-profile-picture-downloader'
-                ? 'accent-text'
-                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-            }`}
-          >
-            Profile HD
-          </button>
           <button
             type="button"
             onClick={() => handleLink('/instagram-scraper')}
@@ -134,7 +160,7 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
         <div className="flex shrink-0 items-center gap-2">
           <button
             type="button"
-            onClick={() => handleLink('/instagram-downloader')}
+            onClick={() => handleLink(isYouTubeRoute ? '/youtube-downloader' : '/instagram-downloader')}
             className="accent-btn hidden whitespace-nowrap shrink-0 rounded-lg px-4 py-2 text-sm font-semibold sm:inline-flex"
           >
             Bulk Download
@@ -157,7 +183,7 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
             <button
               type="button"
               onClick={() => handleLink('/')}
-              className="rounded-lg px-3 py-2.5 text-left text-sm font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+              className="rounded-lg px-3 py-2 text-left text-sm font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
             >
               Home
             </button>
@@ -166,7 +192,7 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
                 key={item.path}
                 type="button"
                 onClick={() => handleLink(item.path)}
-                className="rounded-lg px-3 py-2.5 text-left text-sm font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                className="rounded-lg px-3 py-2 text-left text-sm font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
               >
                 {item.label}
               </button>

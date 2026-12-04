@@ -9,8 +9,10 @@ import {
   fetchMediaByTab,
   fetchProfileWithApify,
   fetchSinglePostByUrl,
+  getInspectJob,
   isAllowedInstagramMediaUrl,
   parseInstagramInput,
+  startInspectJob,
 } from './server/instagramService';
 import { getDownloadJob, getDownloadJobFile, startDownloadJob } from './server/zipWorker';
 import type { DownloadOptions, InstagramMediaItem } from './src/types/instagram';
@@ -31,7 +33,30 @@ async function startServer() {
     });
   });
 
-  // Smart lookup: detects username/profile URL vs single post/reel URL vs story URL
+  // Non-blocking async inspect start (returns immediately with jobId, streams partial results)
+  app.post('/api/v1/instagram/inspect/start', (req, res) => {
+    try {
+      const { query, limit = 50, tab = 'posts', existingProfile = null } = req.body || {};
+      const validTab = ['posts', 'reels', 'stories', 'highlights'].includes(tab)
+        ? (tab as 'posts' | 'reels' | 'stories' | 'highlights')
+        : 'posts';
+      const job = startInspectJob(String(query || ''), validTab, Number(limit) || 50, existingProfile || null);
+      return res.json(job);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Invalid Instagram username or URL.';
+      return res.status(400).json({ error: message });
+    }
+  });
+
+  app.get('/api/v1/instagram/inspect/:jobId', (req, res) => {
+    const job = getInspectJob(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: 'Inspect job not found or expired.' });
+    }
+    return res.json(job);
+  });
+
+  // Legacy synchronous lookup kept for direct API callers
   app.post('/api/v1/instagram/inspect', async (req, res) => {
     try {
       const { query, limit = 50, tab = 'posts' } = req.body || {};
@@ -63,8 +88,6 @@ async function startServer() {
         });
       }
 
-      // For 'posts', if requested limit <= initialPosts.length and initialPosts is populated, return immediately,
-      // otherwise fetch full requested limit from instagram-scraper
       const desiredLimit = Math.max(1, Math.min(Number(limit) || 50, 1000));
       if (initialPosts.length >= desiredLimit || (profile.postsCount > 0 && initialPosts.length >= profile.postsCount)) {
         return res.json({

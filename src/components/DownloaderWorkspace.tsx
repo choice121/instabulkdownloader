@@ -15,6 +15,7 @@ import {
   Search,
   Sparkles,
   User,
+  X,
   Zap,
 } from 'lucide-react';
 import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
@@ -23,6 +24,7 @@ import type {
   ColorMode,
   DownloadJobStatus,
   DownloadOptions,
+  InspectJobStatus,
   InstagramMediaItem,
   InstagramProfile,
   ThemeId,
@@ -76,12 +78,13 @@ export function DownloaderWorkspace({
   onModeToggle,
 }: DownloaderWorkspaceProps) {
   const [query, setQuery] = useState(initialQuery);
-  const [fetchLimit, setFetchLimit] = useState<number>(100);
+  const [fetchLimit, setFetchLimit] = useState<number>(50);
   const [activeTab, setActiveTab] = useState<SourceTab>(initialTab);
   const [typeFilter, setTypeFilter] = useState<TypeFilter>(initialFilter);
 
   const [loading, setLoading] = useState(false);
   const [tabLoading, setTabLoading] = useState(false);
+  const [inspectStatus, setInspectStatus] = useState<{ label: string; percent: number } | null>(null);
   const [error, setError] = useState('');
 
   const [modeKind, setModeKind] = useState<'profile' | 'post'>('profile');
@@ -104,6 +107,20 @@ export function DownloaderWorkspace({
 
   const reviewSectionRef = useRef<HTMLElement>(null);
   const lastAutoQueryRef = useRef<string>('');
+  const activeInspectIdRef = useRef<string | null>(null);
+  const inspectPollRef = useRef<number | null>(null);
+
+  const stopPolling = () => {
+    activeInspectIdRef.current = null;
+    if (inspectPollRef.current) {
+      window.clearInterval(inspectPollRef.current);
+      inspectPollRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => stopPolling();
+  }, []);
 
   // Sync route-driven defaults when switching specialized tool routes
   useEffect(() => {
@@ -116,6 +133,7 @@ export function DownloaderWorkspace({
   // Apply prefetched handoff from Profile Picture page
   useEffect(() => {
     if (prefetched) {
+      stopPolling();
       setModeKind('profile');
       setProfile(prefetched.profile);
       setItems(prefetched.items);
@@ -127,58 +145,120 @@ export function DownloaderWorkspace({
     }
   }, [prefetched, onClearPrefetched]);
 
-  const runInspect = async (targetQuery: string, tabOverride?: SourceTab, limitOverride?: number) => {
+  const startStreamingInspect = async (
+    targetQuery: string,
+    tabToUse: SourceTab,
+    limitToUse: number,
+    existingProf: InstagramProfile | null = null,
+    isTabSwitch = false
+  ) => {
     const trimmed = targetQuery.trim();
     if (!trimmed) {
       setError('Enter an Instagram @username, profile URL, or post/reel URL.');
       return;
     }
 
-    setLoading(true);
+    stopPolling();
     setError('');
     setFailedImages(new Set());
-
-    const useTab = tabOverride ?? activeTab;
-    const useLimit = limitOverride ?? fetchLimit;
+    if (isTabSwitch) {
+      setTabLoading(true);
+    } else {
+      setLoading(true);
+    }
+    setInspectStatus({ label: 'Starting extraction…', percent: 10 });
 
     try {
-      const res = await fetch('/api/v1/instagram/inspect', {
+      const startRes = await fetch('/api/v1/instagram/inspect/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: trimmed, tab: useTab, limit: useLimit }),
+        body: JSON.stringify({
+          query: trimmed,
+          tab: tabToUse,
+          limit: limitToUse,
+          existingProfile: existingProf,
+        }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Could not load Instagram content.');
+      const startData = await startRes.json();
+      if (!startRes.ok) {
+        throw new Error(startData.error || 'Could not start fetch.');
       }
 
-      if (data.kind === 'post') {
-        setModeKind('post');
-        setProfile(data.profile);
-        setItems(data.items || []);
-        setSelectedIds(new Set((data.items || []).map((x: InstagramMediaItem) => x.id)));
-        setHasMore(false);
-        setZipName(`${data.profile?.username || 'instagram'}_${data.items?.[0]?.shortcode || 'post'}`);
-        onToast('Loaded post media', 'success');
-      } else {
-        setModeKind('profile');
-        setProfile(data.profile);
-        setItems(data.items || []);
-        setHasMore(Boolean(data.hasMore));
-        setSelectedIds(new Set());
-        setZipName(`${data.profile?.username || 'instagram'}_${useTab}`);
-        if ((data.items || []).length === 0) {
-          onToast(`Loaded @${data.profile?.username} — no public items found in ${useTab}`, 'info');
+      const job = startData as InspectJobStatus;
+      activeInspectIdRef.current = job.jobId;
+      setInspectStatus({ label: job.stageLabel, percent: job.percent });
+
+      const applyJobUpdate = (data: InspectJobStatus) => {
+        if (activeInspectIdRef.current !== data.jobId) return;
+
+        setInspectStatus({ label: data.stageLabel, percent: data.percent });
+
+        if (data.kind === 'post') {
+          if (data.profile) setProfile(data.profile);
+          if (data.items.length > 0) {
+            setModeKind('post');
+            setItems(data.items);
+            setSelectedIds(new Set(data.items.map((x) => x.id)));
+            setZipName(`${data.profile?.username || 'instagram'}_${data.items[0]?.shortcode || 'post'}`);
+          }
         } else {
-          onToast(`Loaded ${data.items.length} items from @${data.profile?.username}`, 'success');
+          setModeKind('profile');
+          if (data.profile) {
+            setProfile(data.profile);
+            setZipName(`${data.profile.username}_${data.tab}`);
+          }
+          if (data.items.length > 0 || data.status === 'done') {
+            setItems(data.items);
+            setHasMore(Boolean(data.hasMore));
+            // Once items start appearing during tab switch, reveal grid immediately
+            if (isTabSwitch && data.items.length > 0) {
+              setTabLoading(false);
+            }
+          }
         }
-      }
+
+        if (data.status === 'done') {
+          stopPolling();
+          setLoading(false);
+          setTabLoading(false);
+          setInspectStatus(null);
+          if (data.kind === 'post') {
+            onToast('Loaded post media', 'success');
+          } else if (data.items.length === 0) {
+            onToast(`Loaded @${data.profile?.username || ''} — no public items found in ${data.tab}`, 'info');
+          } else {
+            onToast(`Loaded ${data.items.length} ${data.tab} from @${data.profile?.username || ''}`, 'success');
+          }
+        } else if (data.status === 'error') {
+          stopPolling();
+          setLoading(false);
+          setTabLoading(false);
+          setInspectStatus(null);
+          const msg = data.error || 'Something went wrong while fetching.';
+          setError(msg);
+          onToast(msg, 'error');
+        }
+      };
+
+      inspectPollRef.current = window.setInterval(async () => {
+        if (activeInspectIdRef.current !== job.jobId) return;
+        try {
+          const pollRes = await fetch(`/api/v1/instagram/inspect/${job.jobId}`);
+          if (!pollRes.ok) return;
+          const pollData = (await pollRes.json()) as InspectJobStatus;
+          applyJobUpdate(pollData);
+        } catch {
+          // ignore transient network glitches while polling
+        }
+      }, 900);
     } catch (err) {
+      stopPolling();
+      setLoading(false);
+      setTabLoading(false);
+      setInspectStatus(null);
       const msg = err instanceof Error ? err.message : 'Something went wrong while fetching.';
       setError(msg);
       onToast(msg, 'error');
-    } finally {
-      setLoading(false);
     }
   };
 
@@ -187,71 +267,38 @@ export function DownloaderWorkspace({
     if (initialQuery && initialQuery !== lastAutoQueryRef.current) {
       lastAutoQueryRef.current = initialQuery;
       setQuery(initialQuery);
-      void runInspect(initialQuery, initialTab, fetchLimit);
+      void startStreamingInspect(initialQuery, initialTab, fetchLimit);
     }
   }, [initialQuery]);
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
-    void runInspect(query);
+    setSelectedIds(new Set());
+    void startStreamingInspect(query, activeTab, fetchLimit, null, false);
   };
 
-  const handleTabSwitch = async (nextTab: SourceTab) => {
+  const handleCancelFetch = () => {
+    stopPolling();
+    setLoading(false);
+    setTabLoading(false);
+    setInspectStatus(null);
+    onToast('Fetch cancelled', 'info');
+  };
+
+  const handleTabSwitch = (nextTab: SourceTab) => {
     setActiveTab(nextTab);
     setTypeFilter('all');
     if (!profile || modeKind !== 'profile') return;
-
-    setTabLoading(true);
-    setError('');
-    try {
-      const res = await fetch('/api/v1/instagram/media', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: profile.username, tab: nextTab, limit: fetchLimit }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || `Failed to load ${nextTab}.`);
-      }
-      setItems(data.items || []);
-      setHasMore(Boolean(data.hasMore));
-      setSelectedIds(new Set());
-      setZipName(`${profile.username}_${nextTab}`);
-      if (!(data.items || []).length) {
-        onToast(`No active public ${nextTab} found for @${profile.username}.`, 'info');
-      } else {
-        onToast(`Loaded ${data.items.length} ${nextTab}`, 'success');
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to switch tab.';
-      setError(msg);
-      onToast(msg, 'error');
-    } finally {
-      setTabLoading(false);
-    }
+    setSelectedIds(new Set());
+    setItems([]);
+    void startStreamingInspect(`@${profile.username}`, nextTab, fetchLimit, profile, true);
   };
 
-  const handleLoadMore = async () => {
-    if (!profile || tabLoading) return;
+  const handleLoadMore = () => {
+    if (!profile || loading || tabLoading) return;
     const nextLimit = Math.min(1000, Math.max(items.length + 100, fetchLimit * 2));
     setFetchLimit(nextLimit);
-    setTabLoading(true);
-    try {
-      const res = await fetch('/api/v1/instagram/media', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: profile.username, tab: activeTab, limit: nextLimit }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not load more items.');
-      setItems(data.items || []);
-      setHasMore(Boolean(data.hasMore));
-      onToast(`Showing ${(data.items || []).length} ${activeTab}`, 'success');
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Failed to load more posts.', 'error');
-    } finally {
-      setTabLoading(false);
-    }
+    void startStreamingInspect(`@${profile.username}`, activeTab, nextLimit, profile, false);
   };
 
   const filteredItems = useMemo(() => {
@@ -394,16 +441,45 @@ export function DownloaderWorkspace({
             </select>
           </label>
 
-          <button
-            type="submit"
-            disabled={loading}
-            className="accent-btn inline-flex flex-1 items-center justify-center gap-2 rounded-xl px-5 py-2.5 text-sm font-semibold whitespace-nowrap disabled:opacity-60 sm:flex-initial"
-          >
-            {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
-            <span>{loading ? 'Fetching…' : 'Fetch Media'}</span>
-          </button>
+          {loading ? (
+            <button
+              type="button"
+              onClick={handleCancelFetch}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-2.5 text-sm font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+            >
+              <X className="h-4 w-4" />
+              <span>Cancel</span>
+            </button>
+          ) : (
+            <button
+              type="submit"
+              className="accent-btn inline-flex flex-1 items-center justify-center gap-2 rounded-xl px-5 py-2.5 text-sm font-semibold whitespace-nowrap sm:flex-initial"
+            >
+              <Download className="h-4 w-4" />
+              <span>Fetch Media</span>
+            </button>
+          )}
         </div>
       </form>
+
+      {/* Live Streaming Progress Bar */}
+      {inspectStatus && (
+        <div className="surface-card rounded-xl p-4">
+          <div className="flex items-center justify-between text-xs font-semibold text-[var(--text-primary)]">
+            <span className="flex items-center gap-2">
+              <Loader2 className="h-3.5 w-3.5 animate-spin accent-text" />
+              <span>{inspectStatus.label}</span>
+            </span>
+            <span className="font-mono tabular-nums">{inspectStatus.percent}%</span>
+          </div>
+          <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
+            <div
+              className="accent-gradient-bg h-full transition-all duration-300"
+              style={{ width: `${inspectStatus.percent}%` }}
+            />
+          </div>
+        </div>
+      )}
 
       {error && (
         <div className="rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-sm text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
@@ -420,7 +496,8 @@ export function DownloaderWorkspace({
             setQuery(`@${uname}`);
             setModeKind('profile');
             setActiveTab('posts');
-            void runInspect(`@${uname}`, 'posts', fetchLimit);
+            setSelectedIds(new Set());
+            void startStreamingInspect(`@${uname}`, 'posts', fetchLimit);
           }}
           onStartJob={onStartJob}
           activeJob={activeJob}
@@ -498,7 +575,6 @@ export function DownloaderWorkspace({
 
           {/* Source Tabs + Filters Toolbar */}
           <div className="flex flex-col justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 lg:flex-row lg:items-center">
-            {/* Source Tabs: Posts, Reels, Stories, Highlights */}
             <div className="flex flex-wrap items-center gap-1 rounded-lg bg-[var(--bg-subtle)] p-1">
               {(
                 [
@@ -511,8 +587,8 @@ export function DownloaderWorkspace({
                 <button
                   key={tab.id}
                   type="button"
-                  disabled={tabLoading}
-                  onClick={() => void handleTabSwitch(tab.id)}
+                  disabled={tabLoading || loading}
+                  onClick={() => handleTabSwitch(tab.id)}
                   className={`rounded-md px-3.5 py-1.5 text-xs font-semibold transition whitespace-nowrap ${
                     activeTab === tab.id
                       ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
@@ -524,7 +600,6 @@ export function DownloaderWorkspace({
               ))}
             </div>
 
-            {/* Type Filter + Selection Actions */}
             <div className="flex flex-wrap items-center gap-2">
               <div className="flex items-center gap-1 rounded-lg bg-[var(--bg-subtle)] p-1">
                 {(
@@ -571,7 +646,7 @@ export function DownloaderWorkspace({
           </div>
 
           {/* Media Grid */}
-          {tabLoading ? (
+          {(tabLoading || (loading && items.length === 0)) ? (
             <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
               {Array.from({ length: 8 }).map((_, i) => (
                 <div
@@ -642,10 +717,8 @@ export function DownloaderWorkspace({
                         </div>
                       )}
 
-                      {/* Contrast scrim at bottom */}
                       <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/75 via-black/30 to-transparent" />
 
-                      {/* Selection Checkbox */}
                       <div
                         className={`absolute left-2.5 top-2.5 flex h-6 w-6 items-center justify-center rounded-md border transition ${
                           isSelected
@@ -656,7 +729,6 @@ export function DownloaderWorkspace({
                         <Check className="h-4 w-4" strokeWidth={3} />
                       </div>
 
-                      {/* Preview Button */}
                       <button
                         type="button"
                         onClick={(e) => {
@@ -681,7 +753,6 @@ export function DownloaderWorkspace({
                         )}
                       </button>
 
-                      {/* Bottom Stats */}
                       <div className="absolute inset-x-0 bottom-2 flex items-center justify-between px-2.5 text-[11px] font-medium text-white tabular-nums">
                         <div className="flex items-center gap-2.5">
                           <span className="inline-flex items-center gap-1">
@@ -707,15 +778,15 @@ export function DownloaderWorkspace({
           )}
 
           {/* Load More */}
-          {hasMore && (
+          {hasMore && !loading && (
             <div className="flex justify-center pt-2">
               <button
                 type="button"
                 onClick={handleLoadMore}
-                disabled={tabLoading}
+                disabled={tabLoading || loading}
                 className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-6 py-2.5 text-sm font-semibold text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-50"
               >
-                {tabLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
+                <Sparkles className="h-4 w-4" />
                 <span>Load more {activeTab}</span>
               </button>
             </div>
@@ -739,7 +810,6 @@ export function DownloaderWorkspace({
                 </div>
 
                 <div className="grid gap-4 sm:grid-cols-2">
-                  {/* Quality */}
                   <div className="space-y-1.5">
                     <span className="text-xs font-semibold text-[var(--text-primary)]">Media Quality</span>
                     <div className="flex gap-2">
@@ -760,7 +830,6 @@ export function DownloaderWorkspace({
                     </div>
                   </div>
 
-                  {/* ZIP Filename */}
                   <div className="space-y-1.5">
                     <label htmlFor="zip-name-input" className="text-xs font-semibold text-[var(--text-primary)]">
                       Archive Name
@@ -781,7 +850,6 @@ export function DownloaderWorkspace({
                   </div>
                 </div>
 
-                {/* Checkboxes */}
                 <div className="grid gap-3 sm:grid-cols-2">
                   <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-[var(--border-hairline)] p-3 hover:bg-[var(--bg-subtle)]">
                     <input
@@ -854,7 +922,6 @@ export function DownloaderWorkspace({
                 </label>
               </div>
 
-              {/* Order Summary & Action */}
               <div className="flex w-full flex-col justify-between rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-5 lg:w-80">
                 <div className="space-y-3">
                   <h4 className="font-display text-sm font-bold text-[var(--text-primary)]">Download Summary</h4>

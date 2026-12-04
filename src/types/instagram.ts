@@ -86,3 +86,17 @@ export interface DownloadJobStatus {
 
 export type ThemeId = 'indigo' | 'sunset' | 'ocean' | 'emerald' | 'violet' | 'amber';
 export type ColorMode = 'light' | 'dark';
+
+export interface InspectJobStatus {
+  jobId: string;
+  status: 'running' | 'done' | 'error';
+  kind: 'profile' | 'post';
+  tab: 'posts' | 'reels' | 'stories' | 'highlights';
+  stageLabel: string;
+  percent: number;
+  profile: InstagramProfile | null;
+  items: InstagramMediaItem[];
+  hasMore: boolean;
+  error?: string;
+  createdAt: number;
+}

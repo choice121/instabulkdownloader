@@ -51,7 +51,10 @@ function collectTokensFromEnv(): string[] {
   return ordered;
 }
 
-function isQuotaOrCreditError(status: number, bodyText: string): { isExhausted: boolean; isInvalid: boolean; isRateLimit: boolean } {
+function classifyApifyError(
+  status: number,
+  bodyText: string
+): { isExhausted: boolean; isInvalid: boolean; isRateLimit: boolean } {
   const lower = bodyText.toLowerCase();
 
   if (status === 401 || lower.includes('user-or-token-not-found') || lower.includes('invalid token')) {
@@ -68,7 +71,7 @@ function isQuotaOrCreditError(status: number, bodyText: string): { isExhausted: 
     lower.includes('out of credits') ||
     lower.includes('exceeded') ||
     lower.includes('payment') ||
-    lower.includes('limit') && status === 403
+    (lower.includes('limit') && status === 403)
   ) {
     return { isExhausted: true, isInvalid: false, isRateLimit: false };
   }
@@ -153,14 +156,12 @@ class ApifyTokenPool {
     if (this.states.length === 0) return null;
 
     const now = Date.now();
-    // Recover expired cooldowns
     for (const state of this.states) {
       if (state.status === 'cooldown' && state.cooldownUntil <= now) {
         state.status = 'active';
       }
     }
 
-    // Search starting from current activeCursor
     for (let offset = 0; offset < this.states.length; offset++) {
       const idx = (this.activeCursor + offset) % this.states.length;
       if (triedIndices.has(idx)) continue;
@@ -171,7 +172,6 @@ class ApifyTokenPool {
       }
     }
 
-    // If no active token remains, retry oldest cooldown token if any exist
     const cooldownCandidates = this.states
       .filter((s) => s.status === 'cooldown' && !triedIndices.has(s.index))
       .sort((a, b) => a.cooldownUntil - b.cooldownUntil);
@@ -188,7 +188,7 @@ class ApifyTokenPool {
     state.failCount += 1;
     state.lastError = message;
 
-    const classification = isQuotaOrCreditError(status, message);
+    const classification = classifyApifyError(status, message);
     if (classification.isInvalid) {
       state.status = 'invalid';
       this.advanceCursor(state.index);
@@ -218,7 +218,11 @@ class ApifyTokenPool {
   async runActor<T = Record<string, unknown>>(
     actorId: string,
     input: Record<string, unknown>,
-    options: { timeoutSecs?: number; memoryMbytes?: number } = {}
+    options: {
+      timeoutSecs?: number;
+      memoryMbytes?: number;
+      onItems?: (items: T[]) => void;
+    } = {}
   ): Promise<T[]> {
     if (!this.hasTokens()) {
       throw new Error(
@@ -242,7 +246,8 @@ class ApifyTokenPool {
           actorId,
           input,
           timeoutSecs,
-          memoryMbytes
+          memoryMbytes,
+          options.onItems
         );
         candidate.successCount += 1;
         candidate.status = 'active';
@@ -256,7 +261,6 @@ class ApifyTokenPool {
         if (!rotated && tried.size >= this.states.length) {
           throw errorObj;
         }
-        // If rotated or another token is available, continue loop immediately
       }
     }
 
@@ -268,9 +272,11 @@ class ApifyTokenPool {
     actorId: string,
     input: Record<string, unknown>,
     timeoutSecs: number,
-    memoryMbytes: number
+    memoryMbytes: number,
+    onItems?: (items: T[]) => void
   ): Promise<T[]> {
-    const startUrl = `https://api.apify.com/v2/acts/${encodeURIComponent(actorId)}/runs?token=${encodeURIComponent(state.token)}&memory=${memoryMbytes}&timeout=${timeoutSecs}&waitForFinish=60`;
+    // Use short waitForFinish=3 so runId + defaultDatasetId return immediately for live dataset streaming
+    const startUrl = `https://api.apify.com/v2/acts/${encodeURIComponent(actorId)}/runs?token=${encodeURIComponent(state.token)}&memory=${memoryMbytes}&timeout=${timeoutSecs}&waitForFinish=3`;
 
     const startRes = await fetch(startUrl, {
       method: 'POST',
@@ -300,17 +306,50 @@ class ApifyTokenPool {
     }
 
     const deadline = Date.now() + timeoutSecs * 1000;
+    let lastCount = 0;
+
+    const fetchDatasetItems = async (): Promise<T[]> => {
+      const itemsRes = await fetch(
+        `https://api.apify.com/v2/datasets/${encodeURIComponent(run!.defaultDatasetId)}/items?token=${encodeURIComponent(state.token)}&clean=true&format=json`
+      );
+      if (!itemsRes.ok) {
+        const errText = await itemsRes.text();
+        const err = new Error(`Apify dataset HTTP ${itemsRes.status}: ${errText.slice(0, 300)}`) as Error & {
+          status?: number;
+        };
+        err.status = itemsRes.status;
+        throw err;
+      }
+      const data = (await itemsRes.json()) as T[];
+      return Array.isArray(data) ? data : [];
+    };
+
     while (run.status === 'READY' || run.status === 'RUNNING') {
       if (Date.now() > deadline) {
         throw new Error('Apify actor run timed out waiting for completion.');
       }
-      await new Promise((r) => setTimeout(r, 2000));
+
+      if (onItems && run.defaultDatasetId) {
+        try {
+          const partial = await fetchDatasetItems();
+          if (partial.length > lastCount) {
+            lastCount = partial.length;
+            onItems(partial);
+          }
+        } catch {
+          // ignore transient dataset read while running
+        }
+      }
+
+      await new Promise((r) => setTimeout(r, 1800));
       const pollRes = await fetch(
-        `https://api.apify.com/v2/actor-runs/${encodeURIComponent(run.id)}?token=${encodeURIComponent(state.token)}&waitForFinish=30`
+        `https://api.apify.com/v2/actor-runs/${encodeURIComponent(run.id)}?token=${encodeURIComponent(state.token)}`
       );
       if (!pollRes.ok) {
         const errText = await pollRes.text();
-        const err = new Error(`Apify poll HTTP ${pollRes.status}: ${errText.slice(0, 300)}`) as Error & { status?: number };
+        const err = new Error(`Apify poll HTTP ${pollRes.status}: ${errText.slice(0, 300)}`) as Error & {
+          status?: number;
+        };
         err.status = pollRes.status;
         throw err;
       }
@@ -320,24 +359,18 @@ class ApifyTokenPool {
 
     if (run.status !== 'SUCCEEDED') {
       const reason = run.statusMessage || `Run finished with status ${run.status}`;
+      const classification = classifyApifyError(0, reason);
       const err = new Error(reason) as Error & { status?: number };
-      err.status = 402; // Trigger credit/limit inspection in markFailure
+      if (classification.isExhausted) err.status = 402;
+      else if (classification.isRateLimit) err.status = 429;
       throw err;
     }
 
-    const itemsRes = await fetch(
-      `https://api.apify.com/v2/datasets/${encodeURIComponent(run.defaultDatasetId)}/items?token=${encodeURIComponent(state.token)}&clean=true&format=json`
-    );
-
-    if (!itemsRes.ok) {
-      const errText = await itemsRes.text();
-      const err = new Error(`Apify dataset HTTP ${itemsRes.status}: ${errText.slice(0, 300)}`) as Error & { status?: number };
-      err.status = itemsRes.status;
-      throw err;
+    const finalItems = await fetchDatasetItems();
+    if (onItems && finalItems.length > lastCount) {
+      onItems(finalItems);
     }
-
-    const items = (await itemsRes.json()) as T[];
-    return Array.isArray(items) ? items : [];
+    return finalItems;
   }
 }
 

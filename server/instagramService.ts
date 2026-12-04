@@ -1,5 +1,13 @@
+import crypto from 'node:crypto';
 import { apifyPool } from './apifyPool';
-import type { ContentSource, FetchResult, InstagramMediaItem, InstagramProfile, MediaSlide } from '../src/types/instagram';
+import type {
+  ContentSource,
+  FetchResult,
+  InspectJobStatus,
+  InstagramMediaItem,
+  InstagramProfile,
+  MediaSlide,
+} from '../src/types/instagram';
 
 export interface ParsedInstagramTarget {
   kind: 'profile' | 'post' | 'story';
@@ -60,6 +68,17 @@ export function parseInstagramInput(raw: string): ParsedInstagramTarget {
       kind: 'story',
       username,
       url: `https://www.instagram.com/${username}/`,
+    };
+  }
+
+  // Profile _u link: instagram.com/_u/username
+  const underscoreProfileMatch = cleaned.match(/(?:instagram\.com|instagr\.am)\/_u\/([A-Za-z0-9._]{1,30})/i);
+  if (underscoreProfileMatch) {
+    const handle = underscoreProfileMatch[1].toLowerCase();
+    return {
+      kind: 'profile',
+      username: handle,
+      url: `https://www.instagram.com/${handle}/`,
     };
   }
 
@@ -235,7 +254,7 @@ export async function fetchProfileWithApify(username: string): Promise<{
     const items = await apifyPool.runActor<Record<string, any>>(
       'apify~instagram-profile-scraper',
       { usernames: [username], includeAboutSection: false },
-      { timeoutSecs: 90 }
+      { timeoutSecs: 60 }
     );
 
     if (items.length > 0) {
@@ -253,7 +272,6 @@ export async function fetchProfileWithApify(username: string): Promise<{
       return { profile, initialPosts: combined };
     }
   } catch (err) {
-    // If profile scraper fails for a non-quota reason or returns empty, fallback to instagram-scraper details
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.includes('APIFY_NOT_CONFIGURED')) throw err;
   }
@@ -265,7 +283,7 @@ export async function fetchProfileWithApify(username: string): Promise<{
       resultsType: 'details',
       resultsLimit: 1,
     },
-    { timeoutSecs: 90 }
+    { timeoutSecs: 60 }
   );
 
   if (!details.length) {
@@ -285,9 +303,10 @@ export async function fetchProfileWithApify(username: string): Promise<{
 export async function fetchMediaByTab(
   username: string,
   tab: 'posts' | 'reels' | 'stories' | 'highlights',
-  limit: number
+  limit: number,
+  onPartial?: (items: InstagramMediaItem[]) => void
 ): Promise<FetchResult> {
-  const safeLimit = Math.max(1, Math.min(limit || 100, 1000));
+  const safeLimit = Math.max(1, Math.min(limit || 50, 1000));
 
   if (tab === 'reels') {
     try {
@@ -298,7 +317,16 @@ export async function fetchMediaByTab(
           resultsLimit: safeLimit,
           includeDownloadedVideo: false,
         },
-        { timeoutSecs: 150 }
+        {
+          timeoutSecs: 150,
+          onItems: (partial) => {
+            if (!onPartial) return;
+            const mapped = partial
+              .map((r) => normalizeMediaItem(r, 'reel', username))
+              .filter((x): x is InstagramMediaItem => Boolean(x));
+            if (mapped.length) onPartial(mapped);
+          },
+        }
       );
       const items = rawReels
         .map((r) => normalizeMediaItem(r, 'reel', username))
@@ -324,7 +352,16 @@ export async function fetchMediaByTab(
         resultsType: 'reels',
         resultsLimit: safeLimit,
       },
-      { timeoutSecs: 150 }
+      {
+        timeoutSecs: 150,
+        onItems: (partial) => {
+          if (!onPartial) return;
+          const mapped = partial
+            .map((r) => normalizeMediaItem(r, 'reel', username))
+            .filter((x): x is InstagramMediaItem => Boolean(x));
+          if (mapped.length) onPartial(mapped);
+        },
+      }
     );
     const items = fallbackReels
       .map((r) => normalizeMediaItem(r, 'reel', username))
@@ -357,6 +394,13 @@ export async function fetchMediaByTab(
       try {
         const rawStories = await apifyPool.runActor<Record<string, any>>(attempt.id, attempt.input, {
           timeoutSecs: 120,
+          onItems: (partial) => {
+            if (!onPartial) return;
+            const mapped = partial
+              .map((s) => normalizeMediaItem(s, tab === 'highlights' ? 'highlight' : 'story', username))
+              .filter((x): x is InstagramMediaItem => Boolean(x));
+            if (mapped.length) onPartial(mapped);
+          },
         });
         const items = rawStories
           .map((s) => normalizeMediaItem(s, tab === 'highlights' ? 'highlight' : 'story', username))
@@ -400,7 +444,16 @@ export async function fetchMediaByTab(
       resultsType: 'posts',
       resultsLimit: safeLimit,
     },
-    { timeoutSecs: 180 }
+    {
+      timeoutSecs: 180,
+      onItems: (partial) => {
+        if (!onPartial) return;
+        const mapped = partial
+          .map((p) => normalizeMediaItem(p, 'post', username))
+          .filter((x): x is InstagramMediaItem => Boolean(x));
+        if (mapped.length) onPartial(mapped);
+      },
+    }
   );
 
   const items = rawPosts
@@ -458,6 +511,147 @@ export async function fetchSinglePostByUrl(postUrl: string): Promise<{
   return { profile, item };
 }
 
+// Async Streaming Inspection Job Registry
+const inspectJobs = new Map<string, InspectJobStatus>();
+
+setInterval(() => {
+  const cutoff = Date.now() - 30 * 60 * 1000;
+  for (const [id, job] of inspectJobs.entries()) {
+    if (job.createdAt < cutoff) inspectJobs.delete(id);
+  }
+}, 10 * 60 * 1000).unref();
+
+function mergeUniqueMedia(existing: InstagramMediaItem[], incoming: InstagramMediaItem[]): InstagramMediaItem[] {
+  const map = new Map<string, InstagramMediaItem>();
+  for (const item of incoming) map.set(item.shortcode || item.id, item);
+  for (const item of existing) {
+    const key = item.shortcode || item.id;
+    if (!map.has(key)) map.set(key, item);
+  }
+  return Array.from(map.values()).sort((a, b) => b.takenAt - a.takenAt);
+}
+
+export function startInspectJob(
+  query: string,
+  tab: 'posts' | 'reels' | 'stories' | 'highlights' = 'posts',
+  limit = 50,
+  existingProfile: InstagramProfile | null = null
+): InspectJobStatus {
+  const parsed = parseInstagramInput(query);
+  const effectiveTab = parsed.kind === 'story' ? 'stories' : tab;
+  const desiredLimit = Math.max(1, Math.min(Number(limit) || 50, 1000));
+
+  const jobId = crypto.randomUUID();
+  const job: InspectJobStatus = {
+    jobId,
+    status: 'running',
+    kind: parsed.kind === 'post' ? 'post' : 'profile',
+    tab: effectiveTab,
+    stageLabel:
+      parsed.kind === 'post'
+        ? 'Fetching post details…'
+        : existingProfile
+          ? `Fetching ${effectiveTab} for @${parsed.username}…`
+          : `Loading @${parsed.username} profile…`,
+    percent: existingProfile ? 30 : 12,
+    profile: existingProfile,
+    items: [],
+    hasMore: false,
+    createdAt: Date.now(),
+  };
+
+  inspectJobs.set(jobId, job);
+
+  void (async () => {
+    try {
+      if (parsed.kind === 'post') {
+        const { profile, item } = await fetchSinglePostByUrl(parsed.url);
+        job.profile = profile;
+        job.items = [item];
+        job.hasMore = false;
+        job.percent = 100;
+        job.stageLabel = 'Post ready';
+        job.status = 'done';
+        return;
+      }
+
+      const username = parsed.username!;
+      let profile = existingProfile;
+      let initialPosts: InstagramMediaItem[] = [];
+
+      if (!profile) {
+        const profResult = await fetchProfileWithApify(username);
+        profile = profResult.profile;
+        initialPosts = profResult.initialPosts;
+        job.profile = profile;
+      }
+
+      if (profile.isPrivate) {
+        job.status = 'error';
+        job.error = `@${username} is a private Instagram account — only public profiles can be downloaded.`;
+        return;
+      }
+
+      if (effectiveTab === 'posts' && initialPosts.length > 0) {
+        job.items = initialPosts.slice(0, desiredLimit);
+      }
+
+      if (
+        !existingProfile &&
+        effectiveTab === 'posts' &&
+        (initialPosts.length >= desiredLimit || (profile.postsCount > 0 && initialPosts.length >= profile.postsCount))
+      ) {
+        job.hasMore = profile.postsCount > job.items.length;
+        job.percent = 100;
+        job.stageLabel = `Loaded ${job.items.length} posts`;
+        job.status = 'done';
+        return;
+      }
+
+      job.percent = 35;
+      job.stageLabel =
+        job.items.length > 0
+          ? `Profile ready (${job.items.length} posts shown) — streaming up to ${desiredLimit} ${effectiveTab}…`
+          : `Streaming ${effectiveTab} for @${username}…`;
+
+      const mediaRes = await fetchMediaByTab(username, effectiveTab, desiredLimit, (partial) => {
+        if (effectiveTab === 'posts') {
+          job.items = mergeUniqueMedia(job.items, partial).slice(0, desiredLimit);
+        } else {
+          job.items = partial.slice(0, desiredLimit);
+        }
+        const pct = Math.min(92, 35 + Math.round((job.items.length / desiredLimit) * 57));
+        job.percent = pct;
+        job.stageLabel = `Loaded ${job.items.length} ${effectiveTab}…`;
+      });
+
+      if (effectiveTab === 'posts') {
+        job.items = mergeUniqueMedia(initialPosts, mediaRes.items).slice(0, desiredLimit);
+      } else {
+        job.items = mediaRes.items;
+      }
+
+      job.hasMore =
+        effectiveTab === 'posts'
+          ? profile.postsCount > job.items.length || mediaRes.hasMore
+          : mediaRes.hasMore;
+      job.percent = 100;
+      job.stageLabel = `Loaded ${job.items.length} ${effectiveTab}`;
+      job.status = 'done';
+    } catch (err) {
+      job.status = 'error';
+      job.error = err instanceof Error ? err.message : 'Failed to inspect Instagram target.';
+    }
+  })();
+
+  return job;
+}
+
+export function getInspectJob(jobId: string): InspectJobStatus | null {
+  if (!/^[a-f0-9-]+$/i.test(jobId)) return null;
+  return inspectJobs.get(jobId) || null;
+}
+
 export function isAllowedInstagramMediaUrl(rawUrl: string): URL {
   let parsed: URL;
   try {
@@ -471,7 +665,6 @@ export function isAllowedInstagramMediaUrl(rawUrl: string): URL {
   }
 
   const host = parsed.hostname.toLowerCase();
-  // Block loopback, private IPv4/IPv6, link-local metadata endpoints
   if (
     host === 'localhost' ||
     host === '::1' ||

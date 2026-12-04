@@ -15,6 +15,7 @@ import {
   startInspectJob,
 } from './server/instagramService';
 import { getDownloadJob, getDownloadJobFile, startDownloadJob } from './server/zipWorker';
+import { resolveTikTokNoWatermarkUrls } from './server/tiktokService';
 import { resolveYouTubeMediaUrls } from './server/youtubeService';
 import type { DownloadOptions, InspectTab, InstagramMediaItem, PlatformType } from './src/types/instagram';
 
@@ -37,14 +38,30 @@ async function startServer() {
     });
   });
 
-  // Non-blocking async inspect start (auto-detects Instagram vs YouTube, streams partial results)
+  // Non-blocking async inspect start (auto-detects Instagram vs YouTube vs TikTok, streams partial results)
   app.post('/api/v1/instagram/inspect/start', (req, res) => {
     try {
       const { query, limit = 50, tab = 'posts', existingProfile = null, platform } = req.body || {};
-      const validTabs: InspectTab[] = ['posts', 'reels', 'stories', 'highlights', 'videos', 'shorts', 'playlists'];
+      const validTabs: InspectTab[] = [
+        'posts',
+        'reels',
+        'stories',
+        'highlights',
+        'videos',
+        'shorts',
+        'playlists',
+        'tiktoks',
+        'reposts',
+      ];
       const validTab: InspectTab = validTabs.includes(tab) ? tab : 'posts';
       const reqPlatform: PlatformType | undefined =
-        platform === 'youtube' ? 'youtube' : platform === 'instagram' ? 'instagram' : undefined;
+        platform === 'tiktok'
+          ? 'tiktok'
+          : platform === 'youtube'
+            ? 'youtube'
+            : platform === 'instagram'
+              ? 'instagram'
+              : undefined;
       const job = startInspectJob(
         String(query || ''),
         validTab,
@@ -54,8 +71,51 @@ async function startServer() {
       );
       return res.json(job);
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Invalid Instagram or YouTube URL.';
+      const message = err instanceof Error ? err.message : 'Invalid Instagram, YouTube, or TikTok URL.';
       return res.status(400).json({ error: message });
+    }
+  });
+
+  // Resolve a single TikTok video into a clean no-watermark MP4 stream URL
+  app.post('/api/v1/tiktok/resolve', async (req, res) => {
+    try {
+      const { item, url: directUrl } = req.body || {};
+      const targetItem: InstagramMediaItem | null = item?.url
+        ? (item as InstagramMediaItem)
+        : typeof directUrl === 'string' && directUrl.trim()
+          ? {
+              id: directUrl.trim(),
+              shortcode: directUrl.trim().slice(-12),
+              url: directUrl.trim(),
+              type: 'video',
+              source: 'tiktok',
+              isReel: true,
+              caption: '',
+              likes: 0,
+              comments: 0,
+              timestamp: new Date().toISOString(),
+              takenAt: Math.floor(Date.now() / 1000),
+              displayUrl: '',
+              slides: [],
+              platform: 'tiktok',
+            }
+          : null;
+
+      if (!targetItem) {
+        return res.status(400).json({ error: 'Missing TikTok item URL.' });
+      }
+      const resolved = await resolveTikTokNoWatermarkUrls([targetItem]);
+      const resolvedUrl =
+        resolved.get(targetItem.id) ||
+        resolved.get(targetItem.shortcode) ||
+        Array.from(resolved.values())[0];
+      if (!resolvedUrl) {
+        return res.status(502).json({ error: 'Could not extract watermark-free TikTok stream. Try again shortly.' });
+      }
+      return res.json({ downloadUrl: resolvedUrl });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to resolve TikTok stream.';
+      return res.status(500).json({ error: message });
     }
   });
 
@@ -192,6 +252,13 @@ async function startServer() {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
       };
+      if (
+        /(?:tiktokcdn|tiktokcdn-us|tiktokcdn-eu|tiktokv|tiktok|byteoversea|ibytedtos|ibyteimg|muscdn|musical\.ly)/i.test(
+          parsed.hostname
+        )
+      ) {
+        headers.Referer = 'https://www.tiktok.com/';
+      }
       if (req.headers.range) {
         headers.Range = String(req.headers.range);
       }
@@ -253,6 +320,8 @@ async function startServer() {
         ytFormat: options?.ytFormat || 'mp4',
         includeThumbnails: Boolean(options?.includeThumbnails),
         includeSubtitles: Boolean(options?.includeSubtitles),
+        tiktokAudioOnly: Boolean(options?.tiktokAudioOnly),
+        includeSounds: Boolean(options?.includeSounds),
       };
 
       const job = startDownloadJob(items, normalizedOptions);

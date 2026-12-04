@@ -1,6 +1,16 @@
-export type PlatformType = 'instagram' | 'youtube';
+export type PlatformType = 'instagram' | 'youtube' | 'tiktok';
 export type MediaType = 'photo' | 'video' | 'carousel' | 'short' | 'audio';
-export type ContentSource = 'post' | 'reel' | 'story' | 'highlight' | 'video' | 'short' | 'playlist';
+export type ContentSource =
+  | 'post'
+  | 'reel'
+  | 'story'
+  | 'highlight'
+  | 'video'
+  | 'short'
+  | 'playlist'
+  | 'tiktok'
+  | 'slideshow'
+  | 'repost';
 
 export type YouTubeQuality = '2160p' | '1440p' | '1080p' | '720p' | '480p' | '360p';
 export type YouTubeFormat = 'mp4' | 'mp3' | 'm4a' | 'webm';
@@ -43,6 +53,13 @@ export interface InstagramMediaItem {
   channelUrl?: string;
   subtitlesText?: string;
   downloadUrl?: string;
+  // TikTok-specific metadata
+  musicTitle?: string;
+  musicAuthor?: string;
+  audioUrl?: string;
+  sharesCount?: number;
+  savesCount?: number;
+  isWatermarkFree?: boolean;
 }
 
 export interface InstagramProfile {
@@ -83,6 +100,8 @@ export interface DownloadOptions {
   ytFormat?: YouTubeFormat;
   includeThumbnails?: boolean;
   includeSubtitles?: boolean;
+  tiktokAudioOnly?: boolean;
+  includeSounds?: boolean;
 }
 
 export interface DownloadJobStatus {
@@ -107,7 +126,16 @@ export interface DownloadJobStatus {
 export type ThemeId = 'indigo' | 'sunset' | 'ocean' | 'emerald' | 'violet' | 'amber';
 export type ColorMode = 'light' | 'dark';
 
-export type InspectTab = 'posts' | 'reels' | 'stories' | 'highlights' | 'videos' | 'shorts' | 'playlists';
+export type InspectTab =
+  | 'posts'
+  | 'reels'
+  | 'stories'
+  | 'highlights'
+  | 'videos'
+  | 'shorts'
+  | 'playlists'
+  | 'tiktoks'
+  | 'reposts';
 
 export interface InspectJobStatus {
   jobId: string;

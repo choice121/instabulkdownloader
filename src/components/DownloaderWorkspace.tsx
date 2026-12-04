@@ -2,6 +2,7 @@ import {
   ArrowUpDown,
   Check,
   CheckCircle2,
+  Clapperboard,
   Clock,
   Download,
   Eye,
@@ -15,6 +16,7 @@ import {
   Layers,
   Loader2,
   MessageCircle,
+  Music,
   PlaySquare,
   Search,
   Sparkles,
@@ -52,6 +54,7 @@ interface DownloaderWorkspaceProps {
   initialFilter?: TypeFilter;
   initialYtFormat?: YouTubeFormat;
   initialYtQuality?: YouTubeQuality;
+  initialTiktokAudioOnly?: boolean;
   initialMetadataOnly?: boolean;
   initialIncludeCsv?: boolean;
   pageTitle?: string;
@@ -69,7 +72,7 @@ interface DownloaderWorkspaceProps {
 }
 
 const IG_LIMITS = [25, 50, 100, 250, 500, 1000];
-const YT_LIMITS = [15, 30, 50, 100, 250, 500];
+const YT_TT_LIMITS = [15, 30, 50, 100, 250, 500];
 const YT_QUALITIES: Array<{ id: YouTubeQuality; label: string }> = [
   { id: '2160p', label: '2160p 4K' },
   { id: '1440p', label: '1440p' },
@@ -85,14 +88,18 @@ const YT_FORMATS: Array<{ id: YouTubeFormat; label: string }> = [
   { id: 'webm', label: 'WebM' },
 ];
 
-function looksLikeYouTube(value: string): boolean {
+function detectPlatformFromInput(value: string): PlatformType | null {
   const s = value.toLowerCase();
-  return s.includes('youtube.com') || s.includes('youtu.be');
+  if (s.includes('tiktok.com') || s.includes('vm.tiktok.com') || s.includes('vt.tiktok.com')) return 'tiktok';
+  if (s.includes('youtube.com') || s.includes('youtu.be')) return 'youtube';
+  if (s.includes('instagram.com') || s.includes('instagr.am')) return 'instagram';
+  return null;
 }
 
-function looksLikeInstagram(value: string): boolean {
-  const s = value.toLowerCase();
-  return s.includes('instagram.com') || s.includes('instagr.am');
+function defaultTabForPlatform(plat: PlatformType): SourceTab {
+  if (plat === 'youtube') return 'videos';
+  if (plat === 'tiktok') return 'tiktoks';
+  return 'posts';
 }
 
 export function DownloaderWorkspace({
@@ -102,10 +109,11 @@ export function DownloaderWorkspace({
   initialFilter = 'all',
   initialYtFormat = 'mp4',
   initialYtQuality = '1080p',
+  initialTiktokAudioOnly = false,
   initialMetadataOnly = false,
   initialIncludeCsv = false,
   pageTitle = 'Media Bulk Downloader',
-  pageSubtitle = 'Paste any Instagram or YouTube URL, channel, handle, or search topic.',
+  pageSubtitle = 'Paste any Instagram, YouTube, or TikTok URL, handle, hashtag, or search topic.',
   prefetched = null,
   onClearPrefetched,
   activeJob,
@@ -119,7 +127,7 @@ export function DownloaderWorkspace({
 }: DownloaderWorkspaceProps) {
   const [platform, setPlatform] = useState<PlatformType>(initialPlatform);
   const [query, setQuery] = useState(initialQuery);
-  const [fetchLimit, setFetchLimit] = useState<number>(initialPlatform === 'youtube' ? 30 : 50);
+  const [fetchLimit, setFetchLimit] = useState<number>(initialPlatform === 'instagram' ? 50 : 30);
   const [activeTab, setActiveTab] = useState<SourceTab>(initialTab);
   const [typeFilter, setTypeFilter] = useState<TypeFilter>(initialFilter);
   const [sortOrder, setSortOrder] = useState<SortOrder>('newest');
@@ -145,6 +153,8 @@ export function DownloaderWorkspace({
   const [quality, setQuality] = useState<'original' | 'hd'>('original');
   const [ytFormat, setYtFormat] = useState<YouTubeFormat>(initialYtFormat);
   const [ytQuality, setYtQuality] = useState<YouTubeQuality>(initialYtQuality);
+  const [tiktokAudioOnly, setTiktokAudioOnly] = useState<boolean>(initialTiktokAudioOnly);
+  const [includeSounds, setIncludeSounds] = useState<boolean>(false);
   const [includeThumbnails, setIncludeThumbnails] = useState(true);
   const [includeSubtitles, setIncludeSubtitles] = useState(false);
   const [organizeFolders, setOrganizeFolders] = useState(true);
@@ -178,10 +188,20 @@ export function DownloaderWorkspace({
     setTypeFilter(initialFilter);
     setYtFormat(initialYtFormat);
     setYtQuality(initialYtQuality);
+    setTiktokAudioOnly(initialTiktokAudioOnly);
     setMetadataOnly(initialMetadataOnly);
     setIncludeCsv(initialIncludeCsv);
-    setFetchLimit(initialPlatform === 'youtube' ? 30 : 50);
-  }, [initialPlatform, initialTab, initialFilter, initialYtFormat, initialYtQuality, initialMetadataOnly, initialIncludeCsv]);
+    setFetchLimit(initialPlatform === 'instagram' ? 50 : 30);
+  }, [
+    initialPlatform,
+    initialTab,
+    initialFilter,
+    initialYtFormat,
+    initialYtQuality,
+    initialTiktokAudioOnly,
+    initialMetadataOnly,
+    initialIncludeCsv,
+  ]);
 
   // Apply prefetched handoff from Profile Picture page
   useEffect(() => {
@@ -211,9 +231,11 @@ export function DownloaderWorkspace({
     const trimmed = targetQuery.trim();
     if (!trimmed) {
       setError(
-        targetPlatform === 'youtube'
-          ? 'Enter a YouTube video, Short, playlist, @channel URL, or search topic.'
-          : 'Enter an Instagram @username, profile URL, or post/reel URL.'
+        targetPlatform === 'tiktok'
+          ? 'Enter a TikTok @username, video/short URL, #hashtag, or search query.'
+          : targetPlatform === 'youtube'
+            ? 'Enter a YouTube video, Short, playlist, @channel URL, or search topic.'
+            : 'Enter an Instagram @username, profile URL, or post/reel URL.'
       );
       return;
     }
@@ -291,7 +313,14 @@ export function DownloaderWorkspace({
           setTabLoading(false);
           setInspectStatus(null);
           if (isSingle) {
-            onToast(data.platform === 'youtube' ? 'Loaded YouTube video' : 'Loaded post media', 'success');
+            onToast(
+              data.platform === 'youtube'
+                ? 'Loaded YouTube video'
+                : data.platform === 'tiktok'
+                  ? 'Loaded watermark-free TikTok'
+                  : 'Loaded post media',
+              'success'
+            );
           } else if (data.items.length === 0) {
             onToast(`No public items found in ${data.tab}`, 'info');
           } else {
@@ -337,13 +366,17 @@ export function DownloaderWorkspace({
   useEffect(() => {
     if (initialQuery && initialQuery !== lastAutoQueryRef.current) {
       lastAutoQueryRef.current = initialQuery;
-      const detectedPlat = looksLikeYouTube(initialQuery) ? 'youtube' : initialPlatform;
+      const detectedPlat = detectPlatformFromInput(initialQuery) || initialPlatform;
       const defaultTab: SourceTab =
         detectedPlat === 'youtube'
           ? initialTab === 'shorts' || initialTab === 'playlists'
             ? initialTab
             : 'videos'
-          : initialTab;
+          : detectedPlat === 'tiktok'
+            ? initialTab === 'reposts'
+              ? 'reposts'
+              : 'tiktoks'
+            : initialTab;
       setPlatform(detectedPlat);
       setQuery(initialQuery);
       void startStreamingInspect(initialQuery, detectedPlat, defaultTab, fetchLimit);
@@ -352,28 +385,24 @@ export function DownloaderWorkspace({
 
   const handleQueryChange = (val: string) => {
     setQuery(val);
-    if (looksLikeYouTube(val) && platform !== 'youtube') {
-      setPlatform('youtube');
-      setActiveTab('videos');
-      setFetchLimit(30);
-    } else if (looksLikeInstagram(val) && platform !== 'instagram') {
-      setPlatform('instagram');
-      setActiveTab('posts');
-      setFetchLimit(50);
+    const detected = detectPlatformFromInput(val);
+    if (detected && detected !== platform) {
+      setPlatform(detected);
+      setActiveTab(defaultTabForPlatform(detected));
+      setFetchLimit(detected === 'instagram' ? 50 : 30);
     }
   };
 
   const handlePlatformToggle = (nextPlat: PlatformType) => {
     setPlatform(nextPlat);
     if (nextPlat === 'youtube') {
-      if (!['videos', 'shorts', 'playlists'].includes(activeTab)) {
-        setActiveTab('videos');
-      }
-      setFetchLimit((prev) => (prev > 500 ? 50 : prev));
+      if (!['videos', 'shorts', 'playlists'].includes(activeTab)) setActiveTab('videos');
+      setFetchLimit((prev) => (prev > 500 ? 30 : prev));
+    } else if (nextPlat === 'tiktok') {
+      if (!['tiktoks', 'reposts'].includes(activeTab)) setActiveTab('tiktoks');
+      setFetchLimit((prev) => (prev > 500 ? 30 : prev));
     } else {
-      if (!['posts', 'reels', 'stories', 'highlights'].includes(activeTab)) {
-        setActiveTab('posts');
-      }
+      if (!['posts', 'reels', 'stories', 'highlights'].includes(activeTab)) setActiveTab('posts');
     }
     setTypeFilter('all');
   };
@@ -381,15 +410,15 @@ export function DownloaderWorkspace({
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     setSelectedIds(new Set());
-    const effectivePlat = looksLikeYouTube(query) ? 'youtube' : platform;
-    const effectiveTab: SourceTab =
-      effectivePlat === 'youtube'
-        ? ['videos', 'shorts', 'playlists'].includes(activeTab)
-          ? activeTab
-          : 'videos'
-        : ['posts', 'reels', 'stories', 'highlights'].includes(activeTab)
-          ? activeTab
-          : 'posts';
+    const effectivePlat = detectPlatformFromInput(query) || platform;
+    let effectiveTab: SourceTab = activeTab;
+    if (effectivePlat === 'youtube' && !['videos', 'shorts', 'playlists'].includes(effectiveTab)) {
+      effectiveTab = 'videos';
+    } else if (effectivePlat === 'tiktok' && !['tiktoks', 'reposts'].includes(effectiveTab)) {
+      effectiveTab = 'tiktoks';
+    } else if (effectivePlat === 'instagram' && !['posts', 'reels', 'stories', 'highlights'].includes(effectiveTab)) {
+      effectiveTab = 'posts';
+    }
     void startStreamingInspect(query, effectivePlat, effectiveTab, fetchLimit, null, false);
   };
 
@@ -409,7 +438,7 @@ export function DownloaderWorkspace({
         ? profile?.channelUrl || lastSearchedQuery || (profile ? `@${profile.username}` : '')
         : profile
           ? `@${profile.username}`
-          : '';
+          : lastSearchedQuery;
     if (!targetQuery || modeKind === 'post' || modeKind === 'video') return;
     setSelectedIds(new Set());
     setItems([]);
@@ -423,18 +452,17 @@ export function DownloaderWorkspace({
         ? profile?.channelUrl || lastSearchedQuery || (profile ? `@${profile.username}` : '')
         : profile
           ? `@${profile.username}`
-          : '';
+          : lastSearchedQuery;
     if (!targetQuery) return;
-    const maxCap = platform === 'youtube' ? 500 : 1000;
+    const maxCap = platform === 'instagram' ? 1000 : 500;
     const nextLimit = Math.min(maxCap, Math.max(items.length + 50, fetchLimit * 2));
     setFetchLimit(nextLimit);
     void startStreamingInspect(targetQuery, platform, activeTab, nextLimit, profile, false);
   };
 
   const filteredItems = useMemo(() => {
-    const list =
-      typeFilter === 'all' ? items : items.filter((item) => item.type === typeFilter);
-    if (platform === 'youtube' && sortOrder === 'views') {
+    const list = typeFilter === 'all' ? items : items.filter((item) => item.type === typeFilter);
+    if ((platform === 'youtube' || platform === 'tiktok') && sortOrder === 'views') {
       return [...list].sort((a, b) => (b.views || 0) - (a.views || 0));
     }
     return list;
@@ -483,10 +511,11 @@ export function DownloaderWorkspace({
   );
 
   const isYouTubeActive = platform === 'youtube' || items.some((x) => x.platform === 'youtube');
+  const isTikTokActive = !isYouTubeActive && (platform === 'tiktok' || items.some((x) => x.platform === 'tiktok'));
   const isAudioOnly = isYouTubeActive && (ytFormat === 'mp3' || ytFormat === 'm4a');
 
   const buildCurrentOptions = (suffix = ''): DownloadOptions => ({
-    platform: isYouTubeActive ? 'youtube' : 'instagram',
+    platform: isYouTubeActive ? 'youtube' : isTikTokActive ? 'tiktok' : 'instagram',
     quality,
     organizeFolders,
     includeCaptions,
@@ -498,6 +527,8 @@ export function DownloaderWorkspace({
     ytQuality,
     includeThumbnails,
     includeSubtitles,
+    tiktokAudioOnly: isTikTokActive ? tiktokAudioOnly : false,
+    includeSounds: isTikTokActive ? includeSounds : false,
   });
 
   const handleDownloadSelected = async () => {
@@ -517,10 +548,9 @@ export function DownloaderWorkspace({
   const stepNum = items.length === 0 ? 1 : selectedItems.length === 0 ? 2 : 3;
   const isSingleMode = modeKind === 'post' || modeKind === 'video';
   const showResultsArea = !isSingleMode && (Boolean(profile) || items.length > 0 || tabLoading || loading);
-  const isWidescreenGrid =
-    isYouTubeActive && activeTab !== 'shorts' && typeFilter !== 'short';
+  const isWidescreenGrid = isYouTubeActive && activeTab !== 'shorts' && typeFilter !== 'short';
 
-  const limitsList = platform === 'youtube' ? YT_LIMITS : IG_LIMITS;
+  const limitsList = platform === 'instagram' ? IG_LIMITS : YT_TT_LIMITS;
 
   return (
     <div className="mx-auto max-w-6xl space-y-8 px-4 py-8 sm:px-6">
@@ -548,34 +578,32 @@ export function DownloaderWorkspace({
         />
       </div>
 
-      {/* Search Form with Inline Platform Toggle */}
+      {/* Search Form with 3-Platform Switcher */}
       <form
         onSubmit={handleSubmit}
         className="surface-card flex flex-col gap-2 rounded-2xl p-2 lg:flex-row lg:items-center"
       >
-        <div className="flex items-center gap-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1 self-start lg:self-auto">
-          <button
-            type="button"
-            onClick={() => handlePlatformToggle('instagram')}
-            className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-              platform === 'instagram'
-                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
-                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-            }`}
-          >
-            Instagram
-          </button>
-          <button
-            type="button"
-            onClick={() => handlePlatformToggle('youtube')}
-            className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-              platform === 'youtube'
-                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
-                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-            }`}
-          >
-            YouTube
-          </button>
+        <div className="flex items-center gap-1 self-start rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1 lg:self-auto">
+          {(
+            [
+              { id: 'instagram', label: 'Instagram' },
+              { id: 'youtube', label: 'YouTube' },
+              { id: 'tiktok', label: 'TikTok' },
+            ] as const
+          ).map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              onClick={() => handlePlatformToggle(p.id)}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition whitespace-nowrap ${
+                platform === p.id
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {p.label}
+            </button>
+          ))}
         </div>
 
         <div className="flex flex-1 items-center gap-2.5 px-3">
@@ -585,11 +613,13 @@ export function DownloaderWorkspace({
             value={query}
             onChange={(e) => handleQueryChange(e.target.value)}
             placeholder={
-              platform === 'youtube'
-                ? 'Paste YouTube video, Shorts, playlist, @channel URL, or search query'
-                : 'Paste @username, profile URL, or post / reel / story link'
+              platform === 'tiktok'
+                ? 'Paste TikTok video/short URL, @username, #hashtag, or search query'
+                : platform === 'youtube'
+                  ? 'Paste YouTube video, Shorts, playlist, @channel URL, or search query'
+                  : 'Paste @username, profile URL, or post / reel / story link'
             }
-            aria-label="Instagram or YouTube URL, handle, or search query"
+            aria-label="Instagram, YouTube, or TikTok URL, handle, or search query"
             className="w-full bg-transparent py-2.5 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
           />
         </div>
@@ -657,15 +687,20 @@ export function DownloaderWorkspace({
         </div>
       )}
 
-      {/* Single Post / Single YouTube Video Mode */}
+      {/* Single Post / Single Video Mode */}
       {isSingleMode && profile && items[0] && (
         <div className="space-y-4">
           <SinglePostView
             profile={profile}
             item={items[0]}
             onBrowseAllPosts={(target) => {
-              const targetPlatform: PlatformType = items[0].platform === 'youtube' ? 'youtube' : 'instagram';
-              const targetTab: SourceTab = targetPlatform === 'youtube' ? 'videos' : 'posts';
+              const targetPlatform: PlatformType =
+                items[0].platform === 'youtube'
+                  ? 'youtube'
+                  : items[0].platform === 'tiktok'
+                    ? 'tiktok'
+                    : 'instagram';
+              const targetTab = defaultTabForPlatform(targetPlatform);
               setPlatform(targetPlatform);
               setQuery(target);
               setModeKind(targetPlatform === 'youtube' ? 'channel' : 'profile');
@@ -713,7 +748,7 @@ export function DownloaderWorkspace({
         </div>
       )}
 
-      {/* Bulk Profile / Channel / Playlist / Search Mode */}
+      {/* Bulk Profile / Channel / Playlist / Hashtag / Search Mode */}
       {showResultsArea && (profile || items.length > 0) && (
         <div className="space-y-6">
           {/* Profile / Channel Summary Card */}
@@ -742,7 +777,11 @@ export function DownloaderWorkspace({
                     {profile.isVerified && <CheckCircle2 className="h-4 w-4 shrink-0 accent-text" />}
                   </div>
                   <p className="text-xs text-[var(--text-muted)]">
-                    {isYouTubeActive ? `YouTube · @${profile.username}` : `@${profile.username}`}
+                    {isYouTubeActive
+                      ? `YouTube · @${profile.username}`
+                      : isTikTokActive
+                        ? `TikTok · @${profile.username}`
+                        : `@${profile.username}`}
                   </p>
                   <div className="mt-1.5 flex flex-wrap gap-4 text-xs text-[var(--text-secondary)] tabular-nums">
                     {isYouTubeActive ? (
@@ -761,7 +800,8 @@ export function DownloaderWorkspace({
                     ) : (
                       <>
                         <span>
-                          <strong className="text-[var(--text-primary)]">{formatCount(profile.postsCount)}</strong> posts
+                          <strong className="text-[var(--text-primary)]">{formatCount(profile.postsCount || items.length)}</strong>{' '}
+                          {isTikTokActive ? 'videos' : 'posts'}
                         </span>
                         <span>
                           <strong className="text-[var(--text-primary)]">{formatCount(profile.followersCount)}</strong> followers
@@ -812,12 +852,17 @@ export function DownloaderWorkspace({
                     { id: 'shorts', label: 'Shorts' },
                     { id: 'playlists', label: 'Playlists' },
                   ] as Array<{ id: SourceTab; label: string }>)
-                : ([
-                    { id: 'posts', label: 'Posts' },
-                    { id: 'reels', label: 'Reels' },
-                    { id: 'stories', label: 'Stories' },
-                    { id: 'highlights', label: 'Highlights' },
-                  ] as Array<{ id: SourceTab; label: string }>)
+                : isTikTokActive
+                  ? ([
+                      { id: 'tiktoks', label: 'Videos' },
+                      { id: 'reposts', label: 'Reposts' },
+                    ] as Array<{ id: SourceTab; label: string }>)
+                  : ([
+                      { id: 'posts', label: 'Posts' },
+                      { id: 'reels', label: 'Reels' },
+                      { id: 'stories', label: 'Stories' },
+                      { id: 'highlights', label: 'Highlights' },
+                    ] as Array<{ id: SourceTab; label: string }>)
               ).map((tab) => (
                 <button
                   key={tab.id}
@@ -843,12 +888,18 @@ export function DownloaderWorkspace({
                       { id: 'video', label: 'Videos' },
                       { id: 'short', label: 'Shorts' },
                     ] as Array<{ id: TypeFilter; label: string }>)
-                  : ([
-                      { id: 'all', label: 'All' },
-                      { id: 'photo', label: 'Photos' },
-                      { id: 'video', label: 'Videos' },
-                      { id: 'carousel', label: 'Carousels' },
-                    ] as Array<{ id: TypeFilter; label: string }>)
+                  : isTikTokActive
+                    ? ([
+                        { id: 'all', label: 'All' },
+                        { id: 'video', label: 'Videos' },
+                        { id: 'carousel', label: 'Slideshows' },
+                      ] as Array<{ id: TypeFilter; label: string }>)
+                    : ([
+                        { id: 'all', label: 'All' },
+                        { id: 'photo', label: 'Photos' },
+                        { id: 'video', label: 'Videos' },
+                        { id: 'carousel', label: 'Carousels' },
+                      ] as Array<{ id: TypeFilter; label: string }>)
                 ).map((f) => (
                   <button
                     key={f.id}
@@ -865,14 +916,14 @@ export function DownloaderWorkspace({
                 ))}
               </div>
 
-              {isYouTubeActive && (
+              {(isYouTubeActive || isTikTokActive) && (
                 <button
                   type="button"
                   onClick={() => setSortOrder((s) => (s === 'newest' ? 'views' : 'newest'))}
                   className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
                 >
                   <ArrowUpDown className="h-3.5 w-3.5" />
-                  <span>{sortOrder === 'views' ? 'Most Viewed' : 'Newest'}</span>
+                  <span>{sortOrder === 'views' ? (isTikTokActive ? 'Most Played' : 'Most Viewed') : 'Newest'}</span>
                 </button>
               )}
 
@@ -929,6 +980,7 @@ export function DownloaderWorkspace({
                 const isSelected = selectedIds.has(item.id);
                 const imageBroken = failedImages.has(item.id) || !item.displayUrl;
                 const isYtItem = item.platform === 'youtube';
+                const isTtItem = item.platform === 'tiktok';
                 const cardAspect = isYtItem && item.source !== 'short' ? 'aspect-video' : 'aspect-[4/5]';
 
                 return (
@@ -969,6 +1021,8 @@ export function DownloaderWorkspace({
                         <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-4 text-center text-[var(--text-muted)]">
                           {isYtItem ? (
                             <PlaySquare className="h-8 w-8" />
+                          ) : isTtItem ? (
+                            <Clapperboard className="h-8 w-8" />
                           ) : item.type === 'video' ? (
                             <Film className="h-8 w-8" />
                           ) : item.type === 'carousel' ? (
@@ -1006,6 +1060,18 @@ export function DownloaderWorkspace({
                             <PlaySquare className="h-3 w-3" />
                             <span>{item.source === 'short' ? 'Short' : 'Preview'}</span>
                           </>
+                        ) : isTtItem ? (
+                          item.slides.length > 0 ? (
+                            <>
+                              <Layers className="h-3 w-3" />
+                              <span className="tabular-nums">{item.slides.length}</span>
+                            </>
+                          ) : (
+                            <>
+                              <Clapperboard className="h-3 w-3" />
+                              <span>Clean MP4</span>
+                            </>
+                          )
                         ) : item.type === 'carousel' ? (
                           <>
                             <Layers className="h-3 w-3" />
@@ -1022,12 +1088,20 @@ export function DownloaderWorkspace({
                       </button>
 
                       <div className="absolute inset-x-0 bottom-2 flex items-center justify-between px-2.5 text-[11px] font-medium text-white tabular-nums">
-                        {isYtItem ? (
+                        {isYtItem || isTtItem ? (
                           <>
-                            <span className="inline-flex items-center gap-1">
-                              <Eye className="h-3 w-3" />
-                              {formatCount(item.views || 0)}
-                            </span>
+                            <div className="flex items-center gap-2.5">
+                              <span className="inline-flex items-center gap-1">
+                                <Eye className="h-3 w-3" />
+                                {formatCount(item.views || 0)}
+                              </span>
+                              {isTtItem && (
+                                <span className="inline-flex items-center gap-1">
+                                  <Heart className="h-3 w-3" />
+                                  {formatCount(item.likes)}
+                                </span>
+                              )}
+                            </div>
                             {item.duration && (
                               <span className="inline-flex items-center gap-1 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[10px]">
                                 <Clock className="h-2.5 w-2.5" />
@@ -1057,13 +1131,17 @@ export function DownloaderWorkspace({
                       </div>
                     </div>
 
-                    {isYtItem && (
+                    {(isYtItem || isTtItem) && (
                       <div className="space-y-1 p-3">
                         <p className="line-clamp-2 font-display text-xs font-bold leading-snug text-[var(--text-primary)]">
-                          {item.title || item.shortcode}
+                          {item.title || item.caption || item.shortcode}
                         </p>
                         <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] tabular-nums">
-                          <span className="truncate pr-2">{item.channelName || item.ownerUsername}</span>
+                          <span className="truncate pr-2">
+                            {isTtItem
+                              ? item.musicTitle || `@${item.ownerUsername}`
+                              : item.channelName || item.ownerUsername}
+                          </span>
                           {item.subtitlesText && <span className="shrink-0 font-mono">SRT</span>}
                         </div>
                       </div>
@@ -1104,7 +1182,9 @@ export function DownloaderWorkspace({
                   <p className="text-xs text-[var(--text-secondary)]">
                     {isYouTubeActive
                       ? 'Pick MP4/WebM resolution or MP3/M4A audio, thumbnails, and SRT subtitles for your ZIP archive.'
-                      : 'Configure archive structure, metadata exports, and download your entire selection as one ZIP.'}
+                      : isTikTokActive
+                        ? 'Download watermark-free TikTok MP4s, slideshows, background MP3 sounds, covers, and CSV/JSON metadata.'
+                        : 'Configure archive structure, metadata exports, and download your entire selection as one ZIP.'}
                   </p>
                 </div>
 
@@ -1150,6 +1230,36 @@ export function DownloaderWorkspace({
                             {q.label}
                           </button>
                         ))}
+                      </div>
+                    </div>
+                  </div>
+                ) : isTikTokActive ? (
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <span className="text-xs font-semibold text-[var(--text-primary)]">TikTok Output Mode</span>
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setTiktokAudioOnly(false)}
+                          className={`flex-1 rounded-lg border px-3 py-2 text-xs font-semibold transition ${
+                            !tiktokAudioOnly
+                              ? 'border-[var(--accent)] accent-soft-bg accent-text'
+                              : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
+                          }`}
+                        >
+                          No-Watermark MP4 &amp; Slides
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setTiktokAudioOnly(true)}
+                          className={`flex-1 rounded-lg border px-3 py-2 text-xs font-semibold transition ${
+                            tiktokAudioOnly
+                              ? 'border-[var(--accent)] accent-soft-bg accent-text'
+                              : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
+                          }`}
+                        >
+                          Original Sounds (MP3)
+                        </button>
                       </div>
                     </div>
                   </div>
@@ -1212,12 +1322,32 @@ export function DownloaderWorkspace({
                       <span className="text-[11px] text-[var(--text-muted)]">
                         {isYouTubeActive
                           ? 'Group by videos/, shorts/, audio/, thumbnails/, subtitles/'
-                          : 'Group by photos/, videos/, reels/, carousels/, stories/'}
+                          : isTikTokActive
+                            ? 'Group by videos/, slideshows/, sounds/, thumbnails/'
+                            : 'Group by photos/, videos/, reels/, carousels/, stories/'}
                       </span>
                     </div>
                   </label>
 
-                  {isYouTubeActive && (
+                  {isTikTokActive && !tiktokAudioOnly && (
+                    <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-[var(--border-hairline)] p-3 hover:bg-[var(--bg-subtle)]">
+                      <input
+                        type="checkbox"
+                        checked={includeSounds}
+                        onChange={(e) => setIncludeSounds(e.target.checked)}
+                        disabled={metadataOnly}
+                        className="mt-0.5 accent-[var(--accent)]"
+                      />
+                      <div>
+                        <span className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+                          <Music className="h-3.5 w-3.5" /> Also save sounds (.mp3)
+                        </span>
+                        <span className="text-[11px] text-[var(--text-muted)]">Include background MP3 audio tracks</span>
+                      </div>
+                    </label>
+                  )}
+
+                  {(isYouTubeActive || isTikTokActive) && (
                     <>
                       <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-[var(--border-hairline)] p-3 hover:bg-[var(--bg-subtle)]">
                         <input
@@ -1229,9 +1359,9 @@ export function DownloaderWorkspace({
                         />
                         <div>
                           <span className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
-                            <ImageIcon className="h-3.5 w-3.5" /> Include HD thumbnails (.jpg)
+                            <ImageIcon className="h-3.5 w-3.5" /> Include cover thumbnails (.jpg)
                           </span>
-                          <span className="text-[11px] text-[var(--text-muted)]">Save maxres video thumbnails inside archive</span>
+                          <span className="text-[11px] text-[var(--text-muted)]">Save HD cover images inside archive</span>
                         </div>
                       </label>
 
@@ -1247,7 +1377,7 @@ export function DownloaderWorkspace({
                           <span className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
                             <FileText className="h-3.5 w-3.5" /> Include subtitles (.srt)
                           </span>
-                          <span className="text-[11px] text-[var(--text-muted)]">Export English transcripts when available</span>
+                          <span className="text-[11px] text-[var(--text-muted)]">Export spoken captions when available</span>
                         </div>
                       </label>
                     </>
@@ -1277,7 +1407,7 @@ export function DownloaderWorkspace({
                     />
                     <div>
                       <span className="text-xs font-semibold text-[var(--text-primary)]">Include metadata</span>
-                      <p className="text-[11px] text-[var(--text-muted)]">Views, likes, comments, duration &amp; dates in JSON</p>
+                      <p className="text-[11px] text-[var(--text-muted)]">Views, likes, shares, duration &amp; music in JSON</p>
                     </div>
                   </label>
 
@@ -1318,8 +1448,8 @@ export function DownloaderWorkspace({
                     </div>
                     <div className="flex justify-between">
                       <span className="text-[var(--text-secondary)]">Platform</span>
-                      <span className="font-semibold capitalize text-[var(--text-primary)]">
-                        {isYouTubeActive ? 'YouTube' : 'Instagram'}
+                      <span className="font-semibold text-[var(--text-primary)]">
+                        {isYouTubeActive ? 'YouTube' : isTikTokActive ? 'TikTok' : 'Instagram'}
                       </span>
                     </div>
                     <div className="flex justify-between">
@@ -1331,7 +1461,11 @@ export function DownloaderWorkspace({
                             : 'JSON'
                           : isYouTubeActive
                             ? `ZIP (${ytFormat.toUpperCase()}${isAudioOnly ? '' : ` · ${ytQuality}`})`
-                            : 'ZIP Archive'}
+                            : isTikTokActive
+                              ? tiktokAudioOnly
+                                ? 'ZIP (MP3 Sounds)'
+                                : 'ZIP (No-Watermark MP4)'
+                              : 'ZIP Archive'}
                       </span>
                     </div>
                   </div>

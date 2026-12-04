@@ -1,6 +1,6 @@
 {
   "name": "MediaBulkArchiver",
-  "description": "Free unlimited Instagram & YouTube bulk downloader for posts, reels, stories, carousels, 4K YouTube videos, Shorts, playlists, MP3 audio, and SRT subtitles — no login or credits required.",
+  "description": "Free unlimited Instagram, YouTube & TikTok bulk downloader for watermark-free TikTok MP4s, slideshows & sounds, 4K YouTube videos, Shorts, playlists & MP3s, and Instagram posts, reels, stories & carousels.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

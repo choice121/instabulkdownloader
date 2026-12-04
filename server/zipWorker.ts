@@ -1,15 +1,12 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import type { Archiver, ArchiverOptions } from 'archiver';
+import { ZipArchive } from 'archiver';
 import { isAllowedInstagramMediaUrl } from './instagramService';
+import { resolveTikTokNoWatermarkUrls } from './tiktokService';
 import { resolveYouTubeMediaUrls } from './youtubeService';
 import type { DownloadJobStatus, DownloadOptions, InstagramMediaItem } from '../src/types/instagram';
-
-const require = createRequire(import.meta.url);
-const createArchiver = require('archiver') as (format: 'zip' | 'tar', options?: ArchiverOptions) => Archiver;
 
 const JOBS_DIR = path.join(os.tmpdir(), 'ibd-zip-jobs');
 if (!fs.existsSync(JOBS_DIR)) {
@@ -53,7 +50,19 @@ function escapeCsvCell(val: unknown): string {
 function buildMetadataCsv(items: InstagramMediaItem[], includeCaptions: boolean, includeMetadata: boolean): string {
   const headers = ['platform', 'id', 'title', 'type', 'source', 'url'];
   if (includeMetadata) {
-    headers.push('taken_at', 'duration', 'likes', 'comments', 'views', 'slides_count', 'owner_or_channel');
+    headers.push(
+      'taken_at',
+      'duration',
+      'likes',
+      'comments',
+      'views',
+      'shares',
+      'saves',
+      'slides_count',
+      'owner_or_channel',
+      'music_title',
+      'music_author'
+    );
   }
   if (includeCaptions) {
     headers.push('caption_or_description');
@@ -76,8 +85,12 @@ function buildMetadataCsv(items: InstagramMediaItem[], includeCaptions: boolean,
         item.likes ?? 'hidden',
         item.comments,
         item.views ?? 0,
+        item.sharesCount ?? 0,
+        item.savesCount ?? 0,
         item.slides.length || 1,
-        item.channelName || item.ownerUsername || ''
+        item.channelName || item.ownerUsername || '',
+        item.musicTitle || '',
+        item.musicAuthor || ''
       );
     }
     if (includeCaptions) {
@@ -109,6 +122,10 @@ function buildMetadataJson(items: InstagramMediaItem[], includeCaptions: boolean
       entry.likes = item.likes;
       entry.comments = item.comments;
       entry.views = item.views ?? null;
+      entry.shares = item.sharesCount ?? null;
+      entry.saves = item.savesCount ?? null;
+      entry.musicTitle = item.musicTitle || null;
+      entry.musicAuthor = item.musicAuthor || null;
       entry.width = item.width ?? null;
       entry.height = item.height ?? null;
       entry.slidesCount = item.slides.length || 1;
@@ -133,16 +150,18 @@ interface MediaDownloadTask {
 function buildFileTasks(items: InstagramMediaItem[], options: DownloadOptions): MediaDownloadTask[] {
   const tasks: MediaDownloadTask[] = [];
   const ytFormat = options.ytFormat || 'mp4';
-  const isAudioOnly = ytFormat === 'mp3' || ytFormat === 'm4a';
+  const isYtAudioOnly = ytFormat === 'mp3' || ytFormat === 'm4a';
 
   items.forEach((item, idx) => {
     const datePrefix = item.timestamp ? item.timestamp.slice(0, 10) : 'media';
-    const rawLabel = item.title ? sanitizeFileSegment(item.title, item.shortcode) : sanitizeFileSegment(item.shortcode, item.id);
+    const rawLabel = item.title
+      ? sanitizeFileSegment(item.title, item.shortcode)
+      : sanitizeFileSegment(item.shortcode, item.id);
     const baseName = `${String(idx + 1).padStart(4, '0')}_${datePrefix}_${rawLabel}`;
 
     if (item.platform === 'youtube') {
       const folder = options.organizeFolders
-        ? isAudioOnly
+        ? isYtAudioOnly
           ? 'audio/'
           : item.source === 'short'
             ? 'shorts/'
@@ -163,6 +182,68 @@ function buildFileTasks(items: InstagramMediaItem[], options: DownloadOptions): 
       if (options.includeThumbnails && item.displayUrl) {
         const thumbFolder = options.organizeFolders ? 'thumbnails/' : '';
         const thumbFile = `${baseName}_thumb.jpg`;
+        tasks.push({
+          archivePath: `${thumbFolder}${thumbFile}`,
+          remoteUrl: item.displayUrl,
+          itemIndex: idx,
+          label: thumbFile,
+        });
+      }
+      return;
+    }
+
+    if (item.platform === 'tiktok') {
+      if (options.tiktokAudioOnly) {
+        if (item.audioUrl) {
+          const folder = options.organizeFolders ? 'sounds/' : '';
+          const audioFile = `${baseName}_sound.mp3`;
+          tasks.push({
+            archivePath: `${folder}${audioFile}`,
+            remoteUrl: item.audioUrl,
+            itemIndex: idx,
+            label: audioFile,
+          });
+        }
+      } else if (item.slides.length > 0) {
+        const folder = options.organizeFolders ? `slideshows/${baseName}/` : '';
+        item.slides.forEach((slide, sIdx) => {
+          if (!slide.displayUrl) return;
+          const fileName = `${baseName}_slide_${sIdx + 1}.jpg`;
+          tasks.push({
+            archivePath: `${folder}${fileName}`,
+            remoteUrl: slide.displayUrl,
+            itemIndex: idx,
+            label: fileName,
+          });
+        });
+      } else {
+        const videoSrc = item.downloadUrl || item.videoUrl;
+        if (videoSrc) {
+          const folder = options.organizeFolders ? (item.source === 'repost' ? 'reposts/' : 'videos/') : '';
+          const fileName = `${baseName}_no_watermark.mp4`;
+          tasks.push({
+            archivePath: `${folder}${fileName}`,
+            remoteUrl: videoSrc,
+            itemIndex: idx,
+            label: fileName,
+          });
+        }
+      }
+
+      if (options.includeSounds && !options.tiktokAudioOnly && item.audioUrl) {
+        const soundFolder = options.organizeFolders ? 'sounds/' : '';
+        const soundFile = `${baseName}_sound.mp3`;
+        tasks.push({
+          archivePath: `${soundFolder}${soundFile}`,
+          remoteUrl: item.audioUrl,
+          itemIndex: idx,
+          label: soundFile,
+        });
+      }
+
+      if (options.includeThumbnails && item.displayUrl) {
+        const thumbFolder = options.organizeFolders ? 'thumbnails/' : '';
+        const thumbFile = `${baseName}_cover.jpg`;
         tasks.push({
           archivePath: `${thumbFolder}${thumbFile}`,
           remoteUrl: item.displayUrl,
@@ -227,6 +308,7 @@ async function fetchMediaBuffer(rawUrl: string): Promise<Buffer> {
         headers: {
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+          Referer: 'https://www.tiktok.com/',
           Accept: '*/*',
         },
       });
@@ -291,6 +373,9 @@ export function startDownloadJob(items: InstagramMediaItem[], options: DownloadO
   }
 
   const hasYouTube = items.some((i) => i.platform === 'youtube') || options.platform === 'youtube';
+  const hasTikTokMissing =
+    !options.tiktokAudioOnly &&
+    items.some((i) => i.platform === 'tiktok' && i.slides.length === 0 && !i.downloadUrl && !i.videoUrl);
 
   const status: DownloadJobStatus = {
     jobId,
@@ -303,7 +388,11 @@ export function startDownloadJob(items: InstagramMediaItem[], options: DownloadO
     bytesDownloaded: 0,
     speedBps: 0,
     percent: 2,
-    currentLabel: hasYouTube ? 'Resolving YouTube HD streams…' : 'Initializing parallel ZIP engine…',
+    currentLabel: hasYouTube
+      ? 'Resolving YouTube HD streams…'
+      : hasTikTokMissing
+        ? 'Extracting watermark-free TikTok streams…'
+        : 'Initializing parallel ZIP engine…',
     fileName,
     createdAt: Date.now(),
   };
@@ -311,7 +400,7 @@ export function startDownloadJob(items: InstagramMediaItem[], options: DownloadO
   jobs.set(jobId, status);
   jobFilePaths.set(jobId, zipPath);
 
-  void processZipJob(jobId, zipPath, items, options, hasYouTube);
+  void processZipJob(jobId, zipPath, items, options, hasYouTube, hasTikTokMissing);
 
   return status;
 }
@@ -321,29 +410,31 @@ async function processZipJob(
   zipPath: string,
   items: InstagramMediaItem[],
   options: DownloadOptions,
-  hasYouTube: boolean
+  hasYouTube: boolean,
+  hasTikTokMissing: boolean
 ): Promise<void> {
   const job = jobs.get(jobId);
   if (!job) return;
 
   const startedAt = Date.now();
-  const output = fs.createWriteStream(zipPath);
-  const archive = createArchiver('zip', { zlib: { level: 5 } });
-
-  const finishPromise = new Promise<void>((resolve, reject) => {
-    output.on('close', () => resolve());
-    output.on('error', (err: Error) => reject(err));
-    archive.on('error', (err: Error) => reject(err));
-  });
-
-  archive.pipe(output);
-
   try {
+    const output = fs.createWriteStream(zipPath);
+    const archive = new ZipArchive({ zlib: { level: 5 } });
+
+    const finishPromise = new Promise<void>((resolve, reject) => {
+      output.on('close', () => resolve());
+      output.on('error', (err: Error) => reject(err));
+      archive.on('error', (err: Error) => reject(err));
+    });
+    finishPromise.catch(() => {});
+
+    archive.pipe(output);
+
     let workingItems = items;
-    const progressBase = hasYouTube ? 45 : 0;
+    const progressBase = hasYouTube || hasTikTokMissing ? 40 : 0;
 
     if (hasYouTube) {
-      const ytItems = items.filter((i) => i.platform === 'youtube' && !i.downloadUrl);
+      const ytItems = workingItems.filter((i) => i.platform === 'youtube' && !i.downloadUrl);
       if (ytItems.length > 0) {
         const resolvedMap = await resolveYouTubeMediaUrls(
           ytItems,
@@ -351,14 +442,32 @@ async function processZipJob(
           options.ytFormat || 'mp4',
           (resolved, total) => {
             job.currentLabel = `Extracting YouTube streams (${resolved}/${total})…`;
-            job.percent = Math.min(44, Math.round((resolved / Math.max(1, total)) * 44));
+            job.percent = Math.min(39, Math.round((resolved / Math.max(1, total)) * 39));
           }
         );
 
-        workingItems = items.map((item) => {
+        workingItems = workingItems.map((item) => {
           if (item.platform !== 'youtube' || item.downloadUrl) return item;
           const match = resolvedMap.get(item.id) || resolvedMap.get(item.shortcode);
           return match ? { ...item, downloadUrl: match } : item;
+        });
+      }
+    }
+
+    if (hasTikTokMissing) {
+      const ttItems = workingItems.filter(
+        (i) => i.platform === 'tiktok' && i.slides.length === 0 && !i.downloadUrl && !i.videoUrl
+      );
+      if (ttItems.length > 0) {
+        const resolvedMap = await resolveTikTokNoWatermarkUrls(ttItems, (resolved, total) => {
+          job.currentLabel = `Extracting watermark-free TikToks (${resolved}/${total})…`;
+          job.percent = Math.min(39, Math.round((resolved / Math.max(1, total)) * 39));
+        });
+
+        workingItems = workingItems.map((item) => {
+          if (item.platform !== 'tiktok' || item.downloadUrl || item.videoUrl) return item;
+          const match = resolvedMap.get(item.id) || resolvedMap.get(item.shortcode);
+          return match ? { ...item, downloadUrl: match, videoUrl: match, isWatermarkFree: true } : item;
         });
       }
     }

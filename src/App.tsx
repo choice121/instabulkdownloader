@@ -27,6 +27,7 @@ interface RouteConfig {
   filter: TypeFilter;
   ytFormat?: YouTubeFormat;
   ytQuality?: YouTubeQuality;
+  tiktokAudioOnly?: boolean;
   metadataOnly: boolean;
   includeCsv: boolean;
   title: string;
@@ -113,8 +114,8 @@ const ROUTE_CONFIGS: Record<string, RouteConfig> = {
     filter: 'all',
     metadataOnly: true,
     includeCsv: true,
-    title: 'Instagram & YouTube Metadata Scraper',
-    subtitle: 'Extract titles, captions, views, likes, comments, durations, and links to CSV and JSON spreadsheets.',
+    title: 'Instagram, YouTube & TikTok Metadata Scraper',
+    subtitle: 'Extract titles, captions, plays, views, likes, comments, sounds, and links to CSV and JSON spreadsheets.',
   },
   '/youtube-downloader': {
     platform: 'youtube',
@@ -172,6 +173,44 @@ const ROUTE_CONFIGS: Record<string, RouteConfig> = {
     title: 'YouTube Channel Bulk Downloader',
     subtitle: 'Archive full YouTube channels—videos, Shorts, playlists, thumbnails, and CSV/JSON metadata.',
   },
+  '/tiktok-downloader': {
+    platform: 'tiktok',
+    tab: 'tiktoks',
+    filter: 'all',
+    metadataOnly: false,
+    includeCsv: false,
+    title: 'TikTok No-Watermark Downloader',
+    subtitle:
+      'Paste any TikTok video or short link (vm.tiktok / vt.tiktok), @username, #hashtag, or search query for clean watermark-free MP4s and slideshows.',
+  },
+  '/tiktok-profile-downloader': {
+    platform: 'tiktok',
+    tab: 'tiktoks',
+    filter: 'all',
+    metadataOnly: false,
+    includeCsv: false,
+    title: 'TikTok Profile Bulk Downloader',
+    subtitle: 'Archive an entire TikTok profile—videos, reposts, photo slideshows, covers, and MP3 sounds—into one ZIP.',
+  },
+  '/tiktok-mp3-downloader': {
+    platform: 'tiktok',
+    tab: 'tiktoks',
+    filter: 'all',
+    tiktokAudioOnly: true,
+    metadataOnly: false,
+    includeCsv: false,
+    title: 'TikTok Sounds & MP3 Extractor',
+    subtitle: 'Extract original audio tracks and trending sounds from TikTok posts, creators, or #hashtags in MP3.',
+  },
+  '/tiktok-hashtag-downloader': {
+    platform: 'tiktok',
+    tab: 'tiktoks',
+    filter: 'all',
+    metadataOnly: false,
+    includeCsv: false,
+    title: 'TikTok Hashtag & Search Downloader',
+    subtitle: 'Enter any #hashtag or topic keyword to fetch and bulk download watermark-free TikTok videos and metadata.',
+  },
 };
 
 export default function App() {
@@ -183,7 +222,9 @@ export default function App() {
   const [launchPlatform, setLaunchPlatform] = useState<PlatformType>(() => {
     const params = new URLSearchParams(window.location.search);
     const u = (params.get('u') || '').toLowerCase();
-    return u.includes('youtube.com') || u.includes('youtu.be') ? 'youtube' : 'instagram';
+    if (u.includes('tiktok.com')) return 'tiktok';
+    if (u.includes('youtube.com') || u.includes('youtu.be')) return 'youtube';
+    return 'instagram';
   });
   const [prefetched, setPrefetched] = useState<{ profile: InstagramProfile; items: InstagramMediaItem[] } | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -220,7 +261,13 @@ export default function App() {
     (query: string, targetPlatform: PlatformType) => {
       setLaunchQuery(query);
       setLaunchPlatform(targetPlatform);
-      navigate(targetPlatform === 'youtube' ? '/youtube-downloader' : '/instagram-downloader');
+      navigate(
+        targetPlatform === 'tiktok'
+          ? '/tiktok-downloader'
+          : targetPlatform === 'youtube'
+            ? '/youtube-downloader'
+            : '/instagram-downloader'
+      );
     },
     [navigate]
   );
@@ -312,6 +359,7 @@ export default function App() {
             initialFilter={routeConfig.filter}
             initialYtFormat={routeConfig.ytFormat || 'mp4'}
             initialYtQuality={routeConfig.ytQuality || '1080p'}
+            initialTiktokAudioOnly={Boolean(routeConfig.tiktokAudioOnly)}
             initialMetadataOnly={routeConfig.metadataOnly}
             initialIncludeCsv={routeConfig.includeCsv}
             pageTitle={routeConfig.title}
@@ -347,7 +395,7 @@ export default function App() {
               MediaBulkArchiver
             </p>
             <p className="mt-0.5 text-xs text-[var(--text-muted)]">
-              Free unlimited public Instagram &amp; YouTube media archiver. Not affiliated with Instagram, Meta, or YouTube.
+              Free unlimited public Instagram, YouTube &amp; TikTok archiver. Not affiliated with Instagram, Meta, YouTube, or TikTok.
             </p>
           </div>
           <ThemeControls

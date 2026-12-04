@@ -12,7 +12,9 @@ import {
   Image as ImageIcon,
   Loader2,
   MessageCircle,
+  Music,
   Play,
+  Share2,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { formatCount, proxyDownloadUrl, proxyMediaUrl } from '../lib/format';
@@ -57,47 +59,58 @@ export function SinglePostView({
   activeJob,
 }: SinglePostViewProps) {
   const isYouTube = item.platform === 'youtube';
+  const isTikTok = item.platform === 'tiktok';
 
   const [slideIndex, setSlideIndex] = useState(0);
   const [scope, setScope] = useState<'all' | 'slide'>(item.slides.length > 1 ? 'all' : 'slide');
   const [quality, setQuality] = useState<'original' | 'hd'>('original');
   const [ytQuality, setYtQuality] = useState<YouTubeQuality>('1080p');
   const [ytFormat, setYtFormat] = useState<YouTubeFormat>('mp4');
-  const [resolvedUrl, setResolvedUrl] = useState<string | null>(item.downloadUrl || null);
+  const [resolvedUrl, setResolvedUrl] = useState<string | null>(item.downloadUrl || item.videoUrl || null);
   const [resolving, setResolving] = useState(false);
   const [resolveError, setResolveError] = useState('');
   const [captionExpanded, setCaptionExpanded] = useState(false);
   const [activeTextTab, setActiveTextTab] = useState<'desc' | 'subs'>('desc');
 
   useEffect(() => {
-    setResolvedUrl(item.downloadUrl || null);
+    setResolvedUrl(item.downloadUrl || item.videoUrl || null);
     setResolveError('');
     setSlideIndex(0);
     setActiveTextTab('desc');
-  }, [item.id, item.downloadUrl]);
+  }, [item.id, item.downloadUrl, item.videoUrl]);
 
   const hasSlides = !isYouTube && item.slides.length > 1;
   const activeSlide = !isYouTube && item.slides.length > 0 ? item.slides[slideIndex] || item.slides[0] : null;
   const isVideo = isYouTube
     ? Boolean(resolvedUrl)
-    : activeSlide
-      ? activeSlide.isVideo && Boolean(activeSlide.videoUrl)
-      : item.type === 'video' && Boolean(item.videoUrl);
+    : isTikTok
+      ? item.slides.length === 0 && Boolean(resolvedUrl || item.videoUrl)
+      : activeSlide
+        ? activeSlide.isVideo && Boolean(activeSlide.videoUrl)
+        : item.type === 'video' && Boolean(item.videoUrl);
 
   const activeMediaUrl = isYouTube
     ? resolvedUrl || item.displayUrl
-    : activeSlide
-      ? isVideo
-        ? activeSlide.videoUrl!
-        : activeSlide.displayUrl
-      : isVideo
-        ? item.videoUrl!
-        : item.displayUrl;
+    : isTikTok
+      ? item.slides.length > 0
+        ? activeSlide?.displayUrl || item.displayUrl
+        : resolvedUrl || item.videoUrl || item.displayUrl
+      : activeSlide
+        ? isVideo
+          ? activeSlide.videoUrl!
+          : activeSlide.displayUrl
+        : isVideo
+          ? item.videoUrl!
+          : item.displayUrl;
 
   const cleanOwner = (item.channelName || profile.username || 'media').replace(/[^a-zA-Z0-9._-]+/g, '_');
   const directFileName = isYouTube
     ? `${cleanOwner}_${item.shortcode}_${ytQuality}.${ytFormat}`
-    : `${cleanOwner}_${item.shortcode}${hasSlides ? `_slide_${slideIndex + 1}` : ''}.${isVideo ? 'mp4' : 'jpg'}`;
+    : isTikTok
+      ? item.slides.length > 0
+        ? `${cleanOwner}_${item.shortcode}_slide_${slideIndex + 1}.jpg`
+        : `${cleanOwner}_${item.shortcode}_no_watermark.mp4`
+      : `${cleanOwner}_${item.shortcode}${hasSlides ? `_slide_${slideIndex + 1}` : ''}.${isVideo ? 'mp4' : 'jpg'}`;
 
   const isAudioOutput = isYouTube && (ytFormat === 'mp3' || ytFormat === 'm4a');
 
@@ -134,6 +147,35 @@ export function SinglePostView({
     }
   };
 
+  const resolveTikTokStream = async (triggerDownload: boolean) => {
+    setResolving(true);
+    setResolveError('');
+    try {
+      const res = await fetch('/api/v1/tiktok/resolve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ item }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.downloadUrl) {
+        throw new Error(data.error || 'Could not extract clean TikTok stream.');
+      }
+      setResolvedUrl(data.downloadUrl);
+      if (triggerDownload) {
+        const a = document.createElement('a');
+        a.href = proxyDownloadUrl(data.downloadUrl, directFileName);
+        a.download = directFileName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
+    } catch (err) {
+      setResolveError(err instanceof Error ? err.message : 'TikTok extraction failed.');
+    } finally {
+      setResolving(false);
+    }
+  };
+
   const handleDownload = async () => {
     if (isYouTube) {
       if (resolvedUrl) {
@@ -149,6 +191,20 @@ export function SinglePostView({
       return;
     }
 
+    if (isTikTok && item.slides.length === 0) {
+      if (resolvedUrl) {
+        const a = document.createElement('a');
+        a.href = proxyDownloadUrl(resolvedUrl, directFileName);
+        a.download = directFileName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        return;
+      }
+      await resolveTikTokStream(true);
+      return;
+    }
+
     if (!hasSlides || scope === 'slide') {
       const a = document.createElement('a');
       a.href = proxyDownloadUrl(activeMediaUrl, directFileName);
@@ -160,6 +216,7 @@ export function SinglePostView({
     }
 
     await onStartJob([item], {
+      platform: item.platform,
       quality,
       organizeFolders: false,
       includeCaptions: true,
@@ -170,10 +227,10 @@ export function SinglePostView({
     });
   };
 
-  const handleZipPackageYouTube = async () => {
-    const itemWithUrl = resolvedUrl ? { ...item, downloadUrl: resolvedUrl } : item;
+  const handleZipPackage = async () => {
+    const itemWithUrl = resolvedUrl ? { ...item, downloadUrl: resolvedUrl, videoUrl: resolvedUrl } : item;
     await onStartJob([itemWithUrl], {
-      platform: 'youtube',
+      platform: item.platform,
       quality: 'original',
       organizeFolders: true,
       includeCaptions: true,
@@ -185,6 +242,7 @@ export function SinglePostView({
       ytFormat,
       includeThumbnails: true,
       includeSubtitles: Boolean(item.subtitlesText),
+      includeSounds: isTikTok && Boolean(item.audioUrl),
     });
   };
 
@@ -237,6 +295,11 @@ export function SinglePostView({
                     {item.duration ? ` · ${item.duration}` : ''}
                     {profile.subscribersCount ? ` · ${formatCount(profile.subscribersCount)} subscribers` : ''}
                   </>
+                ) : isTikTok ? (
+                  <>
+                    @{profile.username} · {item.slides.length > 0 ? `TikTok Slideshow (${item.slides.length} slides)` : 'TikTok No-Watermark MP4'}
+                    {item.duration ? ` · ${item.duration}` : ''}
+                  </>
                 ) : (
                   <>
                     @{profile.username} ·{' '}
@@ -256,11 +319,23 @@ export function SinglePostView({
           <button
             type="button"
             onClick={() =>
-              onBrowseAllPosts(isYouTube ? item.channelUrl || profile.channelUrl || `@${profile.username}` : profile.username)
+              onBrowseAllPosts(
+                isYouTube
+                  ? item.channelUrl || profile.channelUrl || `@${profile.username}`
+                  : isTikTok
+                    ? `@${profile.username}`
+                    : profile.username
+              )
             }
             className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] px-3.5 py-2 text-xs font-semibold text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)]"
           >
-            <span>{isYouTube ? 'Browse channel videos' : `Browse all posts by @${profile.username}`}</span>
+            <span>
+              {isYouTube
+                ? 'Browse channel videos'
+                : isTikTok
+                  ? `Browse all TikToks by @${profile.username}`
+                  : `Browse all posts by @${profile.username}`}
+            </span>
             <ArrowRight className="h-3.5 w-3.5" />
           </button>
         </div>
@@ -277,12 +352,7 @@ export function SinglePostView({
                     referrerPolicy="no-referrer"
                     className="max-h-72 rounded-xl object-contain shadow-lg"
                   />
-                  <audio
-                    key={resolvedUrl}
-                    src={proxyMediaUrl(resolvedUrl)}
-                    controls
-                    className="w-full max-w-lg"
-                  />
+                  <audio key={resolvedUrl} src={proxyMediaUrl(resolvedUrl)} controls className="w-full max-w-lg" />
                 </div>
               ) : (
                 <video
@@ -314,6 +384,24 @@ export function SinglePostView({
                 </button>
               </div>
             )
+          ) : isTikTok && item.slides.length === 0 && !resolvedUrl ? (
+            <div className="relative flex w-full items-center justify-center">
+              <img
+                src={proxyMediaUrl(item.displayUrl)}
+                alt={item.caption || item.shortcode}
+                referrerPolicy="no-referrer"
+                className="max-h-[540px] w-full object-contain opacity-90"
+              />
+              <button
+                type="button"
+                onClick={() => void resolveTikTokStream(false)}
+                disabled={resolving}
+                className="absolute inline-flex items-center gap-2 rounded-full bg-black/80 px-6 py-3 text-sm font-semibold text-white shadow-xl transition hover:bg-black disabled:opacity-60"
+              >
+                {resolving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
+                <span>{resolving ? 'Extracting clean MP4…' : 'Load Watermark-Free MP4'}</span>
+              </button>
+            </div>
           ) : isVideo ? (
             <video
               key={activeMediaUrl}
@@ -392,7 +480,7 @@ export function SinglePostView({
             {item.views ? (
               <span className="inline-flex items-center gap-1.5">
                 <Eye className="h-4 w-4" />
-                {formatCount(item.views)} views
+                {formatCount(item.views)} {isTikTok ? 'plays' : 'views'}
               </span>
             ) : null}
             <span className="inline-flex items-center gap-1.5">
@@ -403,6 +491,12 @@ export function SinglePostView({
               <MessageCircle className="h-4 w-4" />
               {formatCount(item.comments)} comments
             </span>
+            {item.sharesCount ? (
+              <span className="inline-flex items-center gap-1.5">
+                <Share2 className="h-4 w-4" />
+                {formatCount(item.sharesCount)} shares
+              </span>
+            ) : null}
             {item.duration && (
               <span className="inline-flex items-center gap-1.5">
                 <Clock className="h-4 w-4" />
@@ -411,14 +505,24 @@ export function SinglePostView({
             )}
           </div>
 
-          {isYouTube && item.subtitlesText && (
+          {isTikTok && item.musicTitle && (
+            <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+              <Music className="h-3.5 w-3.5 shrink-0 accent-text" />
+              <span>
+                Sound: <strong className="text-[var(--text-primary)]">{item.musicTitle}</strong>
+                {item.musicAuthor ? ` — ${item.musicAuthor}` : ''}
+              </span>
+            </div>
+          )}
+
+          {(isYouTube || isTikTok) && item.subtitlesText && (
             <div className="flex gap-4 border-b border-[var(--border-hairline)] pb-2 text-xs font-semibold">
               <button
                 type="button"
                 onClick={() => setActiveTextTab('desc')}
                 className={activeTextTab === 'desc' ? 'accent-text' : 'text-[var(--text-muted)]'}
               >
-                Description
+                Caption
               </button>
               <button
                 type="button"
@@ -449,7 +553,7 @@ export function SinglePostView({
                   onClick={() => setCaptionExpanded((v) => !v)}
                   className="mt-1 text-xs font-semibold accent-text"
                 >
-                  {captionExpanded ? 'Show less' : 'Read full description'}
+                  {captionExpanded ? 'Show less' : 'Read full caption'}
                 </button>
               )}
             </div>
@@ -536,7 +640,7 @@ export function SinglePostView({
                   )}
                   <button
                     type="button"
-                    onClick={handleZipPackageYouTube}
+                    onClick={handleZipPackage}
                     disabled={isBusy}
                     className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] px-3.5 py-2.5 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
                   >
@@ -559,6 +663,68 @@ export function SinglePostView({
                   </span>
                 </button>
               </div>
+            </div>
+          ) : isTikTok ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-4">
+              <div className="flex flex-wrap gap-2">
+                {item.audioUrl && (
+                  <a
+                    href={proxyDownloadUrl(item.audioUrl, `${cleanOwner}_${item.shortcode}_sound.mp3`)}
+                    download={`${cleanOwner}_${item.shortcode}_sound.mp3`}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] px-3.5 py-2.5 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+                  >
+                    <Music className="h-3.5 w-3.5" />
+                    <span>Download Sound (MP3)</span>
+                  </a>
+                )}
+                {item.displayUrl && (
+                  <a
+                    href={proxyDownloadUrl(item.displayUrl, `${cleanOwner}_${item.shortcode}_cover.jpg`)}
+                    download={`${cleanOwner}_${item.shortcode}_cover.jpg`}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] px-3.5 py-2.5 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+                  >
+                    <ImageIcon className="h-3.5 w-3.5" />
+                    <span>Cover JPG</span>
+                  </a>
+                )}
+                {item.subtitlesText && (
+                  <button
+                    type="button"
+                    onClick={handleDownloadSrt}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] px-3.5 py-2.5 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+                  >
+                    <FileText className="h-3.5 w-3.5" />
+                    <span>Subtitles</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleZipPackage}
+                  disabled={isBusy}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] px-3.5 py-2.5 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+                >
+                  <FileArchive className="h-3.5 w-3.5" />
+                  <span>Full ZIP Bundle</span>
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleDownload}
+                disabled={resolving || isBusy}
+                className="accent-btn inline-flex items-center justify-center gap-2 rounded-xl px-5 py-2.5 text-sm font-semibold disabled:opacity-60"
+              >
+                {resolving || isBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+                <span>
+                  {hasSlides && scope === 'all'
+                    ? `Download All ${item.slides.length} Slides (.zip)`
+                    : hasSlides
+                      ? `Download Slide ${slideIndex + 1} (JPG)`
+                      : resolving
+                        ? 'Extracting Clean MP4…'
+                        : 'Download No-Watermark MP4'}
+                </span>
+              </button>
             </div>
           ) : (
             <div className="flex flex-col gap-3 pt-2 sm:flex-row sm:items-center sm:justify-between">

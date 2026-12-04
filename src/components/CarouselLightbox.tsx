@@ -8,7 +8,9 @@ import {
   Heart,
   Loader2,
   MessageCircle,
+  Music,
   Play,
+  Share2,
   X,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
@@ -36,11 +38,11 @@ export function CarouselLightbox({ item, selected, onToggleSelect, onClose }: Ca
 
   useEffect(() => {
     setSlideIndex(0);
-    setResolvedUrl(item?.downloadUrl || null);
+    setResolvedUrl(item?.downloadUrl || item?.videoUrl || null);
     setResolveError('');
     setResolving(false);
     setDetailTab('caption');
-  }, [item?.id, item?.downloadUrl]);
+  }, [item?.id, item?.downloadUrl, item?.videoUrl]);
 
   useEffect(() => {
     if (!item) return;
@@ -59,28 +61,39 @@ export function CarouselLightbox({ item, selected, onToggleSelect, onClose }: Ca
   if (!item) return null;
 
   const isYouTube = item.platform === 'youtube';
+  const isTikTok = item.platform === 'tiktok';
   const hasSlides = item.slides.length > 0;
   const activeSlide = hasSlides ? item.slides[slideIndex] || item.slides[0] : null;
   const isVideo = isYouTube
     ? Boolean(resolvedUrl)
-    : activeSlide
-      ? activeSlide.isVideo && Boolean(activeSlide.videoUrl)
-      : item.type === 'video' && Boolean(item.videoUrl);
+    : isTikTok
+      ? !hasSlides && Boolean(resolvedUrl || item.videoUrl)
+      : activeSlide
+        ? activeSlide.isVideo && Boolean(activeSlide.videoUrl)
+        : item.type === 'video' && Boolean(item.videoUrl);
 
   const mediaSrc = isYouTube
     ? resolvedUrl || item.displayUrl
-    : activeSlide
-      ? isVideo
-        ? activeSlide.videoUrl!
-        : activeSlide.displayUrl
-      : isVideo
-        ? item.videoUrl!
-        : item.displayUrl;
+    : isTikTok
+      ? hasSlides
+        ? activeSlide?.displayUrl || item.displayUrl
+        : resolvedUrl || item.videoUrl || item.displayUrl
+      : activeSlide
+        ? isVideo
+          ? activeSlide.videoUrl!
+          : activeSlide.displayUrl
+        : isVideo
+          ? item.videoUrl!
+          : item.displayUrl;
 
   const baseName = `${(item.channelName || item.ownerUsername || 'media').replace(/[^a-zA-Z0-9._-]+/g, '_')}_${item.shortcode}`;
   const singleFileName = isYouTube
     ? `${baseName}_${ytQuality}.${ytFormat}`
-    : `${baseName}${hasSlides ? `_slide_${slideIndex + 1}` : ''}.${isVideo ? 'mp4' : 'jpg'}`;
+    : isTikTok
+      ? hasSlides
+        ? `${baseName}_slide_${slideIndex + 1}.jpg`
+        : `${baseName}_no_watermark.mp4`
+      : `${baseName}${hasSlides ? `_slide_${slideIndex + 1}` : ''}.${isVideo ? 'mp4' : 'jpg'}`;
 
   const handleResolveYouTube = async (autoTriggerDownload = false) => {
     setResolving(true);
@@ -110,6 +123,35 @@ export function CarouselLightbox({ item, selected, onToggleSelect, onClose }: Ca
       }
     } catch (err) {
       setResolveError(err instanceof Error ? err.message : 'Failed to extract stream.');
+    } finally {
+      setResolving(false);
+    }
+  };
+
+  const handleResolveTikTok = async (autoTriggerDownload = false) => {
+    setResolving(true);
+    setResolveError('');
+    try {
+      const res = await fetch('/api/v1/tiktok/resolve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ item }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.downloadUrl) {
+        throw new Error(data.error || 'Could not extract watermark-free TikTok video.');
+      }
+      setResolvedUrl(data.downloadUrl);
+      if (autoTriggerDownload) {
+        const a = document.createElement('a');
+        a.href = proxyDownloadUrl(data.downloadUrl, singleFileName);
+        a.download = singleFileName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
+    } catch (err) {
+      setResolveError(err instanceof Error ? err.message : 'Failed to extract TikTok stream.');
     } finally {
       setResolving(false);
     }
@@ -154,12 +196,7 @@ export function CarouselLightbox({ item, selected, onToggleSelect, onClose }: Ca
                     referrerPolicy="no-referrer"
                     className="max-h-60 rounded-xl object-contain"
                   />
-                  <audio
-                    key={resolvedUrl}
-                    src={proxyMediaUrl(resolvedUrl)}
-                    controls
-                    className="w-full max-w-md"
-                  />
+                  <audio key={resolvedUrl} src={proxyMediaUrl(resolvedUrl)} controls className="w-full max-w-md" />
                 </div>
               ) : (
                 <video
@@ -191,6 +228,24 @@ export function CarouselLightbox({ item, selected, onToggleSelect, onClose }: Ca
                 </button>
               </div>
             )
+          ) : isTikTok && !hasSlides && !resolvedUrl ? (
+            <div className="relative flex h-full w-full items-center justify-center">
+              <img
+                src={proxyMediaUrl(item.displayUrl)}
+                alt={item.caption || item.shortcode}
+                referrerPolicy="no-referrer"
+                className="max-h-[70vh] w-full object-contain md:max-h-[85vh]"
+              />
+              <button
+                type="button"
+                onClick={() => void handleResolveTikTok(false)}
+                disabled={resolving}
+                className="absolute inline-flex items-center gap-2 rounded-full bg-black/80 px-5 py-3 text-xs font-semibold text-white shadow-lg transition hover:bg-black disabled:opacity-60"
+              >
+                {resolving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
+                <span>{resolving ? 'Extracting clean MP4…' : 'Play No-Watermark MP4'}</span>
+              </button>
+            </div>
           ) : isVideo ? (
             <video
               key={mediaSrc}
@@ -203,7 +258,7 @@ export function CarouselLightbox({ item, selected, onToggleSelect, onClose }: Ca
           ) : (
             <img
               src={proxyMediaUrl(mediaSrc)}
-              alt={item.caption || `Instagram post ${item.shortcode}`}
+              alt={item.caption || `Media ${item.shortcode}`}
               referrerPolicy="no-referrer"
               className="max-h-[70vh] w-full object-contain md:max-h-[85vh]"
             />
@@ -242,22 +297,24 @@ export function CarouselLightbox({ item, selected, onToggleSelect, onClose }: Ca
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
                 <p className="truncate font-display text-sm font-semibold text-[var(--text-primary)]">
-                  {isYouTube ? item.channelName || item.ownerUsername : `@${item.ownerUsername || 'instagram'}`}
+                  {isYouTube ? item.channelName || item.ownerUsername : `@${item.ownerUsername || 'media'}`}
                 </p>
                 <p className="text-xs text-[var(--text-muted)]">
                   {isYouTube
                     ? `${item.source === 'short' ? 'YouTube Short' : 'YouTube Video'}${item.duration ? ` · ${item.duration}` : ''}`
-                    : item.source === 'story'
-                      ? 'Story'
-                      : item.source === 'highlight'
-                        ? item.highlightTitle || 'Highlight'
-                        : item.isReel
-                          ? 'Reel'
-                          : item.type === 'carousel'
-                            ? `Carousel · ${item.slides.length} slides`
-                            : item.type === 'video'
-                              ? 'Video'
-                              : 'Photo'}
+                    : isTikTok
+                      ? `${hasSlides ? `TikTok Slideshow · ${item.slides.length} slides` : 'TikTok · Watermark-Free MP4'}${item.duration ? ` · ${item.duration}` : ''}`
+                      : item.source === 'story'
+                        ? 'Story'
+                        : item.source === 'highlight'
+                          ? item.highlightTitle || 'Highlight'
+                          : item.isReel
+                            ? 'Reel'
+                            : item.type === 'carousel'
+                              ? `Carousel · ${item.slides.length} slides`
+                              : item.type === 'video'
+                                ? 'Video'
+                                : 'Photo'}
                 </p>
               </div>
               <button
@@ -291,7 +348,23 @@ export function CarouselLightbox({ item, selected, onToggleSelect, onClose }: Ca
                 <MessageCircle className="h-3.5 w-3.5" />
                 {formatCount(item.comments)}
               </span>
+              {item.sharesCount ? (
+                <span className="inline-flex items-center gap-1">
+                  <Share2 className="h-3.5 w-3.5" />
+                  {formatCount(item.sharesCount)}
+                </span>
+              ) : null}
             </div>
+
+            {isTikTok && item.musicTitle && (
+              <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+                <Music className="h-3.5 w-3.5 shrink-0 accent-text" />
+                <span className="truncate">
+                  {item.musicTitle}
+                  {item.musicAuthor ? ` — ${item.musicAuthor}` : ''}
+                </span>
+              </div>
+            )}
 
             {!isYouTube && hasSlides && item.slides.length > 1 && (
               <div className="grid grid-cols-5 gap-1.5">
@@ -354,18 +427,19 @@ export function CarouselLightbox({ item, selected, onToggleSelect, onClose }: Ca
                     </select>
                   </label>
                 </div>
-                {resolveError && <p className="text-[11px] text-red-600 dark:text-red-400">{resolveError}</p>}
               </div>
             )}
 
-            {isYouTube && item.subtitlesText && (
+            {resolveError && <p className="text-[11px] text-red-600 dark:text-red-400">{resolveError}</p>}
+
+            {(isYouTube || isTikTok) && item.subtitlesText && (
               <div className="flex gap-2 border-b border-[var(--border-hairline)] pb-1.5 text-xs font-semibold">
                 <button
                   type="button"
                   onClick={() => setDetailTab('caption')}
                   className={detailTab === 'caption' ? 'accent-text' : 'text-[var(--text-muted)]'}
                 >
-                  Description
+                  Caption
                 </button>
                 <button
                   type="button"
@@ -380,7 +454,7 @@ export function CarouselLightbox({ item, selected, onToggleSelect, onClose }: Ca
             <p className="max-h-36 overflow-y-auto whitespace-pre-wrap text-xs leading-relaxed text-[var(--text-secondary)]">
               {detailTab === 'subtitles' && item.subtitlesText
                 ? item.subtitlesText
-                : item.caption || 'No description provided.'}
+                : item.caption || 'No caption provided.'}
             </p>
           </div>
 
@@ -430,6 +504,61 @@ export function CarouselLightbox({ item, selected, onToggleSelect, onClose }: Ca
                     >
                       <Download className="h-3.5 w-3.5" />
                       <span>Thumbnail</span>
+                    </a>
+                  )}
+                  {item.subtitlesText && (
+                    <button
+                      type="button"
+                      onClick={handleDownloadSubtitles}
+                      className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                    >
+                      <FileText className="h-3.5 w-3.5" />
+                      <span>.SRT Subs</span>
+                    </button>
+                  )}
+                </div>
+              </>
+            ) : isTikTok ? (
+              <>
+                {hasSlides ? (
+                  <a
+                    href={proxyDownloadUrl(mediaSrc, singleFileName)}
+                    download={singleFileName}
+                    className="accent-btn inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold"
+                  >
+                    <Download className="h-4 w-4" />
+                    <span>Save Slide {slideIndex + 1} (JPG)</span>
+                  </a>
+                ) : resolvedUrl ? (
+                  <a
+                    href={proxyDownloadUrl(resolvedUrl, singleFileName)}
+                    download={singleFileName}
+                    className="accent-btn inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold"
+                  >
+                    <Download className="h-4 w-4" />
+                    <span>Download No-Watermark MP4</span>
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={resolving}
+                    onClick={() => void handleResolveTikTok(true)}
+                    className="accent-btn inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-60"
+                  >
+                    {resolving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+                    <span>{resolving ? 'Extracting Clean MP4…' : 'Download No-Watermark MP4'}</span>
+                  </button>
+                )}
+
+                <div className="flex gap-2">
+                  {item.audioUrl && (
+                    <a
+                      href={proxyDownloadUrl(item.audioUrl, `${baseName}_sound.mp3`)}
+                      download={`${baseName}_sound.mp3`}
+                      className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                    >
+                      <Music className="h-3.5 w-3.5" />
+                      <span>Sound MP3</span>
                     </a>
                   )}
                   {item.subtitlesText && (

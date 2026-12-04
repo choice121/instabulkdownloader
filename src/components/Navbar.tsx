@@ -10,13 +10,16 @@ const TOOL_ITEMS = [
   { path: '/instagram-downloader', label: 'Instagram Bulk Downloader', group: 'Instagram' },
   { path: '/instagram-reels-downloader', label: 'Instagram Reels Downloader', group: 'Instagram' },
   { path: '/instagram-story-downloader', label: 'Stories & Highlights', group: 'Instagram' },
-  { path: '/instagram-carousel-downloader', label: 'Carousel Downloader', group: 'Instagram' },
   { path: '/instagram-profile-picture-downloader', label: 'HD Profile Picture', group: 'Instagram' },
-  { path: '/instagram-scraper', label: 'Instagram CSV / JSON Scraper', group: 'Instagram' },
+  { path: '/instagram-scraper', label: 'CSV / JSON Metadata Scraper', group: 'Instagram' },
   { path: '/youtube-downloader', label: 'YouTube Video & 4K Downloader', group: 'YouTube' },
   { path: '/youtube-shorts-downloader', label: 'YouTube Shorts Downloader', group: 'YouTube' },
   { path: '/youtube-playlist-downloader', label: 'YouTube Playlist & Channel', group: 'YouTube' },
   { path: '/youtube-mp3-extractor', label: 'YouTube to MP3 / M4A Audio', group: 'YouTube' },
+  { path: '/tiktok-downloader', label: 'TikTok No-Watermark Downloader', group: 'TikTok' },
+  { path: '/tiktok-profile-downloader', label: 'TikTok Profile Bulk Saver', group: 'TikTok' },
+  { path: '/tiktok-mp3-downloader', label: 'TikTok Sounds & MP3 Extractor', group: 'TikTok' },
+  { path: '/tiktok-hashtag-downloader', label: 'TikTok Hashtag & Search', group: 'TikTok' },
 ];
 
 export function Navbar({ currentPath, onNavigate }: NavbarProps) {
@@ -42,6 +45,7 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
 
   const isInstagramRoute = currentPath.startsWith('/instagram-');
   const isYouTubeRoute = currentPath.startsWith('/youtube-');
+  const isTikTokRoute = currentPath.startsWith('/tiktok-');
 
   return (
     <header className="sticky top-0 z-40 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 backdrop-blur-md">
@@ -75,7 +79,7 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
             type="button"
             onClick={() => handleLink('/instagram-downloader')}
             className={`whitespace-nowrap shrink-0 text-sm font-medium transition-colors ${
-              isInstagramRoute && currentPath !== '/instagram-scraper'
+              isInstagramRoute
                 ? 'accent-text'
                 : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
             }`}
@@ -93,6 +97,17 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
           >
             YouTube
           </button>
+          <button
+            type="button"
+            onClick={() => handleLink('/tiktok-downloader')}
+            className={`whitespace-nowrap shrink-0 text-sm font-medium transition-colors ${
+              isTikTokRoute
+                ? 'accent-text'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            TikTok
+          </button>
           <div className="relative" ref={dropdownRef}>
             <button
               type="button"
@@ -104,63 +119,47 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
               <ChevronDown className={`h-3.5 w-3.5 transition-transform ${toolsOpen ? 'rotate-180' : ''}`} />
             </button>
             {toolsOpen && (
-              <div className="surface-card absolute left-1/2 top-full mt-3 w-64 -translate-x-1/2 rounded-xl p-1.5 shadow-lg">
-                <p className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                  Instagram
-                </p>
-                {TOOL_ITEMS.filter((t) => t.group === 'Instagram').map((item) => (
-                  <button
-                    key={item.path}
-                    type="button"
-                    onClick={() => handleLink(item.path)}
-                    className={`block w-full rounded-lg px-3 py-1.5 text-left text-xs font-medium transition-colors ${
-                      currentPath === item.path
-                        ? 'accent-soft-bg accent-text'
-                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-                <div className="my-1.5 border-t border-[var(--border-hairline)]" />
-                <p className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                  YouTube
-                </p>
-                {TOOL_ITEMS.filter((t) => t.group === 'YouTube').map((item) => (
-                  <button
-                    key={item.path}
-                    type="button"
-                    onClick={() => handleLink(item.path)}
-                    className={`block w-full rounded-lg px-3 py-1.5 text-left text-xs font-medium transition-colors ${
-                      currentPath === item.path
-                        ? 'accent-soft-bg accent-text'
-                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'
-                    }`}
-                  >
-                    {item.label}
-                  </button>
+              <div className="surface-card absolute left-1/2 top-full mt-3 max-h-[75vh] w-64 -translate-x-1/2 overflow-y-auto rounded-xl p-1.5 shadow-lg">
+                {(['Instagram', 'YouTube', 'TikTok'] as const).map((group, gIdx) => (
+                  <div key={group}>
+                    {gIdx > 0 && <div className="my-1.5 border-t border-[var(--border-hairline)]" />}
+                    <p className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                      {group}
+                    </p>
+                    {TOOL_ITEMS.filter((t) => t.group === group).map((item) => (
+                      <button
+                        key={item.path}
+                        type="button"
+                        onClick={() => handleLink(item.path)}
+                        className={`block w-full rounded-lg px-3 py-1.5 text-left text-xs font-medium transition-colors ${
+                          currentPath === item.path
+                            ? 'accent-soft-bg accent-text'
+                            : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    ))}
+                  </div>
                 ))}
               </div>
             )}
           </div>
-          <button
-            type="button"
-            onClick={() => handleLink('/instagram-scraper')}
-            className={`whitespace-nowrap shrink-0 text-sm font-medium transition-colors ${
-              currentPath === '/instagram-scraper'
-                ? 'accent-text'
-                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-            }`}
-          >
-            CSV Scraper
-          </button>
         </nav>
 
         {/* Zone 3: Single primary action + mobile menu trigger */}
         <div className="flex shrink-0 items-center gap-2">
           <button
             type="button"
-            onClick={() => handleLink(isYouTubeRoute ? '/youtube-downloader' : '/instagram-downloader')}
+            onClick={() =>
+              handleLink(
+                isTikTokRoute
+                  ? '/tiktok-downloader'
+                  : isYouTubeRoute
+                    ? '/youtube-downloader'
+                    : '/instagram-downloader'
+              )
+            }
             className="accent-btn hidden whitespace-nowrap shrink-0 rounded-lg px-4 py-2 text-sm font-semibold sm:inline-flex"
           >
             Bulk Download
@@ -178,7 +177,7 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
 
       {/* Mobile Navigation Drawer */}
       {mobileOpen && (
-        <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-3 md:hidden">
+        <div className="max-h-[75vh] overflow-y-auto border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-3 md:hidden">
           <div className="flex flex-col gap-1">
             <button
               type="button"

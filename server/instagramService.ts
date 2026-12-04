@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { apifyPool } from './apifyPool';
 import { isYouTubeInput, parseYouTubeInput, scrapeYouTubeTarget } from './youtubeService';
+import { isTikTokInput, parseTikTokInput, scrapeTikTokTarget } from './tiktokService';
 import type {
   ContentSource,
   FetchResult,
@@ -541,8 +542,68 @@ export function startInspectJob(
   existingProfile: InstagramProfile | null = null,
   requestedPlatform?: PlatformType
 ): InspectJobStatus {
-  const detectedPlatform: PlatformType =
-    isYouTubeInput(query) ? 'youtube' : requestedPlatform === 'youtube' ? 'youtube' : 'instagram';
+  const detectedPlatform: PlatformType = isTikTokInput(query)
+    ? 'tiktok'
+    : isYouTubeInput(query)
+      ? 'youtube'
+      : requestedPlatform === 'tiktok'
+        ? 'tiktok'
+        : requestedPlatform === 'youtube'
+          ? 'youtube'
+          : 'instagram';
+
+  if (detectedPlatform === 'tiktok') {
+    const ttParsed = parseTikTokInput(query);
+    const ttTab: 'tiktoks' | 'reposts' = tab === 'reposts' ? 'reposts' : 'tiktoks';
+    const desiredLimit = Math.max(1, Math.min(Number(limit) || 30, 500));
+
+    const jobId = crypto.randomUUID();
+    const job: InspectJobStatus = {
+      jobId,
+      status: 'running',
+      platform: 'tiktok',
+      kind: ttParsed.kind === 'post' ? 'post' : 'profile',
+      tab: ttTab,
+      stageLabel:
+        ttParsed.kind === 'post'
+          ? 'Extracting watermark-free TikTok…'
+          : ttParsed.kind === 'hashtag'
+            ? `Searching TikTok #${ttParsed.hashtag}…`
+            : ttParsed.kind === 'search'
+              ? 'Searching TikTok videos…'
+              : `Loading TikTok ${ttTab} for @${ttParsed.username}…`,
+      percent: 12,
+      profile: existingProfile,
+      items: [],
+      hasMore: false,
+      createdAt: Date.now(),
+    };
+
+    inspectJobs.set(jobId, job);
+
+    void (async () => {
+      try {
+        const result = await scrapeTikTokTarget(ttParsed, ttTab, desiredLimit, (partialProf, partialItems) => {
+          if (partialProf && !job.profile) job.profile = partialProf;
+          job.items = partialItems.slice(0, desiredLimit);
+          job.percent = Math.min(92, 20 + Math.round((job.items.length / desiredLimit) * 72));
+          job.stageLabel = `Loaded ${job.items.length} TikTok ${ttTab}…`;
+        });
+
+        if (result.profile) job.profile = result.profile;
+        job.items = result.items.slice(0, desiredLimit);
+        job.hasMore = result.hasMore;
+        job.percent = 100;
+        job.stageLabel = `Loaded ${job.items.length} TikTok ${ttTab}`;
+        job.status = 'done';
+      } catch (err) {
+        job.status = 'error';
+        job.error = err instanceof Error ? err.message : 'Failed to load TikTok target.';
+      }
+    })();
+
+    return job;
+  }
 
   if (detectedPlatform === 'youtube') {
     const ytParsed = parseYouTubeInput(query);
@@ -765,6 +826,16 @@ export function isAllowedInstagramMediaUrl(rawUrl: string): URL {
     '.youtube.com',
     '.r2.cloudflarestorage.com',
     '.cloudflarestorage.com',
+    '.tiktokcdn.com',
+    '.tiktokcdn-us.com',
+    '.tiktokcdn-eu.com',
+    '.tiktokv.com',
+    '.tiktok.com',
+    '.byteoversea.com',
+    '.ibytedtos.com',
+    '.ibyteimg.com',
+    '.muscdn.com',
+    '.musical.ly',
   ];
 
   const isAllowed = allowedSuffixes.some((suffix) => host === suffix.slice(1) || host.endsWith(suffix));

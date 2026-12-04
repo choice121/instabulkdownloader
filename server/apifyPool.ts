@@ -1,0 +1,344 @@
+export type TokenStatus = 'active' | 'exhausted' | 'cooldown' | 'invalid';
+
+export interface PoolTokenState {
+  index: number;
+  token: string;
+  masked: string;
+  status: TokenStatus;
+  cooldownUntil: number;
+  exhaustedAt: number | null;
+  successCount: number;
+  failCount: number;
+  lastError?: string;
+}
+
+function maskToken(token: string): string {
+  if (token.length <= 12) return '***';
+  return `${token.slice(0, 10)}...${token.slice(-5)}`;
+}
+
+function collectTokensFromEnv(): string[] {
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+
+  const pushToken = (raw?: string) => {
+    if (!raw) return;
+    for (const part of raw.split(/[\s,;]+/)) {
+      const trimmed = part.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        ordered.push(trimmed);
+      }
+    }
+  };
+
+  pushToken(process.env.APIFY_API_TOKENS);
+  pushToken(process.env.APIFY_API_TOKEN);
+  pushToken(process.env.APIFY_TOKEN);
+
+  const numberedKeys = Object.keys(process.env)
+    .filter((key) => /^APIFY_(?:API_)?TOKEN_\d+$/i.test(key))
+    .sort((a, b) => {
+      const na = parseInt(a.match(/\d+$/)?.[0] || '0', 10);
+      const nb = parseInt(b.match(/\d+$/)?.[0] || '0', 10);
+      return na - nb;
+    });
+
+  for (const key of numberedKeys) {
+    pushToken(process.env[key]);
+  }
+
+  return ordered;
+}
+
+function isQuotaOrCreditError(status: number, bodyText: string): { isExhausted: boolean; isInvalid: boolean; isRateLimit: boolean } {
+  const lower = bodyText.toLowerCase();
+
+  if (status === 401 || lower.includes('user-or-token-not-found') || lower.includes('invalid token')) {
+    return { isExhausted: false, isInvalid: true, isRateLimit: false };
+  }
+
+  if (
+    status === 402 ||
+    lower.includes('not-enough-usage') ||
+    lower.includes('usage-limit-exceeded') ||
+    lower.includes('monthly-usage-exceeded') ||
+    lower.includes('platform-feature-disabled') ||
+    lower.includes('insufficient') ||
+    lower.includes('out of credits') ||
+    lower.includes('exceeded') ||
+    lower.includes('payment') ||
+    lower.includes('limit') && status === 403
+  ) {
+    return { isExhausted: true, isInvalid: false, isRateLimit: false };
+  }
+
+  if (status === 429 || lower.includes('rate-limit') || lower.includes('too many requests')) {
+    return { isExhausted: false, isInvalid: false, isRateLimit: true };
+  }
+
+  return { isExhausted: false, isInvalid: false, isRateLimit: false };
+}
+
+class ApifyTokenPool {
+  private states: PoolTokenState[] = [];
+  private activeCursor = 0;
+
+  constructor() {
+    this.reloadFromEnv();
+  }
+
+  reloadFromEnv(): void {
+    const tokens = collectTokensFromEnv();
+    const existingMap = new Map(this.states.map((s) => [s.token, s]));
+    this.states = tokens.map((token, idx) => {
+      const prev = existingMap.get(token);
+      if (prev) {
+        return { ...prev, index: idx };
+      }
+      return {
+        index: idx,
+        token,
+        masked: maskToken(token),
+        status: 'active',
+        cooldownUntil: 0,
+        exhaustedAt: null,
+        successCount: 0,
+        failCount: 0,
+      };
+    });
+    if (this.activeCursor >= this.states.length) {
+      this.activeCursor = 0;
+    }
+  }
+
+  hasTokens(): boolean {
+    if (this.states.length === 0) {
+      this.reloadFromEnv();
+    }
+    return this.states.length > 0;
+  }
+
+  getSummary(): {
+    configured: boolean;
+    totalTokens: number;
+    activeTokens: number;
+    exhaustedTokens: number;
+    tokens: Array<{ index: number; masked: string; status: TokenStatus; successCount: number; failCount: number }>;
+  } {
+    this.reloadFromEnv();
+    const now = Date.now();
+    for (const s of this.states) {
+      if (s.status === 'cooldown' && s.cooldownUntil <= now) {
+        s.status = 'active';
+      }
+    }
+    return {
+      configured: this.states.length > 0,
+      totalTokens: this.states.length,
+      activeTokens: this.states.filter((s) => s.status === 'active').length,
+      exhaustedTokens: this.states.filter((s) => s.status === 'exhausted' || s.status === 'invalid').length,
+      tokens: this.states.map((s) => ({
+        index: s.index + 1,
+        masked: s.masked,
+        status: s.status,
+        successCount: s.successCount,
+        failCount: s.failCount,
+      })),
+    };
+  }
+
+  private getNextCandidate(triedIndices: Set<number>): PoolTokenState | null {
+    this.reloadFromEnv();
+    if (this.states.length === 0) return null;
+
+    const now = Date.now();
+    // Recover expired cooldowns
+    for (const state of this.states) {
+      if (state.status === 'cooldown' && state.cooldownUntil <= now) {
+        state.status = 'active';
+      }
+    }
+
+    // Search starting from current activeCursor
+    for (let offset = 0; offset < this.states.length; offset++) {
+      const idx = (this.activeCursor + offset) % this.states.length;
+      if (triedIndices.has(idx)) continue;
+      const candidate = this.states[idx];
+      if (candidate.status === 'active') {
+        this.activeCursor = idx;
+        return candidate;
+      }
+    }
+
+    // If no active token remains, retry oldest cooldown token if any exist
+    const cooldownCandidates = this.states
+      .filter((s) => s.status === 'cooldown' && !triedIndices.has(s.index))
+      .sort((a, b) => a.cooldownUntil - b.cooldownUntil);
+
+    if (cooldownCandidates.length > 0) {
+      this.activeCursor = cooldownCandidates[0].index;
+      return cooldownCandidates[0];
+    }
+
+    return null;
+  }
+
+  private markFailure(state: PoolTokenState, status: number, message: string): boolean {
+    state.failCount += 1;
+    state.lastError = message;
+
+    const classification = isQuotaOrCreditError(status, message);
+    if (classification.isInvalid) {
+      state.status = 'invalid';
+      this.advanceCursor(state.index);
+      return true;
+    }
+    if (classification.isExhausted) {
+      state.status = 'exhausted';
+      state.exhaustedAt = Date.now();
+      this.advanceCursor(state.index);
+      return true;
+    }
+    if (classification.isRateLimit) {
+      state.status = 'cooldown';
+      state.cooldownUntil = Date.now() + 60_000;
+      this.advanceCursor(state.index);
+      return true;
+    }
+    return false;
+  }
+
+  private advanceCursor(failedIdx: number): void {
+    if (this.states.length > 1) {
+      this.activeCursor = (failedIdx + 1) % this.states.length;
+    }
+  }
+
+  async runActor<T = Record<string, unknown>>(
+    actorId: string,
+    input: Record<string, unknown>,
+    options: { timeoutSecs?: number; memoryMbytes?: number } = {}
+  ): Promise<T[]> {
+    if (!this.hasTokens()) {
+      throw new Error(
+        'APIFY_NOT_CONFIGURED: No Apify API tokens found. Add APIFY_API_TOKENS in Settings → Secrets to enable live extraction.'
+      );
+    }
+
+    const timeoutSecs = options.timeoutSecs ?? 120;
+    const memoryMbytes = options.memoryMbytes ?? 1024;
+    const tried = new Set<number>();
+    let lastErr: Error | null = null;
+
+    while (tried.size < this.states.length) {
+      const candidate = this.getNextCandidate(tried);
+      if (!candidate) break;
+      tried.add(candidate.index);
+
+      try {
+        const items = await this.executeActorWithToken<T>(
+          candidate,
+          actorId,
+          input,
+          timeoutSecs,
+          memoryMbytes
+        );
+        candidate.successCount += 1;
+        candidate.status = 'active';
+        return items;
+      } catch (err: unknown) {
+        const errorObj = err instanceof Error ? err : new Error(String(err));
+        lastErr = errorObj;
+        const httpStatus = (err as { status?: number })?.status ?? 0;
+        const rotated = this.markFailure(candidate, httpStatus, errorObj.message);
+
+        if (!rotated && tried.size >= this.states.length) {
+          throw errorObj;
+        }
+        // If rotated or another token is available, continue loop immediately
+      }
+    }
+
+    throw lastErr || new Error('All configured Apify API tokens are out of credits or unavailable.');
+  }
+
+  private async executeActorWithToken<T>(
+    state: PoolTokenState,
+    actorId: string,
+    input: Record<string, unknown>,
+    timeoutSecs: number,
+    memoryMbytes: number
+  ): Promise<T[]> {
+    const startUrl = `https://api.apify.com/v2/acts/${encodeURIComponent(actorId)}/runs?token=${encodeURIComponent(state.token)}&memory=${memoryMbytes}&timeout=${timeoutSecs}&waitForFinish=60`;
+
+    const startRes = await fetch(startUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+
+    if (!startRes.ok) {
+      const errText = await startRes.text();
+      const err = new Error(`Apify HTTP ${startRes.status}: ${errText.slice(0, 300)}`) as Error & { status?: number };
+      err.status = startRes.status;
+      throw err;
+    }
+
+    const startJson = (await startRes.json()) as {
+      data?: {
+        id: string;
+        status: string;
+        defaultDatasetId: string;
+        statusMessage?: string;
+      };
+    };
+
+    let run = startJson.data;
+    if (!run?.id) {
+      throw new Error('Invalid Apify run response');
+    }
+
+    const deadline = Date.now() + timeoutSecs * 1000;
+    while (run.status === 'READY' || run.status === 'RUNNING') {
+      if (Date.now() > deadline) {
+        throw new Error('Apify actor run timed out waiting for completion.');
+      }
+      await new Promise((r) => setTimeout(r, 2000));
+      const pollRes = await fetch(
+        `https://api.apify.com/v2/actor-runs/${encodeURIComponent(run.id)}?token=${encodeURIComponent(state.token)}&waitForFinish=30`
+      );
+      if (!pollRes.ok) {
+        const errText = await pollRes.text();
+        const err = new Error(`Apify poll HTTP ${pollRes.status}: ${errText.slice(0, 300)}`) as Error & { status?: number };
+        err.status = pollRes.status;
+        throw err;
+      }
+      const pollJson = (await pollRes.json()) as { data?: typeof run };
+      if (pollJson.data) run = pollJson.data;
+    }
+
+    if (run.status !== 'SUCCEEDED') {
+      const reason = run.statusMessage || `Run finished with status ${run.status}`;
+      const err = new Error(reason) as Error & { status?: number };
+      err.status = 402; // Trigger credit/limit inspection in markFailure
+      throw err;
+    }
+
+    const itemsRes = await fetch(
+      `https://api.apify.com/v2/datasets/${encodeURIComponent(run.defaultDatasetId)}/items?token=${encodeURIComponent(state.token)}&clean=true&format=json`
+    );
+
+    if (!itemsRes.ok) {
+      const errText = await itemsRes.text();
+      const err = new Error(`Apify dataset HTTP ${itemsRes.status}: ${errText.slice(0, 300)}`) as Error & { status?: number };
+      err.status = itemsRes.status;
+      throw err;
+    }
+
+    const items = (await itemsRes.json()) as T[];
+    return Array.isArray(items) ? items : [];
+  }
+}
+
+export const apifyPool = new ApifyTokenPool();

@@ -1,0 +1,6 @@
+{
+  "name": "InstaBulkDownloader",
+  "description": "Free unlimited Instagram bulk downloader for posts, reels, videos, carousels, stories, highlights, and HD profile pictures — no login or credits required.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

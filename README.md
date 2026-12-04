@@ -10,10 +10,11 @@ When this repository is imported into a new Google AI Studio project or environm
 
 1. **Install Dependencies:**
    Run `npm install` (ensure devDependencies such as `tsx`, `typescript`, `vite`, and `@types/*` are installed).
-2. **Environment & Secrets (`APIFY_API_TOKENS`):**
-   - Check `process.env.APIFY_API_TOKENS` (or `APIFY_API_TOKEN` / `APIFY_API_TOKEN_1..20`).
-   - **Never** hardcode or commit API keys into source files or `.env`.
-   - If no Apify tokens are set in `process.env`, ask the user once to add **`APIFY_API_TOKENS`** (comma-separated Apify API tokens) in **Settings → Secrets**, then restart the server.
+2. **Environment & Secrets (`APIFY_API_TOKENS` or Encrypted Vault Mode):**
+   - Check `process.env.APIFY_API_TOKENS` (or `APIFY_API_TOKEN` / `APIFY_API_TOKEN_1..20`) **or** Encrypted Vault env vars (`VAULT_PASSPHRASE` + `APIFY_VAULT_GIST_ID` + `GITHUB_GIST_TOKEN`, or `VAULT_PASSPHRASE` + `APIFY_VAULT_DATA`).
+   - **Never** hardcode or commit API keys or passphrases into source files or `.env`.
+   - If no tokens or vault credentials are configured in `process.env`, ask the user once to add **`APIFY_API_TOKENS`** (or their **`VAULT_PASSPHRASE`** + vault settings) in **Settings → Secrets**, then restart the server.
+   - To create an encrypted private Gist vault from the terminal, run `npm run vault:create` (`scripts/vault-cli.ts`).
 3. **Verify Build & Type Check:**
    Run `npm run lint` (`tsc --noEmit`) and `npm run build` (`vite build`).
 4. **Run Full-Stack Server on Port `3000`:**

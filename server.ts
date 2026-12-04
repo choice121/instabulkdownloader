@@ -18,13 +18,16 @@ import { getDownloadJob, getDownloadJobFile, startDownloadJob } from './server/z
 import type { DownloadOptions, InstagramMediaItem } from './src/types/instagram';
 
 async function startServer() {
+  await apifyPool.initVault();
+
   const app = express();
   const PORT = Number(process.env.PORT || 3000);
 
   app.use(express.json({ limit: '15mb' }));
 
   // Health & Apify token pool summary (never returns raw secrets)
-  app.get('/api/v1/system/status', (_req, res) => {
+  app.get('/api/v1/system/status', async (_req, res) => {
+    await apifyPool.initVault();
     const summary = apifyPool.getSummary();
     res.json({
       ok: true,

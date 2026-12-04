@@ -1,3 +1,5 @@
+import { loadTokensFromRemoteVault, parseTokenList } from './tokenVault';
+
 export type TokenStatus = 'active' | 'exhausted' | 'cooldown' | 'invalid';
 
 export interface PoolTokenState {
@@ -17,15 +19,14 @@ function maskToken(token: string): string {
   return `${token.slice(0, 10)}...${token.slice(-5)}`;
 }
 
-function collectTokensFromEnv(): string[] {
+function collectTokensFromEnv(extraTokens: string[] = []): string[] {
   const seen = new Set<string>();
   const ordered: string[] = [];
 
   const pushToken = (raw?: string) => {
     if (!raw) return;
-    for (const part of raw.split(/[\s,;]+/)) {
-      const trimmed = part.trim();
-      if (trimmed && !seen.has(trimmed)) {
+    for (const trimmed of parseTokenList(raw)) {
+      if (!seen.has(trimmed)) {
         seen.add(trimmed);
         ordered.push(trimmed);
       }
@@ -46,6 +47,13 @@ function collectTokensFromEnv(): string[] {
 
   for (const key of numberedKeys) {
     pushToken(process.env[key]);
+  }
+
+  for (const t of extraTokens) {
+    if (t && !seen.has(t)) {
+      seen.add(t);
+      ordered.push(t);
+    }
   }
 
   return ordered;
@@ -85,14 +93,32 @@ function classifyApifyError(
 
 class ApifyTokenPool {
   private states: PoolTokenState[] = [];
+  private vaultTokens: string[] = [];
+  private vaultLoaded = false;
+  private vaultError: string | null = null;
   private activeCursor = 0;
 
   constructor() {
     this.reloadFromEnv();
   }
 
+  async initVault(): Promise<void> {
+    if (this.vaultLoaded) return;
+    this.vaultLoaded = true;
+    try {
+      const unlocked = await loadTokensFromRemoteVault();
+      if (unlocked.length > 0) {
+        this.vaultTokens = unlocked;
+        this.vaultError = null;
+        this.reloadFromEnv();
+      }
+    } catch (err) {
+      this.vaultError = err instanceof Error ? err.message : 'Failed to unlock encrypted vault.';
+    }
+  }
+
   reloadFromEnv(): void {
-    const tokens = collectTokensFromEnv();
+    const tokens = collectTokensFromEnv(this.vaultTokens);
     const existingMap = new Map(this.states.map((s) => [s.token, s]));
     this.states = tokens.map((token, idx) => {
       const prev = existingMap.get(token);
@@ -124,6 +150,8 @@ class ApifyTokenPool {
 
   getSummary(): {
     configured: boolean;
+    vaultConfigured: boolean;
+    vaultError: string | null;
     totalTokens: number;
     activeTokens: number;
     exhaustedTokens: number;
@@ -136,8 +164,14 @@ class ApifyTokenPool {
         s.status = 'active';
       }
     }
+    const vaultConfigured = Boolean(
+      process.env.VAULT_PASSPHRASE &&
+        (process.env.APIFY_VAULT_DATA || (process.env.APIFY_VAULT_GIST_ID && process.env.GITHUB_GIST_TOKEN))
+    );
     return {
       configured: this.states.length > 0,
+      vaultConfigured,
+      vaultError: this.vaultError,
       totalTokens: this.states.length,
       activeTokens: this.states.filter((s) => s.status === 'active').length,
       exhaustedTokens: this.states.filter((s) => s.status === 'exhausted' || s.status === 'invalid').length,
@@ -224,9 +258,11 @@ class ApifyTokenPool {
       onItems?: (items: T[]) => void;
     } = {}
   ): Promise<T[]> {
+    await this.initVault();
     if (!this.hasTokens()) {
       throw new Error(
-        'APIFY_NOT_CONFIGURED: No Apify API tokens found. Add APIFY_API_TOKENS in Settings → Secrets to enable live extraction.'
+        this.vaultError ||
+          'APIFY_NOT_CONFIGURED: No Apify API tokens found. Add APIFY_API_TOKENS (or VAULT_PASSPHRASE + encrypted vault settings) in Settings → Secrets.'
       );
     }
 

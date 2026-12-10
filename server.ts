@@ -522,6 +522,11 @@ async function startServer() {
         cleanup();
         return res.status(upstream.status || 502).json({ error: `Upstream HTTP ${upstream.status}` });
       }
+      const upstreamType = (upstream.headers.get('content-type') || '').toLowerCase();
+      if (upstreamType.includes('text/html') || upstreamType.includes('application/xhtml')) {
+        cleanup();
+        return res.status(502).json({ error: 'Upstream returned HTML instead of media' });
+      }
 
       await pipeline(Readable.fromWeb(upstream.body as never), fs.createWriteStream(inPath), {
         signal: controller.signal,
@@ -709,9 +714,11 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`MediaBulkArchiver Studio server listening on http://0.0.0.0:${PORT}`);
   });
+  server.timeout = 10 * 60 * 1000;
+  server.keepAliveTimeout = 65 * 1000;
 }
 
 startServer().catch((err) => {

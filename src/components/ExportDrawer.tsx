@@ -212,10 +212,10 @@ export function ExportDrawer({
               {destination === 'folder'
                 ? folderName
                   ? `Linked subfolder: ${folderName}/${zipName || 'archive'} · Media files only · Skip duplicates`
-                  : 'Saves directly to your browser Downloads folder (or pick a subfolder like Videos/Exports) · Media files only · Skip duplicates'
+                  : 'Saves individual files to browser Downloads · Media files only · Skip duplicates'
                 : destination === 'metadata'
                   ? 'Metadata CSV + JSON export only'
-                  : 'Streaming ZIP bundle · Media files only · Skip duplicates'}
+                  : 'Saves all selected items into one organized .zip archive with creator subfolders (ready to extract) · Media files only · Skip duplicates'}
             </p>
 
             <label className="block space-y-1 pt-1">

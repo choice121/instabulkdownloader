@@ -381,6 +381,10 @@ async function streamMediaToFile(
       if (!res.ok || !res.body) {
         throw new Error(`CDN HTTP ${res.status}`);
       }
+      const cType = (res.headers.get('content-type') || '').toLowerCase();
+      if (cType.includes('text/html') || cType.includes('application/xhtml')) {
+        throw new Error('Source URL returned HTML instead of media');
+      }
 
       let attemptBytes = 0;
       const meter = new Transform({

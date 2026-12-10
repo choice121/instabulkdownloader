@@ -21,12 +21,15 @@ import {
   proxyMediaUrl,
 } from './lib/format';
 import {
+  assertNonHtmlBlob,
   ensureDirectoryPermission,
+  fetchVerifiedNonHtmlResponse,
   isDirectoryPickerBlockedError,
   isFileSystemAccessSupported,
   pickLocalDirectory,
   runDirectBrowserDownloads,
   runDirectFolderSave,
+  triggerBrowserBlobDownload,
   writeBlobOrResponseToFolder,
   type FileSystemDirectoryHandleLike,
 } from './lib/folderSaver';
@@ -674,6 +677,25 @@ export default function App() {
     addToast('Cleared saved local folder.', 'info');
   }, [addToast]);
 
+  const downloadArchiveSafely = useCallback(
+    async (downloadUrl: string, fileName: string) => {
+      try {
+        const res = await fetchVerifiedNonHtmlResponse(downloadUrl, { cache: 'no-store' }, 3);
+        const blob = await res.blob();
+        await assertNonHtmlBlob(blob, fileName);
+        triggerBrowserBlobDownload(blob, fileName);
+      } catch (err) {
+        addToast(
+          err instanceof Error
+            ? `${fileName}: ${err.message}`
+            : `Could not download ${fileName}. Click Download File in Queue to retry.`,
+          'error'
+        );
+      }
+    },
+    [addToast]
+  );
+
   // Subscribe to Server ZIP SSE
   const watchDownloadJob = useCallback(
     (initialJob: DownloadJobStatus, sourceItems: InstagramMediaItem[], options: DownloadOptions) => {
@@ -704,16 +726,11 @@ export default function App() {
           addToast(
             finalJob.failedFiles > 0
               ? `${finalJob.fileName} ready (${finalJob.failedFiles} failed)`
-              : `${finalJob.fileName} ready to download!`,
+              : `${finalJob.fileName} ready — saving ZIP!`,
             finalJob.failedFiles > 0 ? 'info' : 'success'
           );
           if (finalJob.downloadUrl) {
-            const a = document.createElement('a');
-            a.href = finalJob.downloadUrl;
-            a.download = finalJob.fileName;
-            document.body.appendChild(a);
-            a.click();
-            a.remove();
+            void downloadArchiveSafely(finalJob.downloadUrl, finalJob.fileName);
           }
         } else if (finalJob.status === 'error') {
           addToast(finalJob.error || 'Archive failed.', 'error');
@@ -763,7 +780,7 @@ export default function App() {
         startPoll();
       }
     },
-    [addToast]
+    [addToast, downloadArchiveSafely]
   );
 
   // Unified Export Dispatcher (Direct Folder vs Streaming ZIP vs Metadata)
@@ -936,7 +953,7 @@ export default function App() {
       let mediaResponse: Response | null = null;
       if (masteringActive) {
         addToast(`Mastering ${filename}…`, 'info');
-        const masterRes = await fetch('/api/v1/media/master', {
+        mediaResponse = await fetchVerifiedNonHtmlResponse('/api/v1/media/master', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -948,18 +965,12 @@ export default function App() {
             seedIndex: Math.floor(Math.random() * 1000),
           }),
         });
-        if (!masterRes.ok) {
-          const errJson = (await masterRes.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errJson.error || `Mastering failed (${masterRes.status})`);
-        }
-        mediaResponse = masterRes;
       }
 
       if (settings.defaultDestination === 'folder' && dirHandle && isFileSystemAccessSupported()) {
         const granted = await ensureDirectoryPermission(dirHandle, true);
         if (granted) {
-          const resToWrite = mediaResponse ?? (await fetch(proxyMediaUrl(finalUrl)));
-          if (!resToWrite.ok) throw new Error(`Download failed (${resToWrite.status})`);
+          const resToWrite = mediaResponse ?? (await fetchVerifiedNonHtmlResponse(proxyMediaUrl(finalUrl)));
           const subfolder = cleanHandlePreview(profile?.username || item.ownerUsername || item.channelName || query || platform || 'media');
           await writeBlobOrResponseToFolder(dirHandle, subfolder || null, filename, resToWrite);
           const nextRecs = await recordDownloadedItems([item], 'folder');
@@ -969,24 +980,10 @@ export default function App() {
         }
       }
 
-      if (mediaResponse) {
-        const blob = await mediaResponse.blob();
-        const blobUrl = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = blobUrl;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        window.setTimeout(() => URL.revokeObjectURL(blobUrl), 15_000);
-      } else {
-        const a = document.createElement('a');
-        a.href = proxyDownloadUrl(finalUrl, filename);
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-      }
+      const verifiedRes = mediaResponse ?? (await fetchVerifiedNonHtmlResponse(proxyMediaUrl(finalUrl)));
+      const blob = await verifiedRes.blob();
+      await assertNonHtmlBlob(blob, filename);
+      triggerBrowserBlobDownload(blob, filename);
 
       const nextRecs = await recordDownloadedItems([item], 'single');
       setDownloaded(nextRecs);
@@ -1027,7 +1024,7 @@ export default function App() {
           // Multi-slide quick download sends straight to automatic Export pipeline
           const opts: DownloadOptions = {
             platform: item.platform,
-            destination: settings.defaultDestination === 'metadata' ? 'folder' : settings.defaultDestination,
+            destination: settings.defaultDestination === 'metadata' ? 'zip' : settings.defaultDestination,
             quality: 'original',
             organizeFolders: settings.organizeFolders,
             pathTemplate: settings.pathTemplate,
@@ -1225,6 +1222,7 @@ export default function App() {
           downloadedCount={downloaded.length}
           systemStatus={systemStatus}
           folderName={dirHandle?.name || null}
+          defaultDestination={settings.defaultDestination}
           onQuickLoad={(q, p, tab) => {
             void runInspect(q, p, tab || defaultTabForPlatform(p));
           }}
@@ -1440,6 +1438,7 @@ export default function App() {
             <QueueView
               downloadJobs={downloadJobs}
               batchQueue={batchQueue}
+              onDownloadFile={(url, name) => void downloadArchiveSafely(url, name)}
               onCancelDownload={(jobId) => void handleCancelDownload(jobId)}
               onRetryFailed={handleRetryFailed}
               onRemoveJob={(jobId) =>

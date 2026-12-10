@@ -1,6 +1,7 @@
 import { Bookmark, Clock, Database, FolderOpen, HardDrive, Pin, Trash2 } from 'lucide-react';
 import { formatRelativeTime, proxyMediaUrl } from '../lib/format';
 import type {
+  ExportDestination,
   HistoryEntry,
   PlatformType,
   SavedCreator,
@@ -15,6 +16,7 @@ interface StudioSidebarProps {
   downloadedCount: number;
   systemStatus: SystemStatusResponse | null;
   folderName: string | null;
+  defaultDestination?: ExportDestination;
   onQuickLoad: (query: string, platform: PlatformType, tab?: HistoryEntry['tab']) => void;
   onRemoveBookmark: (creator: SavedCreator) => void;
   onDeleteHistory: (id: string) => void;
@@ -29,6 +31,7 @@ export function StudioSidebar({
   downloadedCount,
   systemStatus,
   folderName,
+  defaultDestination = 'zip',
   onQuickLoad,
   onRemoveBookmark,
   onDeleteHistory,
@@ -44,28 +47,34 @@ export function StudioSidebar({
     <aside className="w-full shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] lg:w-[260px] lg:border-b-0 lg:border-r">
       <div className="flex h-full flex-col justify-between gap-6 p-4">
         <div className="space-y-6">
-          {/* Local Output Folder */}
+          {/* Batch Export Output */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-xs font-semibold text-[var(--text-primary)]">
               <span className="flex items-center gap-1.5">
                 <FolderOpen className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                Save Folder
+                {defaultDestination === 'zip' ? 'Batch Export Output' : 'Save Folder'}
               </span>
             </div>
             <button
               type="button"
-              onClick={onPickFolder}
+              onClick={defaultDestination === 'zip' ? () => onOpenView('settings') : onPickFolder}
               className="flex w-full items-center justify-between rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 text-left text-xs transition hover:border-[var(--accent)]"
             >
               <span className="truncate font-medium text-[var(--text-primary)]">
-                {folderName ? folderName : 'Browser Downloads (Default)'}
+                {defaultDestination === 'zip'
+                  ? 'One Organized ZIP (Default)'
+                  : folderName
+                    ? folderName
+                    : 'Browser Downloads (Default)'}
               </span>
               <HardDrive className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
             </button>
             <p className="text-[10px] leading-snug text-[var(--text-muted)]">
-              {folderName
-                ? 'Custom folder linked — files write directly inside it.'
-                : 'Auto-saves to Downloads. Optionally click above to link a subfolder (e.g. Videos/Exports).'}
+              {defaultDestination === 'zip'
+                ? 'Selected videos bundle into one .zip archive with organized folders ready to extract.'
+                : folderName
+                  ? 'Custom folder linked — files write directly inside it.'
+                  : 'Auto-saves individual files to Downloads. Click above to link a subfolder.'}
             </p>
           </div>
 

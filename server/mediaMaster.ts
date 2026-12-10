@@ -202,7 +202,7 @@ function resolveTargetDimensions(ratio: MasteringAspectRatio): { w: number; h: n
 function buildColorGradeFilter(grade: MasteringColorGrade): string | null {
   switch (grade) {
     case 'vivid':
-      return 'eq=contrast=1.07:saturation=1.18:brightness=0.01,unsharp=5:5:0.45:5:5:0.0';
+      return 'eq=contrast=1.08:saturation=1.18:brightness=0.015';
     case 'warm':
       return 'colorbalance=rs=0.05:gs=0.02:bs=-0.04,eq=contrast=1.04:saturation=1.08';
     case 'cool':
@@ -345,10 +345,22 @@ function buildVariationPlan(
 function buildBrandAndCtaFilters(
   mastering: MasteringOptions,
   plan: VariationPlan,
-  isStaticImage = false
+  isStaticImage = false,
+  dims?: { w: number; h: number } | null
 ): string[] {
   const filters: string[] = [];
   if (!fs.existsSync(OVERLAY_FONT_FILE)) return filters;
+
+  const hasFixedDims = Boolean(dims && dims.w > 0 && dims.h > 0);
+  const wmFontSize = hasFixedDims
+    ? String(Math.max(14, Math.round(Math.min(dims!.w * 0.032, dims!.h * 0.022))))
+    : 'min(w*0.032\\,h*0.022)';
+  const ctaFont1 = hasFixedDims
+    ? String(Math.max(15, Math.round(Math.min(dims!.w * 0.034, dims!.h * 0.022))))
+    : 'min(w*0.034\\,h*0.022)';
+  const ctaFont2 = hasFixedDims
+    ? String(Math.max(13, Math.round(Math.min(dims!.w * 0.029, dims!.h * 0.019))))
+    : 'min(w*0.029\\,h*0.019)';
 
   if (mastering.brandWatermarkEnabled && mastering.brandWatermarkText?.trim()) {
     const text = escapeFilterText(mastering.brandWatermarkText.trim());
@@ -357,7 +369,7 @@ function buildBrandAndCtaFilters(
 
     if (isStaticImage) {
       filters.push(
-        `drawtext=fontfile=${OVERLAY_FONT_FILE}:text='${text}':fontcolor=white@${opStr}:fontsize=min(w*0.032\\,h*0.022):x=${plan.wmPos.x}:y=${plan.wmPos.y}`
+        `drawtext=fontfile=${OVERLAY_FONT_FILE}:text='${text}':fontcolor=white@${opStr}:fontsize=${wmFontSize}:x=${plan.wmPos.x}:y=${plan.wmPos.y}`
       );
     } else {
       const t0 = plan.wmStartSec.toFixed(2);
@@ -367,7 +379,7 @@ function buildBrandAndCtaFilters(
       const alphaExpr = `if(between(t,${t0},${t1}),(t-${t0})/0.45*${opStr},if(between(t,${t1},${t2}),${opStr},if(between(t,${t2},${t3}),(${t3}-t)/0.45*${opStr},0)))`;
 
       filters.push(
-        `drawtext=fontfile=${OVERLAY_FONT_FILE}:text='${text}':fontcolor=white:alpha='${alphaExpr}':fontsize=min(w*0.032\\,h*0.022):x=${plan.wmPos.x}:y=${plan.wmPos.y}`
+        `drawtext=fontfile=${OVERLAY_FONT_FILE}:text='${text}':fontcolor=white:alpha='${alphaExpr}':fontsize=${wmFontSize}:x=${plan.wmPos.x}:y=${plan.wmPos.y}`
       );
     }
   }
@@ -393,12 +405,12 @@ function buildBrandAndCtaFilters(
 
     if (line1) {
       filters.push(
-        `drawtext=fontfile=${OVERLAY_FONT_FILE}:text='${line1}':fontcolor=${pal.c1}:fontsize=min(w*0.034\\,h*0.022):${pal.box}:x=(w-text_w)/2:y=${y1}${enableClause}`
+        `drawtext=fontfile=${OVERLAY_FONT_FILE}:text='${line1}':fontcolor=${pal.c1}:fontsize=${ctaFont1}:${pal.box}:x=(w-text_w)/2:y=${y1}${enableClause}`
       );
     }
     if (line2) {
       filters.push(
-        `drawtext=fontfile=${OVERLAY_FONT_FILE}:text='${line2}':fontcolor=${pal.c2}:fontsize=min(w*0.029\\,h*0.019):${pal.box}:x=(w-text_w)/2:y=${line1 ? y2 : y1}${enableClause}`
+        `drawtext=fontfile=${OVERLAY_FONT_FILE}:text='${line2}':fontcolor=${pal.c2}:fontsize=${ctaFont2}:${pal.box}:x=(w-text_w)/2:y=${line1 ? y2 : y1}${enableClause}`
       );
     }
   }
@@ -573,13 +585,22 @@ export async function masterMediaFile(
       }
     }
 
+    const targetDims = isRemix ? resolveTargetDimensions(mastering.aspectRatio) : null;
+    const effectiveDims =
+      targetDims ||
+      (probe.width > 0 && probe.height > 0
+        ? {
+            w: Math.round(probe.width * (isRemix ? plan.cropFraction : 1)),
+            h: Math.round(probe.height * (isRemix ? plan.cropFraction : 1)),
+          }
+        : null);
+
     // Apply Brand Watermark + Viewer CTA whenever enabled (across remix, remaster, or standalone toggle)
-    postFrameFilters.push(...buildBrandAndCtaFilters(mastering, plan, false));
+    postFrameFilters.push(...buildBrandAndCtaFilters(mastering, plan, false, effectiveDims));
 
     // Ensure even dimensions & clean yuv420p colorspace
     postFrameFilters.push('scale=trunc(iw/2)*2:trunc(ih/2)*2', 'format=yuv420p');
 
-    const targetDims = isRemix ? resolveTargetDimensions(mastering.aspectRatio) : null;
     if (targetDims && mastering.framingMode === 'blur-pad') {
       const preChain = preCropFilters.length > 0 ? `${preCropFilters.join(',')},` : '';
       const chainTail = postFrameFilters.length > 0 ? `,${postFrameFilters.join(',')}` : '';
@@ -605,9 +626,9 @@ export async function masterMediaFile(
 
     const crf = Math.max(14, Math.min(26, Number(mastering.crf) || 18));
     if (isWebm) {
-      args.push('-c:v', 'libvpx-vp9', '-crf', String(Math.min(34, crf + 8)), '-b:v', '0', '-deadline', 'realtime');
+      args.push('-threads', '2', '-c:v', 'libvpx-vp9', '-crf', String(Math.min(34, crf + 8)), '-b:v', '0', '-deadline', 'realtime');
     } else {
-      args.push('-c:v', 'libx264', '-preset', 'medium', '-crf', String(crf), '-vsync', 'cfr', '-movflags', '+faststart');
+      args.push('-threads', '2', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', String(crf), '-vsync', 'cfr', '-movflags', '+faststart');
     }
 
     // Audio mastering
@@ -621,7 +642,7 @@ export async function masterMediaFile(
         else if (Math.abs(plan.microTempo - 1.0) > 0.001) af.push(`atempo=${plan.microTempo.toFixed(3)}`);
       }
       if (mastering.normalizeLoudness) {
-        af.push('loudnorm=I=-14:TP=-1.5:LRA=11');
+        af.push('dynaudnorm=f=150:g=15:p=0.92');
       }
       if (af.length > 0) {
         args.push('-af', af.join(','));

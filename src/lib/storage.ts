@@ -11,7 +11,7 @@ import type {
 
 const DB_NAME = 'mba_studio_db';
 const DB_VERSION = 2;
-const SETTINGS_STORAGE_KEY = 'mba-studio-settings-v2';
+const SETTINGS_STORAGE_KEY = 'mba-studio-settings-v3';
 
 export const DEFAULT_BRAND_TEXT = 'choice properties';
 export const DEFAULT_CTA_LINE_1 = 'Text the number in our bio for more properties';
@@ -44,7 +44,7 @@ export const DEFAULT_MASTERING_OPTIONS: MasteringOptions = {
 export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
   prefetchMedia: false,
   includeSubtitlesOnBrowse: false,
-  defaultDestination: 'folder',
+  defaultDestination: 'zip',
   pathTemplate: DEFAULT_PATH_TEMPLATE,
   organizeFolders: true,
   ytFormat: 'mp4',

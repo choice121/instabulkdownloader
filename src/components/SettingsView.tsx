@@ -83,14 +83,16 @@ export function SettingsView({
             <FolderOpen className="h-4 w-4 accent-text" />
             <div>
               <h2 className="font-display text-sm font-bold text-[var(--text-primary)]">
-                Automatic Save Folder
+                Automatic Export Format &amp; Folder
               </h2>
               <p className="text-[11px] text-[var(--text-muted)]">
-                {folderName
-                  ? `Linked subfolder: "${folderName}" · Downloads write directly inside it automatically.`
-                  : fsSupported
-                    ? 'Auto-saves straight to your browser Downloads folder with zero prompts. Optionally choose a dedicated subfolder (e.g. Videos/Exports) — Chrome blocks root Downloads, Desktop & Documents.'
-                    : 'Auto-saves straight to your browser Downloads folder with zero prompts.'}
+                {settings.defaultDestination === 'zip'
+                  ? 'Batch selections automatically bundle into one organized .zip folder ready to extract anywhere (Desktop, Videos, etc.).'
+                  : folderName
+                    ? `Linked subfolder: "${folderName}" · Downloads write directly inside it automatically.`
+                    : fsSupported
+                      ? 'Direct mode saves individual files to Downloads, or pick a dedicated subfolder (Chrome blocks root Downloads, Desktop & Documents).'
+                      : 'Auto-saves straight to your browser Downloads folder with zero prompts.'}
               </p>
             </div>
           </div>
@@ -163,7 +165,7 @@ export function SettingsView({
               Advanced Extraction &amp; Archive Overrides
             </h2>
             <p className="text-[11px] text-[var(--text-muted)]">
-              Locked defaults: Direct to folder · Media files only · Skip duplicates · Metadata-First browse.
+              Locked defaults: Single Organized ZIP · Media files only · Skip duplicates · Metadata-First browse.
             </p>
           </div>
           <span className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)]">
@@ -191,8 +193,8 @@ export function SettingsView({
                   }
                   className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-2 text-xs text-[var(--text-primary)]"
                 >
-                  <option value="folder">Direct to Folder</option>
-                  <option value="zip">Streaming ZIP (Level 0)</option>
+                  <option value="zip">Single Organized ZIP (Default)</option>
+                  <option value="folder">Direct Individual Files</option>
                   <option value="metadata">Metadata CSV / JSON</option>
                 </select>
               </label>

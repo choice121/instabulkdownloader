@@ -533,7 +533,7 @@ export async function runDirectFolderSave(
           });
         } else if (task.remoteUrl) {
           const mediaRes = masteringActive
-            ? await fetch('/api/v1/media/master', {
+            ? await fetchVerifiedNonHtmlResponse('/api/v1/media/master', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -545,10 +545,7 @@ export async function runDirectFolderSave(
                 }),
                 signal: callbacks.signal,
               })
-            : await fetch(proxyMediaUrl(task.remoteUrl), { signal: callbacks.signal });
-          if (!mediaRes.ok) {
-            throw new Error(`Media HTTP ${mediaRes.status}`);
-          }
+            : await fetchVerifiedNonHtmlResponse(proxyMediaUrl(task.remoteUrl), { signal: callbacks.signal });
           await writeRelativeFile(targetDir, task.relativePath, mediaRes, callbacks.signal, (bytes) => {
             status.bytesDownloaded += bytes;
             const elapsed = Math.max(0.2, (Date.now() - startedAt) / 1000);
@@ -606,15 +603,31 @@ export async function runDirectFolderSave(
 }
 
 function buildDirectDownloadFilename(item: InstagramMediaItem, task: FolderFileTask): string {
-  const creator = sanitizePathSegment(item.ownerUsername || item.channelName || item.platform || 'media', 'media');
-  const cleanLabel = sanitizePathSegment(task.label, `${item.shortcode || 'clip'}.${task.ext}`);
-  if (cleanLabel.toLowerCase().startsWith(creator.toLowerCase())) {
-    return cleanLabel;
-  }
-  return `${creator}_${cleanLabel}`;
+  const safeExt = task.ext.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'mp4';
+  const creator = sanitizePathSegment(item.ownerUsername || item.channelName || item.platform || 'media', 'media').slice(0, 24);
+  const rawLabel = task.label.replace(new RegExp(`\\.${safeExt}$`, 'i'), '');
+  const cleanStem = sanitizePathSegment(rawLabel, item.shortcode || 'clip').slice(0, 48);
+  const stem = cleanStem.toLowerCase().startsWith(creator.toLowerCase()) ? cleanStem : `${creator}_${cleanStem}`;
+  return `${stem}.${safeExt}`;
 }
 
-function triggerBrowserBlobDownload(blob: Blob, filename: string): void {
+export async function assertNonHtmlBlob(blob: Blob, label = 'file'): Promise<void> {
+  if (blob.size === 0) {
+    throw new Error(`Downloaded ${label} was empty.`);
+  }
+  if (blob.size < 65536) {
+    const head = (await blob.slice(0, 96).text()).trim().toLowerCase();
+    if (
+      head.startsWith('<!doctype html') ||
+      head.startsWith('<html') ||
+      head.includes('<title>starting server')
+    ) {
+      throw new Error('Server was restarting or timed out (returned HTML splash page instead of media). Please try again.');
+    }
+  }
+}
+
+export function triggerBrowserBlobDownload(blob: Blob, filename: string): void {
   const blobUrl = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = blobUrl;
@@ -625,6 +638,37 @@ function triggerBrowserBlobDownload(blob: Blob, filename: string): void {
   window.setTimeout(() => {
     URL.revokeObjectURL(blobUrl);
   }, 15_000);
+}
+
+export async function fetchVerifiedNonHtmlResponse(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+  maxRetries = 2
+): Promise<Response> {
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const res = await fetch(input, init);
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const isHtmlSplash = contentType.includes('text/html') || contentType.includes('application/xhtml');
+    if (isHtmlSplash) {
+      if (attempt < maxRetries && !init?.signal?.aborted) {
+        await new Promise((r) => setTimeout(r, 2000));
+        continue;
+      }
+      throw new Error('Server was restarting or timed out (returned HTML splash page instead of media). Please try again.');
+    }
+    if (!res.ok) {
+      let msg = `Download failed (HTTP ${res.status})`;
+      try {
+        const errJson = (await res.clone().json()) as { error?: string };
+        if (errJson?.error) msg = errJson.error;
+      } catch {
+        // ignore non-JSON body
+      }
+      throw new Error(msg);
+    }
+    return res;
+  }
+  throw new Error('Server returned an unexpected response.');
 }
 
 export async function runDirectBrowserDownloads(
@@ -721,7 +765,7 @@ export async function runDirectBrowserDownloads(
         (options.mastering.ctaEnabled && (options.mastering.ctaLine1?.trim() || options.mastering.ctaLine2?.trim())))
   );
 
-  // Serialize browser download triggers gently so Chrome never drops concurrent multi-file saves
+  // Serialize browser download triggers gently without blocking the encoding workers
   let downloadTriggerChain = Promise.resolve();
   const enqueueSave = (blob: Blob, fileName: string) => {
     downloadTriggerChain = downloadTriggerChain.then(
@@ -730,10 +774,9 @@ export async function runDirectBrowserDownloads(
           if (!callbacks.signal.aborted) {
             triggerBrowserBlobDownload(blob, fileName);
           }
-          window.setTimeout(resolve, 350);
+          window.setTimeout(resolve, 300);
         })
     );
-    return downloadTriggerChain;
   };
 
   const concurrency = masteringActive ? 2 : 3;
@@ -754,10 +797,10 @@ export async function runDirectBrowserDownloads(
         if (task.textContent !== undefined) {
           const blob = new Blob([task.textContent], { type: 'text/plain;charset=utf-8' });
           status.bytesDownloaded += blob.size;
-          await enqueueSave(blob, downloadName);
+          enqueueSave(blob, downloadName);
         } else if (task.remoteUrl) {
           const mediaRes = masteringActive
-            ? await fetch('/api/v1/media/master', {
+            ? await fetchVerifiedNonHtmlResponse('/api/v1/media/master', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -769,15 +812,13 @@ export async function runDirectBrowserDownloads(
                 }),
                 signal: callbacks.signal,
               })
-            : await fetch(proxyMediaUrl(task.remoteUrl), { signal: callbacks.signal });
-          if (!mediaRes.ok) {
-            throw new Error(`Media HTTP ${mediaRes.status}`);
-          }
+            : await fetchVerifiedNonHtmlResponse(proxyMediaUrl(task.remoteUrl), { signal: callbacks.signal });
           const blob = await mediaRes.blob();
+          await assertNonHtmlBlob(blob, downloadName);
           status.bytesDownloaded += blob.size;
           const elapsed = Math.max(0.2, (Date.now() - startedAt) / 1000);
           status.speedBps = Math.round(status.bytesDownloaded / elapsed);
-          await enqueueSave(blob, downloadName);
+          enqueueSave(blob, downloadName);
         }
         if (task.itemIndex >= 0) succeededItemIndices.add(task.itemIndex);
       } catch (err) {

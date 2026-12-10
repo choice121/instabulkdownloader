@@ -6,6 +6,7 @@ import type { BatchIntakeItem, DownloadJobStatus } from '../types/instagram';
 interface QueueViewProps {
   downloadJobs: DownloadJobStatus[];
   batchQueue: BatchIntakeItem[];
+  onDownloadFile?: (url: string, fileName: string) => void;
   onCancelDownload: (jobId: string) => void;
   onRetryFailed: (job: DownloadJobStatus) => void;
   onRemoveJob: (jobId: string) => void;
@@ -17,6 +18,7 @@ interface QueueViewProps {
 export function QueueView({
   downloadJobs,
   batchQueue,
+  onDownloadFile,
   onCancelDownload,
   onRetryFailed,
   onRemoveJob,
@@ -55,7 +57,7 @@ export function QueueView({
 
         {downloadJobs.length === 0 ? (
           <div className="surface-card rounded-xl p-6 text-center text-xs text-[var(--text-muted)]">
-            No export jobs yet. Select items in the Studio and click Export to start a Streaming ZIP or Direct Folder save.
+            No export jobs yet. Select items in the Studio and click Auto-Save ZIP to build one organized archive ready to extract.
           </div>
         ) : (
           <div className="space-y-3">
@@ -110,14 +112,25 @@ export function QueueView({
                       ) : (
                         <>
                           {job.status === 'ready' && job.downloadUrl && (
-                            <a
-                              href={job.downloadUrl}
-                              download={job.fileName}
-                              className="accent-btn inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold"
-                            >
-                              <Download className="h-3.5 w-3.5" />
-                              Download File
-                            </a>
+                            onDownloadFile ? (
+                              <button
+                                type="button"
+                                onClick={() => onDownloadFile(job.downloadUrl!, job.fileName)}
+                                className="accent-btn inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold"
+                              >
+                                <Download className="h-3.5 w-3.5" />
+                                Download ZIP
+                              </button>
+                            ) : (
+                              <a
+                                href={job.downloadUrl}
+                                download={job.fileName}
+                                className="accent-btn inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold"
+                              >
+                                <Download className="h-3.5 w-3.5" />
+                                Download ZIP
+                              </a>
+                            )
                           )}
                           {failures.length > 0 && (
                             <button

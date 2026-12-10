@@ -76,7 +76,7 @@ export function TopBar({
             className="accent-btn inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-4 py-2 text-xs font-semibold"
           >
             <Download className="h-3.5 w-3.5" />
-            <span>{selectedCount > 0 ? `Auto-Save (${selectedCount})` : 'Open Queue'}</span>
+            <span>{selectedCount > 0 ? `Auto-Save ZIP (${selectedCount})` : 'Open Queue'}</span>
           </button>
         </div>
       </div>

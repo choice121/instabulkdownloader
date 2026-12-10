@@ -81,7 +81,7 @@ export function buildArchiveRelativePath(
   const date = item.timestamp ? item.timestamp.slice(0, 10) : 'undated';
   const shortcode = sanitizePathSegment(item.shortcode || item.id, 'item');
   const rawTitle = item.title || item.caption?.split('\n')[0] || shortcode;
-  const title = sanitizePathSegment(rawTitle, shortcode);
+  const title = sanitizePathSegment(rawTitle, shortcode).slice(0, 44).replace(/_+$/g, '') || shortcode;
   const paddedIndex = String(index + 1).padStart(4, '0');
   const typeBucket = options.typeOverride || resolveTypeBucket(item, options.isAudio);
 

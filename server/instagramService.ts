@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { apifyPool } from './apifyPool';
+import { apifyPool, type RunStartInfo } from './apifyPool';
 import { isYouTubeInput, parseYouTubeInput, scrapeYouTubeTarget } from './youtubeService';
 import { isTikTokInput, parseTikTokInput, scrapeTikTokTarget } from './tiktokService';
 import type {
@@ -50,7 +50,6 @@ export function parseInstagramInput(raw: string): ParsedInstagramTarget {
     throw new Error('Please enter an Instagram username, profile URL, or post/reel link.');
   }
 
-  // Direct post/reel/igtv URL
   const postMatch = cleaned.match(
     /(?:instagram\.com|instagr\.am)\/(?:[A-Za-z0-9._]+\/)?(p|reel|reels|tv)\/([A-Za-z0-9_-]{5,64})/i
   );
@@ -64,7 +63,6 @@ export function parseInstagramInput(raw: string): ParsedInstagramTarget {
     };
   }
 
-  // Stories URL: instagram.com/stories/username/...
   const storyMatch = cleaned.match(/instagram\.com\/stories\/([A-Za-z0-9._]{1,30})/i);
   if (storyMatch && storyMatch[1].toLowerCase() !== 'highlights') {
     const username = storyMatch[1].toLowerCase();
@@ -75,7 +73,6 @@ export function parseInstagramInput(raw: string): ParsedInstagramTarget {
     };
   }
 
-  // Profile _u link: instagram.com/_u/username
   const underscoreProfileMatch = cleaned.match(/(?:instagram\.com|instagr\.am)\/_u\/([A-Za-z0-9._]{1,30})/i);
   if (underscoreProfileMatch) {
     const handle = underscoreProfileMatch[1].toLowerCase();
@@ -86,7 +83,6 @@ export function parseInstagramInput(raw: string): ParsedInstagramTarget {
     };
   }
 
-  // Profile URL
   const profileUrlMatch = cleaned.match(/(?:instagram\.com|instagr\.am)\/([A-Za-z0-9._]{1,30})/i);
   if (profileUrlMatch) {
     const handle = profileUrlMatch[1].toLowerCase();
@@ -100,7 +96,6 @@ export function parseInstagramInput(raw: string): ParsedInstagramTarget {
     };
   }
 
-  // Plain @username or username
   const username = cleaned.replace(/^@+/, '').replace(/\/+$/, '').trim().toLowerCase();
   if (!/^[a-z0-9._]{1,30}$/i.test(username) || RESERVED_PATHS.has(username)) {
     throw new Error('Invalid Instagram username or URL. Try @natgeo or https://www.instagram.com/p/...');
@@ -230,6 +225,7 @@ function normalizeMediaItem(
     slides,
     highlightTitle: raw.highlightTitle ? String(raw.highlightTitle) : undefined,
     ownerUsername: String(raw.ownerUsername || raw.username || fallbackUsername || ''),
+    platform: 'instagram',
   };
 }
 
@@ -247,10 +243,14 @@ function normalizeProfile(raw: Record<string, any>, fallbackUsername: string): I
     isVerified: Boolean(raw.verified ?? raw.isVerified ?? raw.is_verified),
     isPrivate: Boolean(raw.private ?? raw.isPrivate ?? raw.is_private),
     externalUrl: raw.externalUrl ? String(raw.externalUrl) : undefined,
+    platform: 'instagram',
   };
 }
 
-export async function fetchProfileWithApify(username: string): Promise<{
+export async function fetchProfileWithApify(
+  username: string,
+  options: { signal?: AbortSignal; onRunStart?: (info: RunStartInfo) => void } = {}
+): Promise<{
   profile: InstagramProfile;
   initialPosts: InstagramMediaItem[];
 }> {
@@ -258,7 +258,7 @@ export async function fetchProfileWithApify(username: string): Promise<{
     const items = await apifyPool.runActor<Record<string, any>>(
       'apify~instagram-profile-scraper',
       { usernames: [username], includeAboutSection: false },
-      { timeoutSecs: 60 }
+      { timeoutSecs: 60, signal: options.signal, onRunStart: options.onRunStart }
     );
 
     if (items.length > 0) {
@@ -276,6 +276,7 @@ export async function fetchProfileWithApify(username: string): Promise<{
       return { profile, initialPosts: combined };
     }
   } catch (err) {
+    if (options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.includes('APIFY_NOT_CONFIGURED')) throw err;
   }
@@ -287,7 +288,7 @@ export async function fetchProfileWithApify(username: string): Promise<{
       resultsType: 'details',
       resultsLimit: 1,
     },
-    { timeoutSecs: 60 }
+    { timeoutSecs: 60, signal: options.signal, onRunStart: options.onRunStart }
   );
 
   if (!details.length) {
@@ -308,7 +309,8 @@ export async function fetchMediaByTab(
   username: string,
   tab: 'posts' | 'reels' | 'stories' | 'highlights',
   limit: number,
-  onPartial?: (items: InstagramMediaItem[]) => void
+  onPartial?: (items: InstagramMediaItem[]) => void,
+  options: { signal?: AbortSignal; onRunStart?: (info: RunStartInfo) => void } = {}
 ): Promise<FetchResult> {
   const safeLimit = Math.max(1, Math.min(limit || 50, 1000));
 
@@ -323,6 +325,8 @@ export async function fetchMediaByTab(
         },
         {
           timeoutSecs: 150,
+          signal: options.signal,
+          onRunStart: options.onRunStart,
           onItems: (partial) => {
             if (!onPartial) return;
             const mapped = partial
@@ -345,6 +349,7 @@ export async function fetchMediaByTab(
         };
       }
     } catch (err) {
+      if (options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('APIFY_NOT_CONFIGURED')) throw err;
     }
@@ -358,6 +363,8 @@ export async function fetchMediaByTab(
       },
       {
         timeoutSecs: 150,
+        signal: options.signal,
+        onRunStart: options.onRunStart,
         onItems: (partial) => {
           if (!onPartial) return;
           const mapped = partial
@@ -395,9 +402,12 @@ export async function fetchMediaByTab(
 
     let lastErr: Error | null = null;
     for (const attempt of actorsToTry) {
+      if (options.signal?.aborted) break;
       try {
         const rawStories = await apifyPool.runActor<Record<string, any>>(attempt.id, attempt.input, {
           timeoutSecs: 120,
+          signal: options.signal,
+          onRunStart: options.onRunStart,
           onItems: (partial) => {
             if (!onPartial) return;
             const mapped = partial
@@ -425,6 +435,7 @@ export async function fetchMediaByTab(
           };
         }
       } catch (err) {
+        if (options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
         lastErr = err instanceof Error ? err : new Error(String(err));
         if (lastErr.message.includes('APIFY_NOT_CONFIGURED')) throw lastErr;
       }
@@ -440,7 +451,6 @@ export async function fetchMediaByTab(
     };
   }
 
-  // Default: posts (photos, videos, carousels, and embedded reels)
   const rawPosts = await apifyPool.runActor<Record<string, any>>(
     'apify~instagram-scraper',
     {
@@ -450,6 +460,8 @@ export async function fetchMediaByTab(
     },
     {
       timeoutSecs: 180,
+      signal: options.signal,
+      onRunStart: options.onRunStart,
       onItems: (partial) => {
         if (!onPartial) return;
         const mapped = partial
@@ -473,7 +485,10 @@ export async function fetchMediaByTab(
   };
 }
 
-export async function fetchSinglePostByUrl(postUrl: string): Promise<{
+export async function fetchSinglePostByUrl(
+  postUrl: string,
+  options: { signal?: AbortSignal; onRunStart?: (info: RunStartInfo) => void } = {}
+): Promise<{
   profile: InstagramProfile;
   item: InstagramMediaItem;
 }> {
@@ -484,7 +499,7 @@ export async function fetchSinglePostByUrl(postUrl: string): Promise<{
       resultsType: 'posts',
       resultsLimit: 1,
     },
-    { timeoutSecs: 90 }
+    { timeoutSecs: 90, signal: options.signal, onRunStart: options.onRunStart }
   );
 
   if (!rawPosts.length) {
@@ -510,20 +525,37 @@ export async function fetchSinglePostByUrl(postUrl: string): Promise<{
     profilePicUrlHd: String(raw.ownerProfilePicUrl || ''),
     isVerified: Boolean(raw.ownerIsVerified),
     isPrivate: false,
+    platform: 'instagram',
   };
 
   return { profile, item };
 }
 
-// Async Streaming Inspection Job Registry
-const inspectJobs = new Map<string, InspectJobStatus>();
+interface InternalInspectControl {
+  job: InspectJobStatus;
+  controller: AbortController;
+  runs: RunStartInfo[];
+  listeners: Set<(job: InspectJobStatus) => void>;
+}
+
+const inspectRegistry = new Map<string, InternalInspectControl>();
 
 setInterval(() => {
   const cutoff = Date.now() - 30 * 60 * 1000;
-  for (const [id, job] of inspectJobs.entries()) {
-    if (job.createdAt < cutoff) inspectJobs.delete(id);
+  for (const [id, entry] of inspectRegistry.entries()) {
+    if (entry.job.createdAt < cutoff) inspectRegistry.delete(id);
   }
 }, 10 * 60 * 1000).unref();
+
+function emitInspectUpdate(entry: InternalInspectControl) {
+  for (const listener of entry.listeners) {
+    try {
+      listener(entry.job);
+    } catch {
+      // ignore subscriber errors
+    }
+  }
+}
 
 function mergeUniqueMedia(existing: InstagramMediaItem[], incoming: InstagramMediaItem[]): InstagramMediaItem[] {
   const map = new Map<string, InstagramMediaItem>();
@@ -540,7 +572,8 @@ export function startInspectJob(
   tab: InspectTab = 'posts',
   limit = 50,
   existingProfile: InstagramProfile | null = null,
-  requestedPlatform?: PlatformType
+  requestedPlatform?: PlatformType,
+  options: { prefetchMedia?: boolean; includeSubtitles?: boolean } = {}
 ): InspectJobStatus {
   const detectedPlatform: PlatformType = isTikTokInput(query)
     ? 'tiktok'
@@ -551,6 +584,13 @@ export function startInspectJob(
         : requestedPlatform === 'youtube'
           ? 'youtube'
           : 'instagram';
+
+  const controller = new AbortController();
+  const runs: RunStartInfo[] = [];
+  const listeners = new Set<(job: InspectJobStatus) => void>();
+  const onRunStart = (info: RunStartInfo) => {
+    runs.push(info);
+  };
 
   if (detectedPlatform === 'tiktok') {
     const ttParsed = parseTikTokInput(query);
@@ -568,10 +608,10 @@ export function startInspectJob(
         ttParsed.kind === 'post'
           ? 'Extracting watermark-free TikTok…'
           : ttParsed.kind === 'hashtag'
-            ? `Searching TikTok #${ttParsed.hashtag}…`
+            ? `Fetching TikTok #${ttParsed.hashtag} metadata…`
             : ttParsed.kind === 'search'
-              ? 'Searching TikTok videos…'
-              : `Loading TikTok ${ttTab} for @${ttParsed.username}…`,
+              ? 'Searching TikTok metadata…'
+              : `Loading TikTok ${ttTab} metadata for @${ttParsed.username}…`,
       percent: 12,
       profile: existingProfile,
       items: [],
@@ -579,26 +619,49 @@ export function startInspectJob(
       createdAt: Date.now(),
     };
 
-    inspectJobs.set(jobId, job);
+    const entry: InternalInspectControl = { job, controller, runs, listeners };
+    inspectRegistry.set(jobId, entry);
 
     void (async () => {
       try {
-        const result = await scrapeTikTokTarget(ttParsed, ttTab, desiredLimit, (partialProf, partialItems) => {
-          if (partialProf && !job.profile) job.profile = partialProf;
-          job.items = partialItems.slice(0, desiredLimit);
-          job.percent = Math.min(92, 20 + Math.round((job.items.length / desiredLimit) * 72));
-          job.stageLabel = `Loaded ${job.items.length} TikTok ${ttTab}…`;
-        });
+        const result = await scrapeTikTokTarget(
+          ttParsed,
+          ttTab,
+          desiredLimit,
+          (partialProf, partialItems) => {
+            if (controller.signal.aborted) return;
+            if (partialProf && !job.profile) job.profile = partialProf;
+            job.items = partialItems.slice(0, desiredLimit);
+            job.percent = Math.min(92, 20 + Math.round((job.items.length / desiredLimit) * 72));
+            job.stageLabel = `Loaded ${job.items.length} TikTok ${ttTab}…`;
+            emitInspectUpdate(entry);
+          },
+          {
+            prefetchMedia: options.prefetchMedia,
+            includeSubtitles: options.includeSubtitles,
+            signal: controller.signal,
+            onRunStart,
+          }
+        );
 
+        if (controller.signal.aborted) return;
         if (result.profile) job.profile = result.profile;
         job.items = result.items.slice(0, desiredLimit);
         job.hasMore = result.hasMore;
         job.percent = 100;
         job.stageLabel = `Loaded ${job.items.length} TikTok ${ttTab}`;
         job.status = 'done';
+        emitInspectUpdate(entry);
       } catch (err) {
+        if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          job.status = 'cancelled';
+          job.stageLabel = 'Fetch cancelled';
+          emitInspectUpdate(entry);
+          return;
+        }
         job.status = 'error';
         job.error = err instanceof Error ? err.message : 'Failed to load TikTok target.';
+        emitInspectUpdate(entry);
       }
     })();
 
@@ -640,26 +703,48 @@ export function startInspectJob(
       createdAt: Date.now(),
     };
 
-    inspectJobs.set(jobId, job);
+    const entry: InternalInspectControl = { job, controller, runs, listeners };
+    inspectRegistry.set(jobId, entry);
 
     void (async () => {
       try {
-        const result = await scrapeYouTubeTarget(ytParsed, ytTab, desiredLimit, (partialProf, partialItems) => {
-          if (partialProf && !job.profile) job.profile = partialProf;
-          job.items = partialItems.slice(0, desiredLimit);
-          job.percent = Math.min(92, 20 + Math.round((job.items.length / desiredLimit) * 72));
-          job.stageLabel = `Loaded ${job.items.length} YouTube ${ytTab}…`;
-        });
+        const result = await scrapeYouTubeTarget(
+          ytParsed,
+          ytTab,
+          desiredLimit,
+          (partialProf, partialItems) => {
+            if (controller.signal.aborted) return;
+            if (partialProf && !job.profile) job.profile = partialProf;
+            job.items = partialItems.slice(0, desiredLimit);
+            job.percent = Math.min(92, 20 + Math.round((job.items.length / desiredLimit) * 72));
+            job.stageLabel = `Loaded ${job.items.length} YouTube ${ytTab}…`;
+            emitInspectUpdate(entry);
+          },
+          {
+            includeSubtitles: options.includeSubtitles,
+            signal: controller.signal,
+            onRunStart,
+          }
+        );
 
+        if (controller.signal.aborted) return;
         if (result.profile) job.profile = result.profile;
         job.items = result.items.slice(0, desiredLimit);
         job.hasMore = result.hasMore;
         job.percent = 100;
         job.stageLabel = `Loaded ${job.items.length} YouTube ${ytTab}`;
         job.status = 'done';
+        emitInspectUpdate(entry);
       } catch (err) {
+        if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          job.status = 'cancelled';
+          job.stageLabel = 'Fetch cancelled';
+          emitInspectUpdate(entry);
+          return;
+        }
         job.status = 'error';
         job.error = err instanceof Error ? err.message : 'Failed to load YouTube target.';
+        emitInspectUpdate(entry);
       }
     })();
 
@@ -695,18 +780,24 @@ export function startInspectJob(
     createdAt: Date.now(),
   };
 
-  inspectJobs.set(jobId, job);
+  const entry: InternalInspectControl = { job, controller, runs, listeners };
+  inspectRegistry.set(jobId, entry);
 
   void (async () => {
     try {
       if (parsed.kind === 'post') {
-        const { profile, item } = await fetchSinglePostByUrl(parsed.url);
+        const { profile, item } = await fetchSinglePostByUrl(parsed.url, {
+          signal: controller.signal,
+          onRunStart,
+        });
+        if (controller.signal.aborted) return;
         job.profile = profile;
         job.items = [item];
         job.hasMore = false;
         job.percent = 100;
         job.stageLabel = 'Post ready';
         job.status = 'done';
+        emitInspectUpdate(entry);
         return;
       }
 
@@ -715,20 +806,27 @@ export function startInspectJob(
       let initialPosts: InstagramMediaItem[] = [];
 
       if (!profile) {
-        const profResult = await fetchProfileWithApify(username);
+        const profResult = await fetchProfileWithApify(username, {
+          signal: controller.signal,
+          onRunStart,
+        });
+        if (controller.signal.aborted) return;
         profile = profResult.profile;
         initialPosts = profResult.initialPosts;
         job.profile = profile;
+        emitInspectUpdate(entry);
       }
 
       if (profile.isPrivate) {
         job.status = 'error';
         job.error = `@${username} is a private Instagram account — only public profiles can be downloaded.`;
+        emitInspectUpdate(entry);
         return;
       }
 
       if (effectiveTab === 'posts' && initialPosts.length > 0) {
         job.items = initialPosts.slice(0, desiredLimit);
+        emitInspectUpdate(entry);
       }
 
       if (
@@ -740,6 +838,7 @@ export function startInspectJob(
         job.percent = 100;
         job.stageLabel = `Loaded ${job.items.length} posts`;
         job.status = 'done';
+        emitInspectUpdate(entry);
         return;
       }
 
@@ -748,17 +847,28 @@ export function startInspectJob(
         job.items.length > 0
           ? `Profile ready (${job.items.length} posts shown) — streaming up to ${desiredLimit} ${effectiveTab}…`
           : `Streaming ${effectiveTab} for @${username}…`;
+      emitInspectUpdate(entry);
 
-      const mediaRes = await fetchMediaByTab(username, effectiveTab, desiredLimit, (partial) => {
-        if (effectiveTab === 'posts') {
-          job.items = mergeUniqueMedia(job.items, partial).slice(0, desiredLimit);
-        } else {
-          job.items = partial.slice(0, desiredLimit);
-        }
-        const pct = Math.min(92, 35 + Math.round((job.items.length / desiredLimit) * 57));
-        job.percent = pct;
-        job.stageLabel = `Loaded ${job.items.length} ${effectiveTab}…`;
-      });
+      const mediaRes = await fetchMediaByTab(
+        username,
+        effectiveTab,
+        desiredLimit,
+        (partial) => {
+          if (controller.signal.aborted) return;
+          if (effectiveTab === 'posts') {
+            job.items = mergeUniqueMedia(job.items, partial).slice(0, desiredLimit);
+          } else {
+            job.items = partial.slice(0, desiredLimit);
+          }
+          const pct = Math.min(92, 35 + Math.round((job.items.length / desiredLimit) * 57));
+          job.percent = pct;
+          job.stageLabel = `Loaded ${job.items.length} ${effectiveTab}…`;
+          emitInspectUpdate(entry);
+        },
+        { signal: controller.signal, onRunStart }
+      );
+
+      if (controller.signal.aborted) return;
 
       if (effectiveTab === 'posts') {
         job.items = mergeUniqueMedia(initialPosts, mediaRes.items).slice(0, desiredLimit);
@@ -773,9 +883,17 @@ export function startInspectJob(
       job.percent = 100;
       job.stageLabel = `Loaded ${job.items.length} ${effectiveTab}`;
       job.status = 'done';
+      emitInspectUpdate(entry);
     } catch (err) {
+      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        job.status = 'cancelled';
+        job.stageLabel = 'Fetch cancelled';
+        emitInspectUpdate(entry);
+        return;
+      }
       job.status = 'error';
       job.error = err instanceof Error ? err.message : 'Failed to inspect Instagram target.';
+      emitInspectUpdate(entry);
     }
   })();
 
@@ -784,7 +902,31 @@ export function startInspectJob(
 
 export function getInspectJob(jobId: string): InspectJobStatus | null {
   if (!/^[a-f0-9-]+$/i.test(jobId)) return null;
-  return inspectJobs.get(jobId) || null;
+  return inspectRegistry.get(jobId)?.job || null;
+}
+
+export async function abortInspectJob(jobId: string): Promise<InspectJobStatus | null> {
+  if (!/^[a-f0-9-]+$/i.test(jobId)) return null;
+  const entry = inspectRegistry.get(jobId);
+  if (!entry) return null;
+
+  entry.controller.abort();
+  if (entry.job.status === 'running') {
+    entry.job.status = 'cancelled';
+    entry.job.stageLabel = 'Cancelled by user';
+    emitInspectUpdate(entry);
+  }
+  await Promise.all(entry.runs.map((r) => apifyPool.abortRun(r.runId, r.token)));
+  return entry.job;
+}
+
+export function subscribeInspectJob(jobId: string, listener: (job: InspectJobStatus) => void): () => void {
+  const entry = inspectRegistry.get(jobId);
+  if (!entry) return () => {};
+  entry.listeners.add(listener);
+  return () => {
+    entry.listeners.delete(listener);
+  };
 }
 
 export function isAllowedInstagramMediaUrl(rawUrl: string): URL {

@@ -14,9 +14,21 @@ export interface PoolTokenState {
   lastError?: string;
 }
 
+export interface RunStartInfo {
+  runId: string;
+  token: string;
+  actorId: string;
+}
+
 function maskToken(token: string): string {
   if (token.length <= 12) return '***';
   return `${token.slice(0, 10)}...${token.slice(-5)}`;
+}
+
+function createAbortError(message = 'Operation aborted'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
 }
 
 function collectTokensFromEnv(extraTokens: string[] = []): string[] {
@@ -102,8 +114,8 @@ class ApifyTokenPool {
     this.reloadFromEnv();
   }
 
-  async initVault(): Promise<void> {
-    if (this.vaultLoaded) return;
+  async initVault(forceReload = false): Promise<void> {
+    if (this.vaultLoaded && !forceReload) return;
     this.vaultLoaded = true;
     try {
       const unlocked = await loadTokensFromRemoteVault();
@@ -141,6 +153,18 @@ class ApifyTokenPool {
     }
   }
 
+  resetPoolStatuses(): void {
+    for (const s of this.states) {
+      if (s.status !== 'invalid') {
+        s.status = 'active';
+        s.cooldownUntil = 0;
+        s.exhaustedAt = null;
+        s.lastError = undefined;
+      }
+    }
+    this.activeCursor = 0;
+  }
+
   hasTokens(): boolean {
     if (this.states.length === 0) {
       this.reloadFromEnv();
@@ -155,7 +179,15 @@ class ApifyTokenPool {
     totalTokens: number;
     activeTokens: number;
     exhaustedTokens: number;
-    tokens: Array<{ index: number; masked: string; status: TokenStatus; successCount: number; failCount: number }>;
+    tokens: Array<{
+      index: number;
+      masked: string;
+      status: TokenStatus;
+      successCount: number;
+      failCount: number;
+      cooldownUntil?: number;
+      lastError?: string;
+    }>;
   } {
     this.reloadFromEnv();
     const now = Date.now();
@@ -181,8 +213,22 @@ class ApifyTokenPool {
         status: s.status,
         successCount: s.successCount,
         failCount: s.failCount,
+        cooldownUntil: s.cooldownUntil > now ? s.cooldownUntil : undefined,
+        lastError: s.lastError,
       })),
     };
+  }
+
+  async abortRun(runId: string, token: string): Promise<void> {
+    if (!runId || !token) return;
+    try {
+      await fetch(
+        `https://api.apify.com/v2/actor-runs/${encodeURIComponent(runId)}/abort?token=${encodeURIComponent(token)}`,
+        { method: 'POST' }
+      );
+    } catch {
+      // best-effort abort on Apify
+    }
   }
 
   private getNextCandidate(triedIndices: Set<number>): PoolTokenState | null {
@@ -256,8 +302,14 @@ class ApifyTokenPool {
       timeoutSecs?: number;
       memoryMbytes?: number;
       onItems?: (items: T[]) => void;
+      signal?: AbortSignal;
+      onRunStart?: (info: RunStartInfo) => void;
     } = {}
   ): Promise<T[]> {
+    if (options.signal?.aborted) {
+      throw createAbortError('Job cancelled');
+    }
+
     await this.initVault();
     if (!this.hasTokens()) {
       throw new Error(
@@ -272,6 +324,9 @@ class ApifyTokenPool {
     let lastErr: Error | null = null;
 
     while (tried.size < this.states.length) {
+      if (options.signal?.aborted) {
+        throw createAbortError('Job cancelled');
+      }
       const candidate = this.getNextCandidate(tried);
       if (!candidate) break;
       tried.add(candidate.index);
@@ -283,12 +338,17 @@ class ApifyTokenPool {
           input,
           timeoutSecs,
           memoryMbytes,
-          options.onItems
+          options.onItems,
+          options.signal,
+          options.onRunStart
         );
         candidate.successCount += 1;
         candidate.status = 'active';
         return items;
       } catch (err: unknown) {
+        if (options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          throw err instanceof Error ? err : createAbortError();
+        }
         const errorObj = err instanceof Error ? err : new Error(String(err));
         lastErr = errorObj;
         const httpStatus = (err as { status?: number })?.status ?? 0;
@@ -309,15 +369,17 @@ class ApifyTokenPool {
     input: Record<string, unknown>,
     timeoutSecs: number,
     memoryMbytes: number,
-    onItems?: (items: T[]) => void
+    onItems?: (items: T[]) => void,
+    signal?: AbortSignal,
+    onRunStart?: (info: RunStartInfo) => void
   ): Promise<T[]> {
-    // Use short waitForFinish=3 so runId + defaultDatasetId return immediately for live dataset streaming
     const startUrl = `https://api.apify.com/v2/acts/${encodeURIComponent(actorId)}/runs?token=${encodeURIComponent(state.token)}&memory=${memoryMbytes}&timeout=${timeoutSecs}&waitForFinish=3`;
 
     const startRes = await fetch(startUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(input),
+      signal,
     });
 
     if (!startRes.ok) {
@@ -341,72 +403,104 @@ class ApifyTokenPool {
       throw new Error('Invalid Apify run response');
     }
 
-    const deadline = Date.now() + timeoutSecs * 1000;
-    let lastCount = 0;
+    onRunStart?.({ runId: run.id, token: state.token, actorId });
 
-    const fetchDatasetItems = async (): Promise<T[]> => {
-      const itemsRes = await fetch(
-        `https://api.apify.com/v2/datasets/${encodeURIComponent(run!.defaultDatasetId)}/items?token=${encodeURIComponent(state.token)}&clean=true&format=json`
-      );
-      if (!itemsRes.ok) {
-        const errText = await itemsRes.text();
-        const err = new Error(`Apify dataset HTTP ${itemsRes.status}: ${errText.slice(0, 300)}`) as Error & {
-          status?: number;
-        };
-        err.status = itemsRes.status;
-        throw err;
-      }
-      const data = (await itemsRes.json()) as T[];
-      return Array.isArray(data) ? data : [];
+    const onAbort = () => {
+      void this.abortRun(run!.id, state.token);
     };
+    signal?.addEventListener('abort', onAbort, { once: true });
 
-    while (run.status === 'READY' || run.status === 'RUNNING') {
-      if (Date.now() > deadline) {
-        throw new Error('Apify actor run timed out waiting for completion.');
-      }
+    try {
+      const deadline = Date.now() + timeoutSecs * 1000;
+      let lastCount = 0;
 
-      if (onItems && run.defaultDatasetId) {
-        try {
-          const partial = await fetchDatasetItems();
-          if (partial.length > lastCount) {
-            lastCount = partial.length;
-            onItems(partial);
-          }
-        } catch {
-          // ignore transient dataset read while running
+      const fetchDatasetItems = async (): Promise<T[]> => {
+        const itemsRes = await fetch(
+          `https://api.apify.com/v2/datasets/${encodeURIComponent(run!.defaultDatasetId)}/items?token=${encodeURIComponent(state.token)}&clean=true&format=json`,
+          { signal }
+        );
+        if (!itemsRes.ok) {
+          const errText = await itemsRes.text();
+          const err = new Error(`Apify dataset HTTP ${itemsRes.status}: ${errText.slice(0, 300)}`) as Error & {
+            status?: number;
+          };
+          err.status = itemsRes.status;
+          throw err;
         }
+        const data = (await itemsRes.json()) as T[];
+        return Array.isArray(data) ? data : [];
+      };
+
+      while (run.status === 'READY' || run.status === 'RUNNING') {
+        if (signal?.aborted) {
+          throw createAbortError('Job cancelled');
+        }
+        if (Date.now() > deadline) {
+          void this.abortRun(run.id, state.token);
+          throw new Error('Apify actor run timed out waiting for completion.');
+        }
+
+        if (onItems && run.defaultDatasetId) {
+          try {
+            const partial = await fetchDatasetItems();
+            if (partial.length > lastCount) {
+              lastCount = partial.length;
+              onItems(partial);
+            }
+          } catch (e) {
+            if (signal?.aborted || (e instanceof Error && e.name === 'AbortError')) throw e;
+          }
+        }
+
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            signal?.removeEventListener('abort', abortSleep);
+            resolve();
+          }, 1600);
+          const abortSleep = () => {
+            clearTimeout(timer);
+            reject(createAbortError('Job cancelled'));
+          };
+          signal?.addEventListener('abort', abortSleep, { once: true });
+        });
+
+        const pollRes = await fetch(
+          `https://api.apify.com/v2/actor-runs/${encodeURIComponent(run.id)}?token=${encodeURIComponent(state.token)}`,
+          { signal }
+        );
+        if (!pollRes.ok) {
+          const errText = await pollRes.text();
+          const err = new Error(`Apify poll HTTP ${pollRes.status}: ${errText.slice(0, 300)}`) as Error & {
+            status?: number;
+          };
+          err.status = pollRes.status;
+          throw err;
+        }
+        const pollJson = (await pollRes.json()) as { data?: typeof run };
+        if (pollJson.data) run = pollJson.data;
       }
 
-      await new Promise((r) => setTimeout(r, 1800));
-      const pollRes = await fetch(
-        `https://api.apify.com/v2/actor-runs/${encodeURIComponent(run.id)}?token=${encodeURIComponent(state.token)}`
-      );
-      if (!pollRes.ok) {
-        const errText = await pollRes.text();
-        const err = new Error(`Apify poll HTTP ${pollRes.status}: ${errText.slice(0, 300)}`) as Error & {
-          status?: number;
-        };
-        err.status = pollRes.status;
+      if (run.status === 'ABORTED' || run.status === 'ABORTING') {
+        throw createAbortError('Run aborted');
+      }
+
+      if (run.status !== 'SUCCEEDED') {
+        const reason = run.statusMessage || `Run finished with status ${run.status}`;
+        const classification = classifyApifyError(0, reason);
+        const err = new Error(reason) as Error & { status?: number };
+        if (classification.isExhausted) err.status = 402;
+        else if (classification.isRateLimit) err.status = 429;
         throw err;
       }
-      const pollJson = (await pollRes.json()) as { data?: typeof run };
-      if (pollJson.data) run = pollJson.data;
-    }
 
-    if (run.status !== 'SUCCEEDED') {
-      const reason = run.statusMessage || `Run finished with status ${run.status}`;
-      const classification = classifyApifyError(0, reason);
-      const err = new Error(reason) as Error & { status?: number };
-      if (classification.isExhausted) err.status = 402;
-      else if (classification.isRateLimit) err.status = 429;
-      throw err;
+      const finalItems = await fetchDatasetItems();
+      if (onItems && finalItems.length > lastCount) {
+        onItems(finalItems);
+      }
+      return finalItems;
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
     }
-
-    const finalItems = await fetchDatasetItems();
-    if (onItems && finalItems.length > lastCount) {
-      onItems(finalItems);
-    }
-    return finalItems;
   }
 }
 

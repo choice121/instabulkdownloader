@@ -2,41 +2,69 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { ZipArchive } from 'archiver';
+import { apifyPool, type RunStartInfo } from './apifyPool';
 import { isAllowedInstagramMediaUrl } from './instagramService';
+import { isMasteringRequired, masterMediaFile } from './mediaMaster';
 import { resolveTikTokNoWatermarkUrls } from './tiktokService';
 import { resolveYouTubeMediaUrls } from './youtubeService';
-import type { DownloadJobStatus, DownloadOptions, InstagramMediaItem } from '../src/types/instagram';
+import { buildArchiveRelativePath, sanitizePathSegment } from '../src/lib/templates';
+import type {
+  DownloadJobStatus,
+  DownloadOptions,
+  FailedFileEntry,
+  InstagramMediaItem,
+} from '../src/types/instagram';
 
 const JOBS_DIR = path.join(os.tmpdir(), 'ibd-zip-jobs');
 if (!fs.existsSync(JOBS_DIR)) {
   fs.mkdirSync(JOBS_DIR, { recursive: true });
 }
 
-const jobs = new Map<string, DownloadJobStatus>();
-const jobFilePaths = new Map<string, string>();
+interface InternalDownloadControl {
+  job: DownloadJobStatus;
+  filePath: string;
+  controller: AbortController;
+  runs: RunStartInfo[];
+  listeners: Set<(job: DownloadJobStatus) => void>;
+  archive?: ZipArchive;
+  tempFiles: string[];
+}
+
+const jobRegistry = new Map<string, InternalDownloadControl>();
+
+function cleanupTempFiles(paths: string[]) {
+  for (const p of paths) {
+    if (p && fs.existsSync(p)) {
+      fs.unlink(p, () => {});
+    }
+  }
+}
 
 // Clean up expired jobs older than 2 hours periodically
 setInterval(() => {
   const cutoff = Date.now() - 2 * 60 * 60 * 1000;
-  for (const [jobId, job] of jobs.entries()) {
-    if (job.createdAt < cutoff) {
-      const filePath = jobFilePaths.get(jobId);
-      if (filePath && fs.existsSync(filePath)) {
-        fs.unlink(filePath, () => {});
+  for (const [jobId, entry] of jobRegistry.entries()) {
+    if (entry.job.createdAt < cutoff) {
+      if (entry.filePath && fs.existsSync(entry.filePath)) {
+        fs.unlink(entry.filePath, () => {});
       }
-      jobs.delete(jobId);
-      jobFilePaths.delete(jobId);
+      cleanupTempFiles(entry.tempFiles);
+      jobRegistry.delete(jobId);
     }
   }
 }, 15 * 60 * 1000).unref();
 
-function sanitizeFileSegment(name: string, fallback = 'media_archive'): string {
-  const cleaned = String(name || fallback)
-    .replace(/[^a-zA-Z0-9._-]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 80);
-  return cleaned || fallback;
+function emitJobUpdate(entry: InternalDownloadControl) {
+  for (const listener of entry.listeners) {
+    try {
+      listener(entry.job);
+    } catch {
+      // ignore subscriber errors
+    }
+  }
 }
 
 function escapeCsvCell(val: unknown): string {
@@ -143,51 +171,80 @@ function buildMetadataJson(items: InstagramMediaItem[], includeCaptions: boolean
 interface MediaDownloadTask {
   archivePath: string;
   remoteUrl: string;
+  itemId: string;
   itemIndex: number;
   label: string;
+  ext: string;
+  subtitlesText?: string;
+}
+
+function makeUniquePath(used: Set<string>, candidate: string): string {
+  if (!used.has(candidate)) {
+    used.add(candidate);
+    return candidate;
+  }
+  const parsed = path.posix.parse(candidate);
+  let counter = 2;
+  while (true) {
+    const attempt = path.posix.join(parsed.dir, `${parsed.name}_${counter}${parsed.ext}`);
+    if (!used.has(attempt)) {
+      used.add(attempt);
+      return attempt;
+    }
+    counter += 1;
+  }
 }
 
 function buildFileTasks(items: InstagramMediaItem[], options: DownloadOptions): MediaDownloadTask[] {
   const tasks: MediaDownloadTask[] = [];
+  const usedPaths = new Set<string>();
   const ytFormat = options.ytFormat || 'mp4';
   const isYtAudioOnly = ytFormat === 'mp3' || ytFormat === 'm4a';
+  const templateOpts = {
+    template: options.pathTemplate,
+    organizeFolders: options.organizeFolders,
+  };
 
   items.forEach((item, idx) => {
-    const datePrefix = item.timestamp ? item.timestamp.slice(0, 10) : 'media';
-    const rawLabel = item.title
-      ? sanitizeFileSegment(item.title, item.shortcode)
-      : sanitizeFileSegment(item.shortcode, item.id);
-    const baseName = `${String(idx + 1).padStart(4, '0')}_${datePrefix}_${rawLabel}`;
+    const selectedSlides = options.slideSelections?.[item.id];
+    const hasSlideFilter = Array.isArray(selectedSlides) && selectedSlides.length > 0;
+    const pushTask = (
+      archivePath: string,
+      remoteUrl: string,
+      ext: string,
+      includeSub = false
+    ) => {
+      tasks.push({
+        archivePath,
+        remoteUrl,
+        itemId: item.id,
+        itemIndex: idx,
+        label: path.posix.basename(archivePath),
+        ext,
+        subtitlesText: includeSub ? item.subtitlesText : undefined,
+      });
+    };
 
     if (item.platform === 'youtube') {
-      const folder = options.organizeFolders
-        ? isYtAudioOnly
-          ? 'audio/'
-          : item.source === 'short'
-            ? 'shorts/'
-            : 'videos/'
-        : '';
-
       const mediaUrl = item.downloadUrl || item.videoUrl;
       if (mediaUrl) {
-        const fileName = `${baseName}.${ytFormat}`;
-        tasks.push({
-          archivePath: `${folder}${fileName}`,
-          remoteUrl: mediaUrl,
-          itemIndex: idx,
-          label: fileName,
-        });
+        const archivePath = makeUniquePath(
+          usedPaths,
+          buildArchiveRelativePath(item, idx, ytFormat, { ...templateOpts, isAudio: isYtAudioOnly })
+        );
+        pushTask(archivePath, mediaUrl, ytFormat, true);
       }
 
       if (options.includeThumbnails && item.displayUrl) {
-        const thumbFolder = options.organizeFolders ? 'thumbnails/' : '';
-        const thumbFile = `${baseName}_thumb.jpg`;
-        tasks.push({
-          archivePath: `${thumbFolder}${thumbFile}`,
-          remoteUrl: item.displayUrl,
-          itemIndex: idx,
-          label: thumbFile,
-        });
+        const thumbPath = makeUniquePath(
+          usedPaths,
+          buildArchiveRelativePath(item, idx, 'jpg', {
+            ...templateOpts,
+            suffix: 'thumb',
+            typeOverride: 'thumbnails',
+          })
+        );
+        pushTask(thumbPath, item.displayUrl, 'jpg');
       }
       return;
     }
@@ -195,102 +252,95 @@ function buildFileTasks(items: InstagramMediaItem[], options: DownloadOptions): 
     if (item.platform === 'tiktok') {
       if (options.tiktokAudioOnly) {
         if (item.audioUrl) {
-          const folder = options.organizeFolders ? 'sounds/' : '';
-          const audioFile = `${baseName}_sound.mp3`;
-          tasks.push({
-            archivePath: `${folder}${audioFile}`,
-            remoteUrl: item.audioUrl,
-            itemIndex: idx,
-            label: audioFile,
-          });
+          const audioPath = makeUniquePath(
+            usedPaths,
+            buildArchiveRelativePath(item, idx, 'mp3', {
+              ...templateOpts,
+              suffix: 'sound',
+              isAudio: true,
+            })
+          );
+          pushTask(audioPath, item.audioUrl, 'mp3');
         }
       } else if (item.slides.length > 0) {
-        const folder = options.organizeFolders ? `slideshows/${baseName}/` : '';
         item.slides.forEach((slide, sIdx) => {
+          if (hasSlideFilter && !selectedSlides.includes(sIdx)) return;
           if (!slide.displayUrl) return;
-          const fileName = `${baseName}_slide_${sIdx + 1}.jpg`;
-          tasks.push({
-            archivePath: `${folder}${fileName}`,
-            remoteUrl: slide.displayUrl,
-            itemIndex: idx,
-            label: fileName,
-          });
+          const slidePath = makeUniquePath(
+            usedPaths,
+            buildArchiveRelativePath(item, idx, 'jpg', {
+              ...templateOpts,
+              slideIndex: sIdx,
+            })
+          );
+          pushTask(slidePath, slide.displayUrl, 'jpg');
         });
       } else {
         const videoSrc = item.downloadUrl || item.videoUrl;
         if (videoSrc) {
-          const folder = options.organizeFolders ? (item.source === 'repost' ? 'reposts/' : 'videos/') : '';
-          const fileName = `${baseName}_no_watermark.mp4`;
-          tasks.push({
-            archivePath: `${folder}${fileName}`,
-            remoteUrl: videoSrc,
-            itemIndex: idx,
-            label: fileName,
-          });
+          const videoPath = makeUniquePath(
+            usedPaths,
+            buildArchiveRelativePath(item, idx, 'mp4', {
+              ...templateOpts,
+              suffix: 'clean',
+            })
+          );
+          pushTask(videoPath, videoSrc, 'mp4', true);
         }
       }
 
       if (options.includeSounds && !options.tiktokAudioOnly && item.audioUrl) {
-        const soundFolder = options.organizeFolders ? 'sounds/' : '';
-        const soundFile = `${baseName}_sound.mp3`;
-        tasks.push({
-          archivePath: `${soundFolder}${soundFile}`,
-          remoteUrl: item.audioUrl,
-          itemIndex: idx,
-          label: soundFile,
-        });
+        const soundPath = makeUniquePath(
+          usedPaths,
+          buildArchiveRelativePath(item, idx, 'mp3', {
+            ...templateOpts,
+            suffix: 'sound',
+            isAudio: true,
+          })
+        );
+        pushTask(soundPath, item.audioUrl, 'mp3');
       }
 
       if (options.includeThumbnails && item.displayUrl) {
-        const thumbFolder = options.organizeFolders ? 'thumbnails/' : '';
-        const thumbFile = `${baseName}_cover.jpg`;
-        tasks.push({
-          archivePath: `${thumbFolder}${thumbFile}`,
-          remoteUrl: item.displayUrl,
-          itemIndex: idx,
-          label: thumbFile,
-        });
+        const coverPath = makeUniquePath(
+          usedPaths,
+          buildArchiveRelativePath(item, idx, 'jpg', {
+            ...templateOpts,
+            suffix: 'cover',
+            typeOverride: 'thumbnails',
+          })
+        );
+        pushTask(coverPath, item.displayUrl, 'jpg');
       }
       return;
     }
 
     // Instagram media tasks
-    let folder = '';
-    if (options.organizeFolders) {
-      if (item.source === 'story') folder = 'stories/';
-      else if (item.source === 'highlight') folder = 'highlights/';
-      else if (item.isReel) folder = 'reels/';
-      else if (item.type === 'carousel') folder = 'carousels/';
-      else if (item.type === 'video') folder = 'videos/';
-      else folder = 'photos/';
-    }
-
     if (item.slides.length > 0) {
       item.slides.forEach((slide, sIdx) => {
+        if (hasSlideFilter && !selectedSlides.includes(sIdx)) return;
         const remoteUrl = slide.isVideo && slide.videoUrl ? slide.videoUrl : slide.displayUrl;
         if (!remoteUrl) return;
         const ext = slide.isVideo ? 'mp4' : 'jpg';
-        const slideSubfolder = options.organizeFolders && item.type === 'carousel' ? `${folder}${baseName}/` : folder;
-        const fileName = `${baseName}_slide_${sIdx + 1}.${ext}`;
-        tasks.push({
-          archivePath: `${slideSubfolder}${fileName}`,
-          remoteUrl,
-          itemIndex: idx,
-          label: fileName,
-        });
+        const slidePath = makeUniquePath(
+          usedPaths,
+          buildArchiveRelativePath(item, idx, ext, {
+            ...templateOpts,
+            slideIndex: sIdx,
+          })
+        );
+        pushTask(slidePath, remoteUrl, ext, slide.isVideo);
       });
     } else {
       const isVid = item.type === 'video' && Boolean(item.videoUrl);
       const remoteUrl = isVid ? item.videoUrl! : item.displayUrl;
       if (remoteUrl) {
         const ext = isVid ? 'mp4' : 'jpg';
-        const fileName = `${baseName}.${ext}`;
-        tasks.push({
-          archivePath: `${folder}${fileName}`,
-          remoteUrl,
-          itemIndex: idx,
-          label: fileName,
-        });
+        const mediaPath = makeUniquePath(
+          usedPaths,
+          buildArchiveRelativePath(item, idx, ext, templateOpts)
+        );
+        pushTask(mediaPath, remoteUrl, ext, isVid);
       }
     }
   });
@@ -298,37 +348,74 @@ function buildFileTasks(items: InstagramMediaItem[], options: DownloadOptions): 
   return tasks;
 }
 
-async function fetchMediaBuffer(rawUrl: string): Promise<Buffer> {
+async function streamMediaToFile(
+  rawUrl: string,
+  destPath: string,
+  signal: AbortSignal,
+  onChunk: (bytes: number) => void
+): Promise<void> {
   const parsed = isAllowedInstagramMediaUrl(rawUrl);
   let lastError: Error | null = null;
 
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (signal.aborted) {
+      const err = new Error('Download cancelled');
+      err.name = 'AbortError';
+      throw err;
+    }
     try {
-      const res = await fetch(parsed.toString(), {
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-          Referer: 'https://www.tiktok.com/',
-          Accept: '*/*',
-        },
-      });
-      if (!res.ok) {
+      const headers: Record<string, string> = {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        Accept: '*/*',
+      };
+      if (
+        /(?:tiktokcdn|tiktokcdn-us|tiktokcdn-eu|tiktokv|tiktok|byteoversea|ibytedtos|ibyteimg|muscdn|musical\.ly)/i.test(
+          parsed.hostname
+        )
+      ) {
+        headers.Referer = 'https://www.tiktok.com/';
+      }
+
+      const res = await fetch(parsed.toString(), { headers, signal });
+      if (!res.ok || !res.body) {
         throw new Error(`CDN HTTP ${res.status}`);
       }
-      const arr = await res.arrayBuffer();
-      return Buffer.from(arr);
+
+      let attemptBytes = 0;
+      const meter = new Transform({
+        transform(chunk: Buffer, _encoding, callback) {
+          attemptBytes += chunk.length;
+          onChunk(chunk.length);
+          callback(null, chunk);
+        },
+      });
+
+      const writeStream = fs.createWriteStream(destPath);
+      await pipeline(Readable.fromWeb(res.body as never), meter, writeStream, { signal });
+      return;
     } catch (err) {
+      if (signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        if (fs.existsSync(destPath)) fs.unlink(destPath, () => {});
+        throw err;
+      }
+      if (fs.existsSync(destPath)) fs.unlink(destPath, () => {});
       lastError = err instanceof Error ? err : new Error(String(err));
-      await new Promise((r) => setTimeout(r, 350));
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+      }
     }
   }
 
-  throw lastError || new Error('Failed to fetch media');
+  throw lastError || new Error('Failed to download media stream');
 }
 
 export function startDownloadJob(items: InstagramMediaItem[], options: DownloadOptions): DownloadJobStatus {
   const jobId = crypto.randomUUID();
-  const baseZipName = sanitizeFileSegment(options.zipName.replace(/\.(zip|json|csv)$/i, ''), 'media_archive');
+  const baseZipName = sanitizePathSegment(options.zipName.replace(/\.(zip|json|csv)$/i, ''), 'media_archive');
+  const controller = new AbortController();
+  const runs: RunStartInfo[] = [];
+  const listeners = new Set<(job: DownloadJobStatus) => void>();
 
   if (options.metadataOnly) {
     const isCsvOnly = options.includeCsv && !options.includeCaptions && !options.includeMetadata;
@@ -347,22 +434,30 @@ export function startDownloadJob(items: InstagramMediaItem[], options: DownloadO
     const status: DownloadJobStatus = {
       jobId,
       status: 'ready',
+      destination: 'metadata',
       totalItems: items.length,
       processedItems: items.length,
       totalFiles: 1,
       processedFiles: 1,
       failedFiles: 0,
+      failures: [],
       bytesDownloaded: Buffer.byteLength(content, 'utf8'),
       speedBps: 0,
       percent: 100,
       currentLabel: 'Metadata ready',
       fileName,
       isMetadataOnly: true,
-      downloadUrl: `/api/v1/instagram/download/${jobId}/file`,
+      downloadUrl: `/api/v1/download/${jobId}/file`,
       createdAt: Date.now(),
     };
-    jobs.set(jobId, status);
-    jobFilePaths.set(jobId, targetPath);
+    jobRegistry.set(jobId, {
+      job: status,
+      filePath: targetPath,
+      controller,
+      runs,
+      listeners,
+      tempFiles: [],
+    });
     return status;
   }
 
@@ -380,46 +475,64 @@ export function startDownloadJob(items: InstagramMediaItem[], options: DownloadO
   const status: DownloadJobStatus = {
     jobId,
     status: 'processing',
+    destination: 'zip',
     totalItems: items.length,
     processedItems: 0,
     totalFiles: items.length,
     processedFiles: 0,
     failedFiles: 0,
+    failures: [],
     bytesDownloaded: 0,
     speedBps: 0,
     percent: 2,
     currentLabel: hasYouTube
-      ? 'Resolving YouTube HD streams…'
+      ? 'Resolving YouTube streams…'
       : hasTikTokMissing
         ? 'Extracting watermark-free TikTok streams…'
-        : 'Initializing parallel ZIP engine…',
+        : 'Initializing zero-compression streaming ZIP…',
     fileName,
     createdAt: Date.now(),
   };
 
-  jobs.set(jobId, status);
-  jobFilePaths.set(jobId, zipPath);
+  const entry: InternalDownloadControl = {
+    job: status,
+    filePath: zipPath,
+    controller,
+    runs,
+    listeners,
+    tempFiles: [],
+  };
+  jobRegistry.set(jobId, entry);
 
-  void processZipJob(jobId, zipPath, items, options, hasYouTube, hasTikTokMissing);
+  void processZipJob(entry, items, options, hasYouTube, hasTikTokMissing);
 
   return status;
 }
 
 async function processZipJob(
-  jobId: string,
-  zipPath: string,
+  entry: InternalDownloadControl,
   items: InstagramMediaItem[],
   options: DownloadOptions,
   hasYouTube: boolean,
   hasTikTokMissing: boolean
 ): Promise<void> {
-  const job = jobs.get(jobId);
-  if (!job) return;
-
+  const { job, filePath: zipPath, controller, runs, tempFiles } = entry;
   const startedAt = Date.now();
+  const onRunStart = (info: RunStartInfo) => runs.push(info);
+  let lastEmitAt = 0;
+  const throttledEmit = (force = false) => {
+    const now = Date.now();
+    if (force || now - lastEmitAt >= 200) {
+      lastEmitAt = now;
+      emitJobUpdate(entry);
+    }
+  };
+
   try {
     const output = fs.createWriteStream(zipPath);
-    const archive = new ZipArchive({ zlib: { level: 5 } });
+    // STORE mode (level 0): already-compressed MP4/JPG/MP3 stream instantly with ~0 CPU
+    const archive = new ZipArchive({ store: true });
+    entry.archive = archive;
 
     const finishPromise = new Promise<void>((resolve, reject) => {
       output.on('close', () => resolve());
@@ -431,9 +544,9 @@ async function processZipJob(
     archive.pipe(output);
 
     let workingItems = items;
-    const progressBase = hasYouTube || hasTikTokMissing ? 40 : 0;
+    const progressBase = hasYouTube || hasTikTokMissing ? 35 : 0;
 
-    if (hasYouTube) {
+    if (hasYouTube && !controller.signal.aborted) {
       const ytItems = workingItems.filter((i) => i.platform === 'youtube' && !i.downloadUrl);
       if (ytItems.length > 0) {
         const resolvedMap = await resolveYouTubeMediaUrls(
@@ -441,121 +554,276 @@ async function processZipJob(
           options.ytQuality || '1080p',
           options.ytFormat || 'mp4',
           (resolved, total) => {
-            job.currentLabel = `Extracting YouTube streams (${resolved}/${total})…`;
-            job.percent = Math.min(39, Math.round((resolved / Math.max(1, total)) * 39));
-          }
+            job.currentLabel = `Resolving YouTube streams (${resolved}/${total})…`;
+            job.percent = Math.min(34, Math.round((resolved / Math.max(1, total)) * 34));
+            throttledEmit(true);
+          },
+          { signal: controller.signal, onRunStart }
         );
 
         workingItems = workingItems.map((item) => {
           if (item.platform !== 'youtube' || item.downloadUrl) return item;
           const match = resolvedMap.get(item.id) || resolvedMap.get(item.shortcode);
-          return match ? { ...item, downloadUrl: match } : item;
+          if (!match) {
+            job.failures = [
+              ...(job.failures || []),
+              {
+                itemId: item.id,
+                label: item.title || item.shortcode,
+                url: item.url,
+                reason: 'Could not resolve downloadable YouTube stream',
+                archivePath: '',
+              },
+            ];
+            job.failedFiles += 1;
+            return item;
+          }
+          return { ...item, downloadUrl: match };
         });
       }
     }
 
-    if (hasTikTokMissing) {
+    if (hasTikTokMissing && !controller.signal.aborted) {
       const ttItems = workingItems.filter(
         (i) => i.platform === 'tiktok' && i.slides.length === 0 && !i.downloadUrl && !i.videoUrl
       );
       if (ttItems.length > 0) {
-        const resolvedMap = await resolveTikTokNoWatermarkUrls(ttItems, (resolved, total) => {
-          job.currentLabel = `Extracting watermark-free TikToks (${resolved}/${total})…`;
-          job.percent = Math.min(39, Math.round((resolved / Math.max(1, total)) * 39));
-        });
+        const resolvedMap = await resolveTikTokNoWatermarkUrls(
+          ttItems,
+          (resolved, total) => {
+            job.currentLabel = `Resolving watermark-free TikToks (${resolved}/${total})…`;
+            job.percent = Math.min(34, Math.round((resolved / Math.max(1, total)) * 34));
+            throttledEmit(true);
+          },
+          { signal: controller.signal, onRunStart }
+        );
 
         workingItems = workingItems.map((item) => {
           if (item.platform !== 'tiktok' || item.downloadUrl || item.videoUrl) return item;
           const match = resolvedMap.get(item.id) || resolvedMap.get(item.shortcode);
-          return match ? { ...item, downloadUrl: match, videoUrl: match, isWatermarkFree: true } : item;
+          if (!match) {
+            job.failures = [
+              ...(job.failures || []),
+              {
+                itemId: item.id,
+                label: item.title || item.shortcode,
+                url: item.url,
+                reason: 'Could not extract watermark-free TikTok stream',
+                archivePath: '',
+              },
+            ];
+            job.failedFiles += 1;
+            return item;
+          }
+          return { ...item, downloadUrl: match, videoUrl: match, isWatermarkFree: true };
         });
       }
     }
 
+    if (controller.signal.aborted) {
+      throw Object.assign(new Error('Download cancelled'), { name: 'AbortError' });
+    }
+
     const tasks = buildFileTasks(workingItems, options);
     job.totalFiles = tasks.length;
+    throttledEmit(true);
 
     const completedItemIndices = new Set<number>();
-    const concurrency = 6;
+    const concurrency = 5;
     let cursor = 0;
+
+    const masteringActive = isMasteringRequired(options.mastering);
 
     const worker = async () => {
       while (cursor < tasks.length) {
+        if (controller.signal.aborted) return;
         const myIndex = cursor++;
         const task = tasks[myIndex];
-        job.currentLabel = `Downloading ${task.label}`;
+        const safeExt = task.ext.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'bin';
+        const partPath = path.join(JOBS_DIR, `${job.jobId}_part_${myIndex}.${safeExt}`);
+        const masteredPath = path.join(JOBS_DIR, `${job.jobId}_master_${myIndex}.${safeExt}`);
+        tempFiles.push(partPath, masteredPath);
+        job.currentLabel = `Streaming ${task.label}`;
+        throttledEmit();
+
         try {
-          const buf = await fetchMediaBuffer(task.remoteUrl);
-          archive.append(buf, { name: task.archivePath });
-          job.bytesDownloaded += buf.length;
+          await streamMediaToFile(task.remoteUrl, partPath, controller.signal, (bytes) => {
+            job.bytesDownloaded += bytes;
+            const elapsedSecs = Math.max(0.2, (Date.now() - startedAt) / 1000);
+            job.speedBps = Math.round(job.bytesDownloaded / elapsedSecs);
+            throttledEmit();
+          });
+          if (controller.signal.aborted) return;
+
+          let finalArchiveFile = partPath;
+          if (masteringActive && options.mastering) {
+            job.currentLabel = `Mastering ${task.label}`;
+            throttledEmit(true);
+            await masterMediaFile(
+              partPath,
+              masteredPath,
+              {
+                ext: safeExt,
+                subtitlesText: task.subtitlesText,
+                mastering: options.mastering,
+                seedIndex: task.itemIndex,
+              },
+              controller.signal
+            );
+            if (controller.signal.aborted) return;
+            if (fs.existsSync(partPath)) fs.unlink(partPath, () => {});
+            finalArchiveFile = masteredPath;
+          }
+
+          archive.append(fs.createReadStream(finalArchiveFile), { name: task.archivePath, store: true });
           completedItemIndices.add(task.itemIndex);
-        } catch {
+        } catch (err) {
+          if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+            return;
+          }
+          const reason = err instanceof Error ? err.message : 'Download failed';
           job.failedFiles += 1;
+          job.failures = [
+            ...(job.failures || []),
+            {
+              itemId: task.itemId,
+              label: task.label,
+              url: task.remoteUrl,
+              reason,
+              archivePath: task.archivePath,
+            },
+          ];
         } finally {
-          job.processedFiles += 1;
-          job.processedItems = completedItemIndices.size;
-          const elapsedSecs = Math.max(0.2, (Date.now() - startedAt) / 1000);
-          job.speedBps = Math.round(job.bytesDownloaded / elapsedSecs);
-          const span = 98 - progressBase;
-          job.percent =
-            tasks.length > 0
-              ? Math.min(98, progressBase + Math.round((job.processedFiles / tasks.length) * span))
-              : 98;
+          if (!controller.signal.aborted) {
+            job.processedFiles += 1;
+            job.processedItems = completedItemIndices.size;
+            const elapsedSecs = Math.max(0.2, (Date.now() - startedAt) / 1000);
+            job.speedBps = Math.round(job.bytesDownloaded / elapsedSecs);
+            const span = 97 - progressBase;
+            job.percent =
+              tasks.length > 0
+                ? Math.min(97, progressBase + Math.round((job.processedFiles / tasks.length) * span))
+                : 97;
+            throttledEmit();
+          }
         }
       }
     };
 
-    await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, tasks.length)) }, () => worker()));
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, Math.max(1, tasks.length)) }, () => worker())
+    );
+
+    if (controller.signal.aborted) {
+      throw Object.assign(new Error('Download cancelled'), { name: 'AbortError' });
+    }
 
     if (options.includeSubtitles) {
-      const subFolder = options.organizeFolders ? 'subtitles/' : '';
+      const usedSubPaths = new Set<string>();
       workingItems.forEach((item, idx) => {
         if (item.subtitlesText) {
-          const name = `${String(idx + 1).padStart(4, '0')}_${sanitizeFileSegment(item.title || item.shortcode, item.id)}.srt`;
-          archive.append(item.subtitlesText, { name: `${subFolder}${name}` });
+          const subPath = makeUniquePath(
+            usedSubPaths,
+            buildArchiveRelativePath(item, idx, 'srt', {
+              template: options.pathTemplate,
+              organizeFolders: options.organizeFolders,
+              typeOverride: 'subtitles',
+            })
+          );
+          archive.append(item.subtitlesText, { name: subPath, store: true });
         }
       });
     }
 
     if (options.includeCaptions || options.includeMetadata) {
       const jsonStr = buildMetadataJson(workingItems, options.includeCaptions, options.includeMetadata);
-      archive.append(jsonStr, { name: 'metadata.json' });
+      archive.append(jsonStr, { name: 'metadata.json', store: true });
     }
 
     if (options.includeCsv) {
       const csvStr = buildMetadataCsv(workingItems, options.includeCaptions, options.includeMetadata);
-      archive.append(csvStr, { name: 'metadata.csv' });
+      archive.append(csvStr, { name: 'metadata.csv', store: true });
     }
 
-    job.currentLabel = 'Finalizing ZIP archive…';
+    job.currentLabel = 'Finalizing ZIP stream…';
+    job.percent = 98;
+    throttledEmit(true);
+
     await archive.finalize();
     await finishPromise;
 
     job.status = 'ready';
     job.percent = 100;
     job.processedItems = workingItems.length;
-    job.currentLabel = 'Ready to download';
-    job.downloadUrl = `/api/v1/instagram/download/${jobId}/file`;
+    job.currentLabel =
+      job.failedFiles > 0 ? `Ready (${job.failedFiles} failed)` : 'Ready to save';
+    job.downloadUrl = `/api/v1/download/${job.jobId}/file`;
+    throttledEmit(true);
   } catch (err) {
+    if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      job.status = 'cancelled';
+      job.currentLabel = 'Download cancelled';
+      if (fs.existsSync(zipPath)) fs.unlink(zipPath, () => {});
+      throttledEmit(true);
+      return;
+    }
     job.status = 'error';
     job.error = err instanceof Error ? err.message : 'Failed to package ZIP archive.';
+    throttledEmit(true);
+  } finally {
+    cleanupTempFiles(tempFiles);
+    entry.tempFiles = [];
   }
 }
 
 export function getDownloadJob(jobId: string): DownloadJobStatus | null {
   if (!/^[a-f0-9-]+$/i.test(jobId)) return null;
-  return jobs.get(jobId) || null;
+  return jobRegistry.get(jobId)?.job || null;
+}
+
+export async function abortDownloadJob(jobId: string): Promise<DownloadJobStatus | null> {
+  if (!/^[a-f0-9-]+$/i.test(jobId)) return null;
+  const entry = jobRegistry.get(jobId);
+  if (!entry) return null;
+
+  entry.controller.abort();
+  if (entry.archive) {
+    try {
+      entry.archive.abort();
+    } catch {
+      // ignore archive abort errors
+    }
+  }
+  if (entry.job.status === 'processing' || entry.job.status === 'queued') {
+    entry.job.status = 'cancelled';
+    entry.job.currentLabel = 'Cancelled by user';
+    emitJobUpdate(entry);
+  }
+  if (entry.filePath && fs.existsSync(entry.filePath)) {
+    fs.unlink(entry.filePath, () => {});
+  }
+  cleanupTempFiles(entry.tempFiles);
+  await Promise.all(entry.runs.map((r) => apifyPool.abortRun(r.runId, r.token)));
+  return entry.job;
+}
+
+export function subscribeDownloadJob(jobId: string, listener: (job: DownloadJobStatus) => void): () => void {
+  const entry = jobRegistry.get(jobId);
+  if (!entry) return () => {};
+  entry.listeners.add(listener);
+  return () => {
+    entry.listeners.delete(listener);
+  };
 }
 
 export function getDownloadJobFile(jobId: string): { filePath: string; fileName: string } | null {
   if (!/^[a-f0-9-]+$/i.test(jobId)) return null;
-  const job = jobs.get(jobId);
-  const filePath = jobFilePaths.get(jobId);
-  if (!job || !filePath || job.status !== 'ready') return null;
+  const entry = jobRegistry.get(jobId);
+  if (!entry || entry.job.status !== 'ready') return null;
 
-  const resolved = path.resolve(filePath);
+  const resolved = path.resolve(entry.filePath);
   if (!resolved.startsWith(JOBS_DIR + path.sep) || !fs.existsSync(resolved)) {
     return null;
   }
-  return { filePath: resolved, fileName: job.fileName };
+  return { filePath: resolved, fileName: entry.job.fileName };
 }

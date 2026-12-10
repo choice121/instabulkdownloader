@@ -1,4 +1,4 @@
-import { apifyPool } from './apifyPool';
+import { apifyPool, type RunStartInfo } from './apifyPool';
 import type { InstagramMediaItem, InstagramProfile, MediaSlide } from '../src/types/instagram';
 
 export interface ParsedTikTokTarget {
@@ -155,7 +155,6 @@ function normalizeTikTokItem(
 
   const url = webUrl || `https://www.tiktok.com/@${username}/video/${id}`;
 
-  // Prefer watermark-free Apify KV-stored URLs from `mediaUrls`, then `downloadAddr`
   const mediaUrls: string[] = Array.isArray(raw.mediaUrls)
     ? raw.mediaUrls.filter((u: unknown): u is string => typeof u === 'string' && u.startsWith('http'))
     : [];
@@ -166,7 +165,6 @@ function normalizeTikTokItem(
         .filter((u: unknown): u is string => typeof u === 'string' && u.startsWith('http'))
     : [];
 
-  // If Apify downloaded slideshow images into mediaUrls (images instead of video)
   const imageMediaUrls = mediaUrls.filter((u) => /\.(jpe?g|png|webp)(\?|$)/i.test(u));
   const videoMediaUrl = mediaUrls.find((u) => /\.mp4(\?|$)/i.test(u)) || mediaUrls[0];
 
@@ -302,17 +300,25 @@ export async function scrapeTikTokTarget(
   target: ParsedTikTokTarget,
   tab: 'tiktoks' | 'reposts',
   limit: number,
-  onPartial?: (profile: InstagramProfile | null, items: InstagramMediaItem[]) => void
+  onPartial?: (profile: InstagramProfile | null, items: InstagramMediaItem[]) => void,
+  options: {
+    prefetchMedia?: boolean;
+    includeSubtitles?: boolean;
+    signal?: AbortSignal;
+    onRunStart?: (info: RunStartInfo) => void;
+  } = {}
 ): Promise<{ profile: InstagramProfile | null; items: InstagramMediaItem[]; hasMore: boolean }> {
   const safeLimit = Math.max(1, Math.min(limit || 30, 500));
+  // Metadata-first: only eagerly download binary videos into Apify KV if single post or prefetchMedia is explicitly enabled
+  const shouldPrefetch = Boolean(options.prefetchMedia) || target.kind === 'post';
 
   const input: Record<string, unknown> = {
-    shouldDownloadVideos: true,
-    shouldDownloadSlideshowImages: true,
+    shouldDownloadVideos: shouldPrefetch,
+    shouldDownloadSlideshowImages: shouldPrefetch,
     shouldDownloadCovers: false,
     shouldDownloadAvatars: false,
     shouldDownloadMusicCovers: false,
-    downloadSubtitlesOptions: 'DOWNLOAD_SUBTITLES',
+    downloadSubtitlesOptions: options.includeSubtitles ? 'DOWNLOAD_SUBTITLES' : 'NEVER_DOWNLOAD_SUBTITLES',
     excludePinnedPosts: false,
   };
 
@@ -337,9 +343,12 @@ export async function scrapeTikTokTarget(
   let lastErr: Error | null = null;
 
   for (const actorId of ['clockworks~tiktok-scraper', 'clockworks~free-tiktok-scraper']) {
+    if (options.signal?.aborted) break;
     try {
       rawItems = await apifyPool.runActor<Record<string, any>>(actorId, input, {
         timeoutSecs: 180,
+        signal: options.signal,
+        onRunStart: options.onRunStart,
         onItems: (partial) => {
           if (!onPartial) return;
           const prof = target.kind === 'search' || target.kind === 'hashtag' ? null : extractTikTokProfile(partial, target);
@@ -351,6 +360,7 @@ export async function scrapeTikTokTarget(
       });
       if (rawItems.length > 0) break;
     } catch (err) {
+      if (options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
       lastErr = err instanceof Error ? err : new Error(String(err));
       if (lastErr.message.includes('APIFY_NOT_CONFIGURED')) throw lastErr;
     }
@@ -380,7 +390,11 @@ function matchTikTokId(urlOrId: string): string {
 
 export async function resolveTikTokNoWatermarkUrls(
   items: InstagramMediaItem[],
-  onProgress?: (resolvedCount: number, total: number) => void
+  onProgress?: (resolvedCount: number, total: number) => void,
+  options: {
+    signal?: AbortSignal;
+    onRunStart?: (info: RunStartInfo) => void;
+  } = {}
 ): Promise<Map<string, string>> {
   const resolved = new Map<string, string>();
   const batchSize = 15;
@@ -406,9 +420,10 @@ export async function resolveTikTokNoWatermarkUrls(
   };
 
   for (let i = 0; i < items.length; i += batchSize) {
+    if (options.signal?.aborted) break;
     const chunk = items.slice(i, i + batchSize);
 
-    // Tier 1: epctex~tiktok-video-downloader (re-hosted permanent Apify KV MP4 link, zero watermark)
+    // Tier 1: epctex~tiktok-video-downloader
     try {
       const epRows = await apifyPool.runActor<Record<string, any>>(
         'epctex~tiktok-video-downloader',
@@ -416,7 +431,7 @@ export async function resolveTikTokNoWatermarkUrls(
           startUrls: chunk.map((it) => it.url),
           storageType: 'apify',
         },
-        { timeoutSecs: 180 }
+        { timeoutSecs: 180, signal: options.signal, onRunStart: options.onRunStart }
       );
       for (const row of epRows) {
         const dl = extractUrlFromRow(row);
@@ -429,6 +444,7 @@ export async function resolveTikTokNoWatermarkUrls(
         }
       }
     } catch (err) {
+      if (options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
       console.warn('[TikTok resolve] epctex error:', err instanceof Error ? err.message : err);
     }
 
@@ -436,12 +452,12 @@ export async function resolveTikTokNoWatermarkUrls(
     let missing = chunk.filter(
       (it) => !resolved.has(it.id) && !resolved.has(it.shortcode) && !resolved.has(matchTikTokId(it.url))
     );
-    if (missing.length > 0) {
+    if (missing.length > 0 && !options.signal?.aborted) {
       try {
         const ninjaRows = await apifyPool.runActor<Record<string, any>>(
           'api-ninja~tiktok-video-downloader',
           { videoUrls: missing.map((m) => m.url) },
-          { timeoutSecs: 180 }
+          { timeoutSecs: 180, signal: options.signal, onRunStart: options.onRunStart }
         );
         for (const row of ninjaRows) {
           const dl = extractUrlFromRow(row);
@@ -454,6 +470,7 @@ export async function resolveTikTokNoWatermarkUrls(
           }
         }
       } catch (err) {
+        if (options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
         console.warn('[TikTok resolve] api-ninja error:', err instanceof Error ? err.message : err);
       }
     }
@@ -462,16 +479,17 @@ export async function resolveTikTokNoWatermarkUrls(
     missing = chunk.filter(
       (it) => !resolved.has(it.id) && !resolved.has(it.shortcode) && !resolved.has(matchTikTokId(it.url))
     );
-    if (missing.length > 0) {
+    if (missing.length > 0 && !options.signal?.aborted) {
       try {
         const cwRows = await apifyPool.runActor<Record<string, any>>(
           'clockworks~tiktok-scraper',
           {
             postURLs: missing.map((m) => m.url),
             shouldDownloadVideos: true,
+            shouldDownloadSlideshowImages: true,
             shouldDownloadCovers: false,
           },
-          { timeoutSecs: 180 }
+          { timeoutSecs: 180, signal: options.signal, onRunStart: options.onRunStart }
         );
         for (const row of cwRows) {
           const dl = extractUrlFromRow(row);
@@ -480,6 +498,7 @@ export async function resolveTikTokNoWatermarkUrls(
           if (vidId) resolved.set(vidId, dl);
         }
       } catch (err) {
+        if (options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
         console.warn('[TikTok resolve] clockworks fallback error:', err instanceof Error ? err.message : err);
       }
     }

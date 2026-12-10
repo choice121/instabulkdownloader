@@ -1,4 +1,4 @@
-import { apifyPool } from './apifyPool';
+import { apifyPool, type RunStartInfo } from './apifyPool';
 import type {
   InstagramMediaItem,
   InstagramProfile,
@@ -39,14 +39,12 @@ export function parseYouTubeInput(raw: string): ParsedYouTubeTarget {
     };
   }
 
-  // Standard watch URL or youtu.be/VIDEO_ID
   const watchMatch =
     cleaned.match(/[?&]v=([A-Za-z0-9_-]{6,20})/i) ||
     cleaned.match(/youtu\.be\/([A-Za-z0-9_-]{6,20})/i) ||
     cleaned.match(/youtube\.com\/embed\/([A-Za-z0-9_-]{6,20})/i) ||
     cleaned.match(/youtube\.com\/live\/([A-Za-z0-9_-]{6,20})/i);
 
-  // If URL has BOTH list= and NO v=, treat as playlist; if list= and explicit /playlist, treat as playlist
   const playlistMatch = cleaned.match(/[?&]list=([A-Za-z0-9_-]{10,60})/i);
   if (playlistMatch && (cleaned.includes('/playlist') || !watchMatch)) {
     const listId = playlistMatch[1];
@@ -66,7 +64,6 @@ export function parseYouTubeInput(raw: string): ParsedYouTubeTarget {
     };
   }
 
-  // Channel URL: youtube.com/@handle, /channel/UC..., /c/name, /user/name
   const handleUrlMatch = cleaned.match(/youtube\.com\/(@[A-Za-z0-9._-]{2,60})/i);
   if (handleUrlMatch) {
     const handle = handleUrlMatch[1];
@@ -86,7 +83,6 @@ export function parseYouTubeInput(raw: string): ParsedYouTubeTarget {
     };
   }
 
-  // Plain @handle when YouTube platform is selected
   if (/^@[A-Za-z0-9._-]{2,60}$/.test(cleaned)) {
     const handle = cleaned.slice(1);
     return {
@@ -96,7 +92,6 @@ export function parseYouTubeInput(raw: string): ParsedYouTubeTarget {
     };
   }
 
-  // Plain single word handle vs multi-word search query
   if (/^[A-Za-z0-9._-]{2,40}$/.test(cleaned) && !cleaned.includes(' ')) {
     return {
       kind: 'channel',
@@ -187,7 +182,6 @@ function normalizeYouTubeItem(raw: Record<string, any>, fallbackChannel?: string
     channelName,
     channelUrl: raw.channelUrl ? String(raw.channelUrl) : undefined,
     subtitlesText: extractSubtitlesText(raw),
-    // Keep description inside caption if long description exists
     ...(description && description !== title ? { caption: `${title}\n\n${description}` } : {}),
   };
 }
@@ -225,11 +219,15 @@ export async function scrapeYouTubeTarget(
   target: ParsedYouTubeTarget,
   tab: 'videos' | 'shorts' | 'playlists',
   limit: number,
-  onPartial?: (profile: InstagramProfile | null, items: InstagramMediaItem[]) => void
+  onPartial?: (profile: InstagramProfile | null, items: InstagramMediaItem[]) => void,
+  options: {
+    includeSubtitles?: boolean;
+    signal?: AbortSignal;
+    onRunStart?: (info: RunStartInfo) => void;
+  } = {}
 ): Promise<{ profile: InstagramProfile | null; items: InstagramMediaItem[]; hasMore: boolean }> {
   const safeLimit = Math.max(1, Math.min(limit || 50, 500));
 
-  // Dedicated fast Shorts actor when scraping channel Shorts
   if (tab === 'shorts' && target.kind === 'channel') {
     try {
       const rawShorts = await apifyPool.runActor<Record<string, any>>(
@@ -240,6 +238,8 @@ export async function scrapeYouTubeTarget(
         },
         {
           timeoutSecs: 150,
+          signal: options.signal,
+          onRunStart: options.onRunStart,
           onItems: (partial) => {
             if (!onPartial) return;
             const prof = extractYouTubeProfile(partial, target);
@@ -259,17 +259,18 @@ export async function scrapeYouTubeTarget(
         return { profile, items, hasMore: items.length >= safeLimit };
       }
     } catch (err) {
+      if (options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('APIFY_NOT_CONFIGURED')) throw err;
     }
   }
 
-  // General YouTube Scraper (videos, shorts, playlists, search, single video/short)
-  const input: Record<string, unknown> = {
-    subtitlesLanguage: 'en',
-    subtitlesFormat: 'srt',
-    transcriptionAndSubtitle: 'ALWAYS_SUBTITLES',
-  };
+  const input: Record<string, unknown> = {};
+  if (options.includeSubtitles || target.kind === 'video' || target.kind === 'short') {
+    input.subtitlesLanguage = 'en';
+    input.subtitlesFormat = 'srt';
+    input.transcriptionAndSubtitle = 'ALWAYS_SUBTITLES';
+  }
 
   if (target.kind === 'search') {
     input.searchQueries = [target.searchQuery || target.url];
@@ -299,6 +300,8 @@ export async function scrapeYouTubeTarget(
 
   const rawItems = await apifyPool.runActor<Record<string, any>>('streamers~youtube-scraper', input, {
     timeoutSecs: 180,
+    signal: options.signal,
+    onRunStart: options.onRunStart,
     onItems: (partial) => {
       if (!onPartial) return;
       const prof = extractYouTubeProfile(partial, target);
@@ -353,7 +356,11 @@ export async function resolveYouTubeMediaUrls(
   items: InstagramMediaItem[],
   quality: YouTubeQuality = '1080p',
   format: YouTubeFormat = 'mp4',
-  onProgress?: (resolvedCount: number, total: number) => void
+  onProgress?: (resolvedCount: number, total: number) => void,
+  options: {
+    signal?: AbortSignal;
+    onRunStart?: (info: RunStartInfo) => void;
+  } = {}
 ): Promise<Map<string, string>> {
   const resolved = new Map<string, string>();
   const batchSize = 10;
@@ -374,7 +381,6 @@ export async function resolveYouTubeMediaUrls(
       if (vidId) {
         resolved.set(vidId, dl);
       }
-      // Fallback: if single-item batch and row omits videoId, map to chunk[0]
       if (!vidId && chunk.length === 1) {
         resolved.set(chunk[0].id, dl);
         resolved.set(chunk[0].shortcode, dl);
@@ -383,9 +389,10 @@ export async function resolveYouTubeMediaUrls(
   };
 
   for (let i = 0; i < items.length; i += batchSize) {
+    if (options.signal?.aborted) break;
     const chunk = items.slice(i, i + batchSize);
 
-    // Tier 1: dami_studio~youtube-video-downloader (MP4 up to 4K, MP3/M4A audio, direct mediaUrl)
+    // Tier 1: dami_studio~youtube-video-downloader
     try {
       const damiRows = await apifyPool.runActor<Record<string, any>>(
         'dami_studio~youtube-video-downloader',
@@ -396,18 +403,19 @@ export async function resolveYouTubeMediaUrls(
           audioFormat: format === 'm4a' ? 'm4a' : 'mp3',
           videoCodec: format === 'mp4' ? 'h264' : 'any',
         },
-        { timeoutSecs: 240 }
+        { timeoutSecs: 240, signal: options.signal, onRunStart: options.onRunStart }
       );
       ingestRows(damiRows, chunk);
     } catch (err) {
+      if (options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
       console.warn('[YouTube resolve] dami_studio error:', err instanceof Error ? err.message : err);
     }
 
-    // Tier 2: epctex~youtube-video-downloader (for video formats up to 2160p)
+    // Tier 2: epctex~youtube-video-downloader
     let missing = chunk.filter(
       (it) => !resolved.has(it.id) && !resolved.has(it.shortcode) && !resolved.has(matchKeyForVideo(it.url))
     );
-    if (missing.length > 0 && !isAudio) {
+    if (missing.length > 0 && !isAudio && !options.signal?.aborted) {
       try {
         const allowedEpctex = ['360', '480', '720', '1080', '1440', '2160'].includes(qualityNum) ? qualityNum : '720';
         const epctexRows = await apifyPool.runActor<Record<string, any>>(
@@ -418,19 +426,20 @@ export async function resolveYouTubeMediaUrls(
             storageType: 'apify',
             apifyAutoDelete: true,
           },
-          { timeoutSecs: 240 }
+          { timeoutSecs: 240, signal: options.signal, onRunStart: options.onRunStart }
         );
         ingestRows(epctexRows, missing);
       } catch (err) {
+        if (options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
         console.warn('[YouTube resolve] epctex error:', err instanceof Error ? err.message : err);
       }
     }
 
-    // Tier 3: marielise.dev~youtube-video-downloader (fallback for MP4 360-1080p & MP3)
+    // Tier 3: marielise.dev~youtube-video-downloader
     missing = chunk.filter(
       (it) => !resolved.has(it.id) && !resolved.has(it.shortcode) && !resolved.has(matchKeyForVideo(it.url))
     );
-    if (missing.length > 0) {
+    if (missing.length > 0 && !options.signal?.aborted) {
       try {
         const allowedMarielise = ['360', '480', '720', '1080'].includes(qualityNum) ? qualityNum : '1080';
         const fallbackRows = await apifyPool.runActor<Record<string, any>>(
@@ -440,10 +449,11 @@ export async function resolveYouTubeMediaUrls(
             quality: allowedMarielise,
             format: isAudio ? 'mp3' : 'default',
           },
-          { timeoutSecs: 240 }
+          { timeoutSecs: 240, signal: options.signal, onRunStart: options.onRunStart }
         );
         ingestRows(fallbackRows, missing);
       } catch (err) {
+        if (options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
         console.warn('[YouTube resolve] marielise.dev error:', err instanceof Error ? err.message : err);
       }
     }

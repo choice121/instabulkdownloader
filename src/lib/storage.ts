@@ -1,0 +1,288 @@
+import { DEFAULT_PATH_TEMPLATE } from './templates';
+import type {
+  DownloadedRecord,
+  HistoryEntry,
+  InstagramMediaItem,
+  MasteringOptions,
+  PlatformType,
+  SavedCreator,
+  StudioSettings,
+} from '../types/instagram';
+
+const DB_NAME = 'mba_studio_db';
+const DB_VERSION = 1;
+const SETTINGS_STORAGE_KEY = 'mba-studio-settings-v1';
+
+export const DEFAULT_MASTERING_OPTIONS: MasteringOptions = {
+  profile: 'passthrough',
+  aspectRatio: 'original',
+  framingMode: 'blur-pad',
+  colorGrade: 'none',
+  normalizeLoudness: true,
+  stabilize: false,
+  trimEdgesSec: 0,
+  audioMode: 'original',
+  burnSubtitles: false,
+  overlayText: '',
+  crf: 18,
+  brandWatermarkEnabled: false,
+  brandWatermarkText: 'choice properties',
+  brandWatermarkOpacity: 0.14,
+  ctaEnabled: false,
+  ctaLine1: 'Text the number in our bio for more properties',
+  ctaLine2: 'No TikTok DMs',
+  ctaPosition: 'auto',
+  ctaStyle: 'auto',
+  ctaDelaySec: 1.2,
+  autoVaryPerVideo: true,
+};
+
+export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
+  prefetchMedia: false,
+  includeSubtitlesOnBrowse: false,
+  defaultDestination: 'zip',
+  pathTemplate: DEFAULT_PATH_TEMPLATE,
+  organizeFolders: true,
+  ytFormat: 'mp4',
+  ytQuality: '1080p',
+  tiktokAudioOnly: false,
+  includeSounds: false,
+  includeThumbnails: true,
+  includeSubtitles: false,
+  includeCaptions: true,
+  includeMetadata: true,
+  includeCsv: false,
+  skipDuplicates: true,
+  concurrency: 4,
+  mastering: DEFAULT_MASTERING_OPTIONS,
+};
+
+export function loadSettingsSync(): StudioSettings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (!raw) return DEFAULT_STUDIO_SETTINGS;
+    const parsed = JSON.parse(raw) as Partial<StudioSettings>;
+    return {
+      ...DEFAULT_STUDIO_SETTINGS,
+      ...parsed,
+      mastering: {
+        ...DEFAULT_MASTERING_OPTIONS,
+        ...(parsed.mastering || {}),
+      },
+    };
+  } catch {
+    return DEFAULT_STUDIO_SETTINGS;
+  }
+}
+
+export function saveSettingsSync(settings: StudioSettings): void {
+  try {
+    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getDownloadedKey(item: Pick<InstagramMediaItem, 'platform' | 'id'>): string {
+  return `${item.platform || 'instagram'}:${item.id}`;
+}
+
+function openStudioDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('IndexedDB unavailable'));
+      return;
+    }
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains('history')) {
+        db.createObjectStore('history', { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains('bookmarks')) {
+        db.createObjectStore('bookmarks', { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains('downloaded')) {
+        db.createObjectStore('downloaded', { keyPath: 'key' });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('Failed to open local studio database'));
+  });
+}
+
+async function getAllFromStore<T>(storeName: string): Promise<T[]> {
+  try {
+    const db = await openStudioDb();
+    return await new Promise<T[]>((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readonly');
+      const store = tx.objectStore(storeName);
+      const req = store.getAll();
+      req.onsuccess = () => resolve((req.result as T[]) || []);
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return [];
+  }
+}
+
+async function putManyToStore<T>(storeName: string, records: T[]): Promise<void> {
+  if (!records.length) return;
+  try {
+    const db = await openStudioDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      const store = tx.objectStore(storeName);
+      for (const rec of records) {
+        store.put(rec);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // ignore IndexedDB failures cleanly
+  }
+}
+
+async function deleteFromStore(storeName: string, key: string): Promise<void> {
+  try {
+    const db = await openStudioDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      tx.objectStore(storeName).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // ignore
+  }
+}
+
+async function clearStore(storeName: string): Promise<void> {
+  try {
+    const db = await openStudioDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      tx.objectStore(storeName).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // ignore
+  }
+}
+
+export async function loadStudioData(): Promise<{
+  history: HistoryEntry[];
+  bookmarks: SavedCreator[];
+  downloaded: DownloadedRecord[];
+}> {
+  const [history, bookmarks, downloaded] = await Promise.all([
+    getAllFromStore<HistoryEntry>('history'),
+    getAllFromStore<SavedCreator>('bookmarks'),
+    getAllFromStore<DownloadedRecord>('downloaded'),
+  ]);
+  history.sort((a, b) => b.lastFetchedAt - a.lastFetchedAt);
+  bookmarks.sort((a, b) => b.pinnedAt - a.pinnedAt);
+  downloaded.sort((a, b) => b.downloadedAt - a.downloadedAt);
+  return { history, bookmarks, downloaded };
+}
+
+export async function upsertHistoryEntry(entry: HistoryEntry): Promise<HistoryEntry[]> {
+  const existing = await getAllFromStore<HistoryEntry>('history');
+  const filtered = existing.filter((h) => h.id !== entry.id);
+  const next = [entry, ...filtered].slice(0, 80);
+  await clearStore('history');
+  await putManyToStore('history', next);
+  return next;
+}
+
+export async function deleteHistoryEntry(id: string): Promise<void> {
+  await deleteFromStore('history', id);
+}
+
+export async function toggleBookmarkRecord(creator: SavedCreator): Promise<SavedCreator[]> {
+  const existing = await getAllFromStore<SavedCreator>('bookmarks');
+  const exists = existing.some((b) => b.id === creator.id);
+  if (exists) {
+    await deleteFromStore('bookmarks', creator.id);
+    return existing.filter((b) => b.id !== creator.id).sort((a, b) => b.pinnedAt - a.pinnedAt);
+  }
+  await putManyToStore('bookmarks', [creator]);
+  return [creator, ...existing].sort((a, b) => b.pinnedAt - a.pinnedAt);
+}
+
+export async function recordDownloadedItems(
+  items: InstagramMediaItem[],
+  destination: DownloadedRecord['destination'],
+  slideSelections?: Record<string, number[]>
+): Promise<DownloadedRecord[]> {
+  const now = Date.now();
+  const records: DownloadedRecord[] = items.map((item) => ({
+    key: getDownloadedKey(item),
+    platform: (item.platform || 'instagram') as PlatformType,
+    itemId: item.id,
+    shortcode: item.shortcode,
+    owner: item.channelName || item.ownerUsername || item.platform || 'media',
+    title: item.title || item.caption?.slice(0, 80) || item.shortcode,
+    type: item.type,
+    url: item.url,
+    slidesDownloaded: slideSelections?.[item.id],
+    downloadedAt: now,
+    destination,
+  }));
+  await putManyToStore('downloaded', records);
+  const all = await getAllFromStore<DownloadedRecord>('downloaded');
+  return all.sort((a, b) => b.downloadedAt - a.downloadedAt);
+}
+
+export async function removeDownloadedRecord(key: string): Promise<void> {
+  await deleteFromStore('downloaded', key);
+}
+
+export async function clearDownloadedHistory(): Promise<void> {
+  await clearStore('downloaded');
+}
+
+export async function exportStudioBackup(): Promise<string> {
+  const data = await loadStudioData();
+  const settings = loadSettingsSync();
+  return JSON.stringify(
+    {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      settings,
+      ...data,
+    },
+    null,
+    2
+  );
+}
+
+export async function importStudioBackup(jsonText: string): Promise<{
+  history: HistoryEntry[];
+  bookmarks: SavedCreator[];
+  downloaded: DownloadedRecord[];
+  settings?: StudioSettings;
+}> {
+  const parsed = JSON.parse(jsonText) as {
+    settings?: StudioSettings;
+    history?: HistoryEntry[];
+    bookmarks?: SavedCreator[];
+    downloaded?: DownloadedRecord[];
+  };
+  if (parsed.settings) {
+    saveSettingsSync({ ...DEFAULT_STUDIO_SETTINGS, ...parsed.settings });
+  }
+  if (Array.isArray(parsed.history)) {
+    await putManyToStore('history', parsed.history);
+  }
+  if (Array.isArray(parsed.bookmarks)) {
+    await putManyToStore('bookmarks', parsed.bookmarks);
+  }
+  if (Array.isArray(parsed.downloaded)) {
+    await putManyToStore('downloaded', parsed.downloaded);
+  }
+  const fresh = await loadStudioData();
+  return { ...fresh, settings: parsed.settings ? { ...DEFAULT_STUDIO_SETTINGS, ...parsed.settings } : undefined };
+}

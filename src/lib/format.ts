@@ -1,3 +1,5 @@
+import type { PlatformType } from '../types/instagram';
+
 export function proxyMediaUrl(url?: string): string {
   if (!url) return '';
   if (url.startsWith('/api/')) return url;
@@ -6,6 +8,14 @@ export function proxyMediaUrl(url?: string): string {
 
 export function proxyDownloadUrl(url: string, filename: string): string {
   return `/api/v1/image_proxy?url=${encodeURIComponent(url)}&download=1&filename=${encodeURIComponent(filename)}`;
+}
+
+export function detectPlatformFromInput(value: string): PlatformType | null {
+  const s = value.toLowerCase();
+  if (s.includes('tiktok.com') || s.includes('vm.tiktok.com') || s.includes('vt.tiktok.com')) return 'tiktok';
+  if (s.includes('youtube.com') || s.includes('youtu.be')) return 'youtube';
+  if (s.includes('instagram.com') || s.includes('instagr.am')) return 'instagram';
+  return null;
 }
 
 export function formatCount(value: number | null | undefined): string {
@@ -30,6 +40,18 @@ export function formatBytes(bytes: number): string {
 export function formatSpeed(bps: number): string {
   if (!bps || bps <= 0) return '0 KB/s';
   return `${formatBytes(bps)}/s`;
+}
+
+export function formatRelativeTime(timestampMs: number): string {
+  const diffSecs = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));
+  if (diffSecs < 60) return 'just now';
+  const mins = Math.floor(diffSecs / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  if (days < 30) return `${days}d ago`;
+  return new Date(timestampMs).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 }
 
 export function cleanHandlePreview(raw: string): string {

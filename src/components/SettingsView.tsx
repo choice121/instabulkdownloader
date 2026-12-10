@@ -1,0 +1,367 @@
+import { RefreshCw, RotateCcw, Server } from 'lucide-react';
+import { MasteringControls } from './MasteringControls';
+import { ThemeControls } from './ThemeControls';
+import { PATH_TEMPLATE_PRESETS } from '../lib/templates';
+import type {
+  ColorMode,
+  ExportDestination,
+  StudioSettings,
+  SystemStatusResponse,
+  ThemeId,
+  YouTubeFormat,
+  YouTubeQuality,
+} from '../types/instagram';
+
+interface SettingsViewProps {
+  settings: StudioSettings;
+  onChangeSettings: (next: StudioSettings) => void;
+  theme: ThemeId;
+  mode: ColorMode;
+  onThemeChange: (t: ThemeId) => void;
+  onModeToggle: () => void;
+  systemStatus: SystemStatusResponse | null;
+  poolBusy: boolean;
+  onRefreshStatus: () => void;
+  onResetPool: () => void;
+  onReloadPool: () => void;
+}
+
+export function SettingsView({
+  settings,
+  onChangeSettings,
+  theme,
+  mode,
+  onThemeChange,
+  onModeToggle,
+  systemStatus,
+  poolBusy,
+  onRefreshStatus,
+  onResetPool,
+  onReloadPool,
+}: SettingsViewProps) {
+  const tokens = systemStatus?.apify.tokens || [];
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="font-display text-lg font-bold text-[var(--text-primary)]">
+          Studio Preferences &amp; Apify Token Pool
+        </h1>
+        <p className="text-xs text-[var(--text-muted)]">
+          Configure appearance, bandwidth-saving extraction behavior, default export templates, and token rotation.
+        </p>
+      </div>
+
+      {/* Appearance */}
+      <section className="surface-card flex flex-wrap items-center justify-between gap-4 rounded-xl p-4">
+        <div>
+          <h2 className="font-display text-sm font-bold text-[var(--text-primary)]">Appearance</h2>
+          <p className="text-xs text-[var(--text-muted)]">Accent palette and light/dark color mode.</p>
+        </div>
+        <ThemeControls
+          theme={theme}
+          mode={mode}
+          onThemeChange={onThemeChange}
+          onModeToggle={onModeToggle}
+        />
+      </section>
+
+      {/* Extraction & Bandwidth Controls */}
+      <section className="surface-card space-y-3 rounded-xl p-4 text-xs">
+        <div>
+          <h2 className="font-display text-sm font-bold text-[var(--text-primary)]">
+            Extraction &amp; Bandwidth Mode
+          </h2>
+          <p className="text-[var(--text-muted)]">
+            Keep Metadata-First active to browse fast without burning credits or bandwidth on unused videos.
+          </p>
+        </div>
+
+        <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-[var(--border-hairline)] p-3">
+          <div>
+            <p className="font-semibold text-[var(--text-primary)]">Prefetch Media Streams During Search</p>
+            <p className="text-[11px] text-[var(--text-muted)]">
+              Off by default (recommended). Turn on only if you want TikTok video streams resolved upfront during search.
+            </p>
+          </div>
+          <input
+            type="checkbox"
+            checked={settings.prefetchMedia}
+            onChange={(e) => onChangeSettings({ ...settings, prefetchMedia: e.target.checked })}
+            className="h-4 w-4 accent-[var(--accent)]"
+          />
+        </label>
+
+        <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-[var(--border-hairline)] p-3">
+          <div>
+            <p className="font-semibold text-[var(--text-primary)]">Fetch YouTube Transcripts During Browse</p>
+            <p className="text-[11px] text-[var(--text-muted)]">
+              Downloads SRT subtitles immediately during channel/video lookup when enabled.
+            </p>
+          </div>
+          <input
+            type="checkbox"
+            checked={settings.includeSubtitlesOnBrowse}
+            onChange={(e) => onChangeSettings({ ...settings, includeSubtitlesOnBrowse: e.target.checked })}
+            className="h-4 w-4 accent-[var(--accent)]"
+          />
+        </label>
+      </section>
+
+      {/* Default Export Preset */}
+      <section className="surface-card space-y-4 rounded-xl p-4 text-xs">
+        <div>
+          <h2 className="font-display text-sm font-bold text-[var(--text-primary)]">Default Export Preset</h2>
+          <p className="text-[var(--text-muted)]">
+            Used automatically when you trigger Quick Export or open the Export Drawer.
+          </p>
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-3">
+          <label className="space-y-1">
+            <span className="font-semibold text-[var(--text-secondary)]">Destination</span>
+            <select
+              value={settings.defaultDestination}
+              onChange={(e) =>
+                onChangeSettings({ ...settings, defaultDestination: e.target.value as ExportDestination })
+              }
+              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-2 text-xs text-[var(--text-primary)]"
+            >
+              <option value="zip">Streaming ZIP (Level 0)</option>
+              <option value="folder">Direct to Folder</option>
+              <option value="metadata">Metadata CSV / JSON</option>
+            </select>
+          </label>
+
+          <label className="space-y-1">
+            <span className="font-semibold text-[var(--text-secondary)]">YouTube Format</span>
+            <select
+              value={settings.ytFormat}
+              onChange={(e) => onChangeSettings({ ...settings, ytFormat: e.target.value as YouTubeFormat })}
+              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-2 text-xs text-[var(--text-primary)]"
+            >
+              <option value="mp4">MP4 Video</option>
+              <option value="webm">WebM Video</option>
+              <option value="mp3">MP3 Audio</option>
+              <option value="m4a">M4A Audio</option>
+            </select>
+          </label>
+
+          <label className="space-y-1">
+            <span className="font-semibold text-[var(--text-secondary)]">YouTube Quality</span>
+            <select
+              value={settings.ytQuality}
+              onChange={(e) => onChangeSettings({ ...settings, ytQuality: e.target.value as YouTubeQuality })}
+              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-2 text-xs text-[var(--text-primary)]"
+            >
+              <option value="2160p">2160p (4K)</option>
+              <option value="1440p">1440p (2K)</option>
+              <option value="1080p">1080p HD</option>
+              <option value="720p">720p HD</option>
+              <option value="480p">480p</option>
+              <option value="360p">360p</option>
+            </select>
+          </label>
+        </div>
+
+        <label className="block space-y-1">
+          <span className="font-semibold text-[var(--text-secondary)]">Default Path Template</span>
+          <select
+            value={
+              PATH_TEMPLATE_PRESETS.some((p) => p.template === settings.pathTemplate)
+                ? settings.pathTemplate
+                : '__custom__'
+            }
+            onChange={(e) => {
+              if (e.target.value !== '__custom__') {
+                onChangeSettings({ ...settings, pathTemplate: e.target.value });
+              }
+            }}
+            className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-2 text-xs text-[var(--text-primary)]"
+          >
+            {PATH_TEMPLATE_PRESETS.map((p) => (
+              <option key={p.id} value={p.template}>
+                {p.label} — {p.template}
+              </option>
+            ))}
+            <option value="__custom__">Custom: {settings.pathTemplate}</option>
+          </select>
+        </label>
+
+        <div className="grid gap-2 sm:grid-cols-2">
+          <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+            <input
+              type="checkbox"
+              checked={settings.skipDuplicates}
+              onChange={(e) => onChangeSettings({ ...settings, skipDuplicates: e.target.checked })}
+              className="accent-[var(--accent)]"
+            />
+            <span>Skip already-archived items by default</span>
+          </label>
+          <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+            <input
+              type="checkbox"
+              checked={settings.includeCaptions}
+              onChange={(e) => onChangeSettings({ ...settings, includeCaptions: e.target.checked })}
+              className="accent-[var(--accent)]"
+            />
+            <span>Include captions in metadata.json</span>
+          </label>
+          <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+            <input
+              type="checkbox"
+              checked={settings.includeMetadata}
+              onChange={(e) => onChangeSettings({ ...settings, includeMetadata: e.target.checked })}
+              className="accent-[var(--accent)]"
+            />
+            <span>Include metrics in metadata.json</span>
+          </label>
+          <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+            <input
+              type="checkbox"
+              checked={settings.includeCsv}
+              onChange={(e) => onChangeSettings({ ...settings, includeCsv: e.target.checked })}
+              className="accent-[var(--accent)]"
+            />
+            <span>Always include metadata.csv</span>
+          </label>
+        </div>
+      </section>
+
+      {/* Default Mastering & Creative Pipeline */}
+      <section className="surface-card space-y-3 rounded-xl p-4 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="font-display text-sm font-bold text-[var(--text-primary)]">
+              Default Mastering &amp; Post-Processing
+            </h2>
+            <p className="text-[var(--text-muted)]">
+              Automatically sanitize container metadata, normalize loudness (-14 LUFS), reframe, grade, or burn captions on export.
+            </p>
+          </div>
+          {systemStatus?.ffmpeg && (
+            <span
+              className={`font-mono text-[11px] font-semibold ${
+                systemStatus.ffmpeg.available
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-amber-600 dark:text-amber-400'
+              }`}
+            >
+              {systemStatus.ffmpeg.available
+                ? `FFmpeg ${systemStatus.ffmpeg.version} ready`
+                : 'FFmpeg unavailable'}
+            </span>
+          )}
+        </div>
+        <MasteringControls
+          value={settings.mastering}
+          onChange={(mastering) => onChangeSettings({ ...settings, mastering })}
+          compact
+        />
+      </section>
+
+      {/* Apify Token Pool Console */}
+      <section className="surface-card space-y-3 rounded-xl p-4 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Server className="h-4 w-4 text-[var(--text-muted)]" />
+            <div>
+              <h2 className="font-display text-sm font-bold text-[var(--text-primary)]">
+                Apify Token Pool Console
+              </h2>
+              <p className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                {systemStatus
+                  ? `${systemStatus.apify.activeTokens} active / ${systemStatus.apify.totalTokens} total tokens · Vault ${
+                      systemStatus.apify.vaultConfigured ? 'enabled' : 'env-only'
+                    }`
+                  : 'Loading pool status…'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={poolBusy}
+              onClick={onRefreshStatus}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${poolBusy ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+            <button
+              type="button"
+              disabled={poolBusy}
+              onClick={onReloadPool}
+              className="rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+            >
+              Reload Vault/Env
+            </button>
+            <button
+              type="button"
+              disabled={poolBusy}
+              onClick={onResetPool}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 font-semibold text-[var(--text-primary)] hover:border-[var(--accent)] disabled:opacity-50"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Reset Cooldowns
+            </button>
+          </div>
+        </div>
+
+        {systemStatus?.apify.vaultError && (
+          <p className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-red-700 dark:border-red-900 dark:bg-red-950/30 dark:text-red-300">
+            Vault Error: {systemStatus.apify.vaultError}
+          </p>
+        )}
+
+        {tokens.length === 0 ? (
+          <p className="rounded-lg bg-[var(--bg-subtle)] p-3 text-[var(--text-muted)]">
+            No Apify tokens configured in environment variables or encrypted vault.
+          </p>
+        ) : (
+          <div className="overflow-x-auto rounded-lg border border-[var(--border-hairline)]">
+            <table className="w-full border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[11px] text-[var(--text-muted)]">
+                  <th className="px-3 py-2">#</th>
+                  <th className="px-3 py-2">Token</th>
+                  <th className="px-3 py-2">Status</th>
+                  <th className="px-3 py-2 text-right">Success</th>
+                  <th className="px-3 py-2 text-right">Fail</th>
+                  <th className="px-3 py-2">Notes</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-hairline)]">
+                {tokens.map((t) => (
+                  <tr key={t.index} className="tabular-nums">
+                    <td className="px-3 py-2 font-mono text-[var(--text-muted)]">{t.index}</td>
+                    <td className="px-3 py-2 font-mono text-[var(--text-primary)]">{t.masked}</td>
+                    <td className="px-3 py-2">
+                      <span
+                        className={`font-semibold uppercase ${
+                          t.status === 'active'
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : t.status === 'cooldown'
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : 'text-red-600 dark:text-red-400'
+                        }`}
+                      >
+                        {t.status}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2 text-right font-mono">{t.successCount}</td>
+                    <td className="px-3 py-2 text-right font-mono">{t.failCount}</td>
+                    <td className="max-w-[240px] truncate px-3 py-2 text-[var(--text-muted)]">
+                      {t.lastError || (t.cooldownUntil && t.cooldownUntil > Date.now() ? 'In temporary cooldown' : 'Ready')}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

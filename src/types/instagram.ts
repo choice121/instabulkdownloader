@@ -87,10 +87,47 @@ export interface FetchResult {
   totalFetched: number;
 }
 
+export type ExportDestination = 'zip' | 'folder' | 'metadata';
+
+export type MasteringProfile = 'passthrough' | 'sanitize' | 'remaster' | 'remix';
+export type MasteringAspectRatio = 'original' | '9:16' | '16:9' | '1:1' | '4:5';
+export type MasteringFramingMode = 'crop' | 'blur-pad';
+export type MasteringColorGrade = 'none' | 'vivid' | 'warm' | 'cool' | 'noir';
+export type MasteringAudioMode = 'original' | 'mute' | 'tempo-up' | 'tempo-down';
+export type CtaPosition = 'auto' | 'top-safe' | 'lower-safe';
+export type CtaStyle = 'auto' | 'frosted-dark' | 'crisp-light' | 'midnight-accent' | 'shadow-clean';
+
+export interface MasteringOptions {
+  profile: MasteringProfile;
+  aspectRatio: MasteringAspectRatio;
+  framingMode: MasteringFramingMode;
+  colorGrade: MasteringColorGrade;
+  normalizeLoudness: boolean;
+  stabilize: boolean;
+  trimEdgesSec: number;
+  audioMode: MasteringAudioMode;
+  burnSubtitles: boolean;
+  overlayText: string;
+  crf: number;
+  brandWatermarkEnabled?: boolean;
+  brandWatermarkText?: string;
+  brandWatermarkOpacity?: number;
+  ctaEnabled?: boolean;
+  ctaLine1?: string;
+  ctaLine2?: string;
+  ctaPosition?: CtaPosition;
+  ctaStyle?: CtaStyle;
+  ctaDelaySec?: number;
+  autoVaryPerVideo?: boolean;
+}
+
 export interface DownloadOptions {
   platform?: PlatformType;
+  destination?: ExportDestination;
   quality: 'original' | 'hd';
   organizeFolders: boolean;
+  pathTemplate?: string;
+  slideSelections?: Record<string, number[]>;
   includeCaptions: boolean;
   includeMetadata: boolean;
   includeCsv: boolean;
@@ -102,16 +139,27 @@ export interface DownloadOptions {
   includeSubtitles?: boolean;
   tiktokAudioOnly?: boolean;
   includeSounds?: boolean;
+  mastering?: MasteringOptions;
+}
+
+export interface FailedFileEntry {
+  itemId: string;
+  label: string;
+  url: string;
+  reason: string;
+  archivePath: string;
 }
 
 export interface DownloadJobStatus {
   jobId: string;
-  status: 'queued' | 'processing' | 'ready' | 'error';
+  status: 'queued' | 'processing' | 'ready' | 'error' | 'cancelled';
+  destination?: ExportDestination;
   totalItems: number;
   processedItems: number;
   totalFiles: number;
   processedFiles: number;
   failedFiles: number;
+  failures?: FailedFileEntry[];
   bytesDownloaded: number;
   speedBps: number;
   percent: number;
@@ -139,7 +187,7 @@ export type InspectTab =
 
 export interface InspectJobStatus {
   jobId: string;
-  status: 'running' | 'done' | 'error';
+  status: 'running' | 'done' | 'error' | 'cancelled';
   platform: PlatformType;
   kind: 'profile' | 'post' | 'channel' | 'video' | 'playlist';
   tab: InspectTab;
@@ -150,4 +198,115 @@ export interface InspectJobStatus {
   hasMore: boolean;
   error?: string;
   createdAt: number;
+}
+
+export type StudioView = 'studio' | 'queue' | 'history' | 'settings';
+export type DisplayMode = 'grid' | 'table';
+export type SortField = 'newest' | 'oldest' | 'views' | 'likes' | 'comments';
+export type DateRangePreset = 'all' | '7d' | '30d' | '90d' | 'custom';
+
+export interface FilterState {
+  search: string;
+  typeFilter: 'all' | 'photo' | 'video' | 'carousel' | 'short';
+  sortBy: SortField;
+  dateRange: DateRangePreset;
+  customFrom: string;
+  customTo: string;
+  minViews: number;
+  minLikes: number;
+  hideDownloaded: boolean;
+}
+
+export interface StudioSettings {
+  prefetchMedia: boolean;
+  includeSubtitlesOnBrowse: boolean;
+  defaultDestination: ExportDestination;
+  pathTemplate: string;
+  organizeFolders: boolean;
+  ytFormat: YouTubeFormat;
+  ytQuality: YouTubeQuality;
+  tiktokAudioOnly: boolean;
+  includeSounds: boolean;
+  includeThumbnails: boolean;
+  includeSubtitles: boolean;
+  includeCaptions: boolean;
+  includeMetadata: boolean;
+  includeCsv: boolean;
+  skipDuplicates: boolean;
+  concurrency: number;
+  mastering: MasteringOptions;
+}
+
+export interface HistoryEntry {
+  id: string;
+  query: string;
+  platform: PlatformType;
+  tab: InspectTab;
+  username?: string;
+  fullName?: string;
+  avatarUrl?: string;
+  itemCount: number;
+  lastFetchedAt: number;
+}
+
+export interface SavedCreator {
+  id: string;
+  platform: PlatformType;
+  query: string;
+  username: string;
+  fullName: string;
+  avatarUrl?: string;
+  followersCount?: number;
+  pinnedAt: number;
+}
+
+export interface DownloadedRecord {
+  key: string; // `${platform}:${id}`
+  platform: PlatformType;
+  itemId: string;
+  shortcode: string;
+  owner: string;
+  title: string;
+  type: MediaType;
+  url: string;
+  slidesDownloaded?: number[];
+  downloadedAt: number;
+  destination: ExportDestination | 'single';
+}
+
+export interface BatchIntakeItem {
+  id: string;
+  query: string;
+  platform: PlatformType;
+  status: 'queued' | 'running' | 'done' | 'error' | 'cancelled';
+  itemsFound: number;
+  error?: string;
+}
+
+export interface PoolTokenSummary {
+  index: number;
+  masked: string;
+  status: 'active' | 'exhausted' | 'cooldown' | 'invalid';
+  successCount: number;
+  failCount: number;
+  cooldownUntil?: number;
+  lastError?: string;
+}
+
+export interface SystemStatusResponse {
+  ok: boolean;
+  unlimited: boolean;
+  ffmpeg?: {
+    available: boolean;
+    version: string;
+  };
+  apify: {
+    configured: boolean;
+    vaultConfigured: boolean;
+    vaultError: string | null;
+    totalTokens: number;
+    activeTokens: number;
+    exhaustedTokens: number;
+    tokens: PoolTokenSummary[];
+  };
 }

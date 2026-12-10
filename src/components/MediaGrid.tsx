@@ -1,6 +1,7 @@
 import {
   Check,
   CheckSquare,
+  Clock,
   Copy,
   Download,
   ExternalLink,
@@ -14,8 +15,8 @@ import {
   Square,
 } from 'lucide-react';
 import { useState } from 'react';
-import { formatCount, proxyDownloadUrl, proxyMediaUrl } from '../lib/format';
-import type { DownloadedRecord, InstagramMediaItem } from '../types/instagram';
+import { formatCount, formatRelativeTime, proxyDownloadUrl, proxyMediaUrl } from '../lib/format';
+import type { DownloadedRecord, InstagramMediaItem, RecentPastedLink } from '../types/instagram';
 
 interface MediaGridProps {
   items: InstagramMediaItem[];
@@ -23,11 +24,13 @@ interface MediaGridProps {
   selectedIds: Set<string>;
   slideSelections: Record<string, number[]>;
   downloadedMap: Map<string, DownloadedRecord>;
+  recentPastedLinks?: RecentPastedLink[];
   onToggleSelect: (id: string, shiftKey: boolean) => void;
   onInspect: (item: InstagramMediaItem) => void;
   onQuickDownload: (item: InstagramMediaItem) => void;
   onCopyUrl: (url: string) => void;
   onQuickSearch: (query: string, platform: InstagramMediaItem['platform']) => void;
+  onSelectRecentLink?: (link: RecentPastedLink) => void;
 }
 
 function GridThumbnail({ item }: { item: InstagramMediaItem }) {
@@ -65,11 +68,13 @@ export function MediaGrid({
   selectedIds,
   slideSelections,
   downloadedMap,
+  recentPastedLinks = [],
   onToggleSelect,
   onInspect,
   onQuickDownload,
   onCopyUrl,
   onQuickSearch,
+  onSelectRecentLink,
 }: MediaGridProps) {
   if (loading && items.length === 0) {
     return (
@@ -96,6 +101,37 @@ export function MediaGrid({
         <p className="mx-auto mt-1.5 max-w-lg text-xs text-[var(--text-secondary)]">
           Paste a URL or @handle above in Metadata-First mode to preview thumbnails and metrics without wasting bandwidth on video files until you export.
         </p>
+
+        {recentPastedLinks.length > 0 && onSelectRecentLink && (
+          <div className="mx-auto mt-5 max-w-2xl space-y-2 text-left">
+            <p className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+              <Clock className="h-3.5 w-3.5 accent-text" />
+              Recently Pasted Links
+            </p>
+            <div className="grid gap-2 sm:grid-cols-2">
+              {recentPastedLinks.slice(0, 4).map((link) => (
+                <button
+                  key={link.url}
+                  type="button"
+                  onClick={() => onSelectRecentLink(link)}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 text-left transition hover:border-[var(--accent)]"
+                >
+                  <div className="min-w-0">
+                    <p className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                      {link.label}
+                    </p>
+                    <p className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                      {link.url}
+                    </p>
+                  </div>
+                  <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
+                    {formatRelativeTime(link.pastedAt)}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
 
         <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
           <button

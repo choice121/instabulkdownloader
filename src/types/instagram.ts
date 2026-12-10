@@ -249,6 +249,13 @@ export interface HistoryEntry {
   lastFetchedAt: number;
 }
 
+export interface RecentPastedLink {
+  url: string;
+  platform: PlatformType;
+  label: string;
+  pastedAt: number;
+}
+
 export interface SavedCreator {
   id: string;
   platform: PlatformType;

@@ -34,6 +34,13 @@ import {
   type FileSystemDirectoryHandleLike,
 } from './lib/folderSaver';
 import {
+  clearRecentPastedLinks,
+  loadRecentPastedLinks,
+  recordPastedLinksFromText,
+  removeRecentPastedLink,
+  seedPastedLinksFromHistory,
+} from './lib/pastedLinks';
+import {
   clearDirectoryHandle,
   clearDownloadedHistory,
   deleteHistoryEntry,
@@ -63,6 +70,7 @@ import type {
   InstagramMediaItem,
   InstagramProfile,
   PlatformType,
+  RecentPastedLink,
   SavedCreator,
   StudioSettings,
   StudioView,
@@ -111,10 +119,11 @@ export default function App() {
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   );
 
-  // Local IndexedDB registries
+  // Local IndexedDB & recent pasted links registries
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [bookmarks, setBookmarks] = useState<SavedCreator[]>([]);
   const [downloaded, setDownloaded] = useState<DownloadedRecord[]>([]);
+  const [recentPastedLinks, setRecentPastedLinks] = useState<RecentPastedLink[]>(() => loadRecentPastedLinks());
   const [systemStatus, setSystemStatus] = useState<SystemStatusResponse | null>(null);
   const [poolBusy, setPoolBusy] = useState(false);
 
@@ -197,11 +206,16 @@ export default function App() {
     }
   }, []);
 
+  const handlePastedTextDetected = useCallback((text: string) => {
+    setRecentPastedLinks((prev) => recordPastedLinksFromText(text, prev).links);
+  }, []);
+
   useEffect(() => {
     void loadStudioData().then((data) => {
       setHistory(data.history);
       setBookmarks(data.bookmarks);
       setDownloaded(data.downloaded);
+      setRecentPastedLinks((prev) => seedPastedLinksFromHistory(data.history, prev));
     });
     void loadDirectoryHandle<FileSystemDirectoryHandleLike>().then(async (savedHandle) => {
       if (!savedHandle) return;
@@ -213,6 +227,32 @@ export default function App() {
     });
     void refreshSystemStatus();
   }, [refreshSystemStatus]);
+
+  // Global Studio paste detector when user pastes anywhere outside an active text input
+  useEffect(() => {
+    const onWindowPaste = (e: ClipboardEvent) => {
+      if (activeView !== 'studio') return;
+      const target = e.target as HTMLElement | null;
+      const isTextField =
+        target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA' || target?.isContentEditable;
+      if (isTextField) return;
+      const pasted = e.clipboardData?.getData('text') || '';
+      if (!pasted.trim()) return;
+      const res = recordPastedLinksFromText(pasted);
+      if (res.detectedCount === 0) return;
+      setRecentPastedLinks(res.links);
+      if (res.detectedCount === 1 && res.firstDetected) {
+        setPlatform(res.firstDetected.platform);
+        setQuery(res.firstDetected.url);
+        searchInputRef.current?.focus();
+        addToast(`Detected pasted ${res.firstDetected.platform} link`, 'info');
+      } else {
+        addToast(`Saved ${res.detectedCount} pasted links to suggestions`, 'info');
+      }
+    };
+    window.addEventListener('paste', onWindowPaste);
+    return () => window.removeEventListener('paste', onWindowPaste);
+  }, [activeView, addToast]);
 
   useEffect(() => {
     return () => {
@@ -364,6 +404,7 @@ export default function App() {
       const trimmed = targetQuery.trim();
       if (!trimmed) return null;
 
+      setRecentPastedLinks((prev) => recordPastedLinksFromText(trimmed, prev).links);
       stopInspectListeners();
       setActiveView('studio');
       setInspectError(null);
@@ -594,6 +635,7 @@ export default function App() {
 
   const handleSubmitBatch = useCallback(
     async (lines: string[]) => {
+      setRecentPastedLinks((prev) => recordPastedLinksFromText(lines.join('\n'), prev).links);
       batchAbortRef.current = false;
       const queueEntries: BatchIntakeItem[] = lines.map((line, i) => ({
         id: `batch_${Date.now()}_${i}`,
@@ -1246,6 +1288,7 @@ export default function App() {
                 loading={inspectLoading}
                 prefetchMedia={settings.prefetchMedia}
                 inputRef={searchInputRef}
+                recentPastedLinks={recentPastedLinks}
                 onPlatformChange={handlePlatformChange}
                 onQueryChange={setQuery}
                 onLimitChange={setFetchLimit}
@@ -1255,6 +1298,16 @@ export default function App() {
                 onSubmitSingle={() => void runInspect(query, platform, activeTab)}
                 onSubmitBatch={(lines) => void handleSubmitBatch(lines)}
                 onCancel={() => void handleCancelInspect()}
+                onPastedTextDetected={handlePastedTextDetected}
+                onSelectRecentLink={(link) => {
+                  setPlatform(link.platform);
+                  setQuery(link.url);
+                  if (!inspectLoading) {
+                    void runInspect(link.url, link.platform, defaultTabForPlatform(link.platform));
+                  }
+                }}
+                onRemoveRecentLink={(url) => setRecentPastedLinks(removeRecentPastedLink(url))}
+                onClearRecentLinks={() => setRecentPastedLinks(clearRecentPastedLinks())}
               />
 
               {/* Live Inspect Progress Strip */}
@@ -1403,6 +1456,7 @@ export default function App() {
                   selectedIds={selectedIds}
                   slideSelections={slideSelections}
                   downloadedMap={downloadedMap}
+                  recentPastedLinks={recentPastedLinks}
                   onToggleSelect={handleToggleSelect}
                   onInspect={setInspectedItem}
                   onQuickDownload={(it) => void handleQuickDownloadSingle(it)}
@@ -1410,6 +1464,13 @@ export default function App() {
                   onQuickSearch={(q, p) => {
                     const targetP = p || 'instagram';
                     void runInspect(q, targetP, defaultTabForPlatform(targetP));
+                  }}
+                  onSelectRecentLink={(link) => {
+                    setPlatform(link.platform);
+                    setQuery(link.url);
+                    if (!inspectLoading) {
+                      void runInspect(link.url, link.platform, defaultTabForPlatform(link.platform));
+                    }
                   }}
                 />
               )}

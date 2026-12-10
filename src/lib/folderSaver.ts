@@ -62,12 +62,23 @@ export async function ensureDirectoryPermission(
 
 export async function pickLocalDirectory(): Promise<FileSystemDirectoryHandleLike> {
   const picker = (window as unknown as {
-    showDirectoryPicker?: (opts?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandleLike>;
+    showDirectoryPicker?: (opts?: {
+      id?: string;
+      mode?: 'read' | 'readwrite';
+      startIn?: 'desktop' | 'documents' | 'downloads' | 'music' | 'pictures' | 'videos';
+    }) => Promise<FileSystemDirectoryHandleLike>;
   }).showDirectoryPicker;
   if (!picker) {
     throw new Error('Direct folder saving requires a Chromium browser (Chrome, Edge, Brave, Arc).');
   }
-  return picker({ mode: 'readwrite' });
+  try {
+    return await picker({ id: 'choice_properties_exports', mode: 'readwrite', startIn: 'videos' });
+  } catch (err) {
+    if (err instanceof TypeError) {
+      return picker({ mode: 'readwrite' });
+    }
+    throw err;
+  }
 }
 
 export async function writeBlobOrResponseToFolder(
@@ -593,3 +604,231 @@ export async function runDirectFolderSave(
     succeededItems: workingItems.filter((_, i) => succeededItemIndices.has(i)),
   };
 }
+
+function buildDirectDownloadFilename(item: InstagramMediaItem, task: FolderFileTask): string {
+  const creator = sanitizePathSegment(item.ownerUsername || item.channelName || item.platform || 'media', 'media');
+  const cleanLabel = sanitizePathSegment(task.label, `${item.shortcode || 'clip'}.${task.ext}`);
+  if (cleanLabel.toLowerCase().startsWith(creator.toLowerCase())) {
+    return cleanLabel;
+  }
+  return `${creator}_${cleanLabel}`;
+}
+
+function triggerBrowserBlobDownload(blob: Blob, filename: string): void {
+  const blobUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = blobUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => {
+    URL.revokeObjectURL(blobUrl);
+  }, 15_000);
+}
+
+export async function runDirectBrowserDownloads(
+  items: InstagramMediaItem[],
+  options: DownloadOptions,
+  callbacks: {
+    jobId: string;
+    signal: AbortSignal;
+    onUpdate: (status: DownloadJobStatus) => void;
+    onItemsResolved?: (resolvedMap: Record<string, string>) => void;
+  }
+): Promise<{ status: DownloadJobStatus; succeededItems: InstagramMediaItem[] }> {
+  const startedAt = Date.now();
+  const status: DownloadJobStatus = {
+    jobId: callbacks.jobId,
+    status: 'processing',
+    destination: 'folder',
+    totalItems: items.length,
+    processedItems: 0,
+    totalFiles: items.length,
+    processedFiles: 0,
+    failedFiles: 0,
+    failures: [],
+    bytesDownloaded: 0,
+    speedBps: 0,
+    percent: 4,
+    currentLabel: 'Preparing automatic Downloads save…',
+    fileName: `Downloads/${sanitizePathSegment(options.zipName, 'exports')}`,
+    createdAt: startedAt,
+  };
+  callbacks.onUpdate({ ...status });
+
+  let workingItems = items;
+  const needsResolution = items.some(
+    (i) =>
+      (i.platform === 'youtube' && !i.downloadUrl) ||
+      (!options.tiktokAudioOnly && i.platform === 'tiktok' && i.slides.length === 0 && !i.downloadUrl && !i.videoUrl)
+  );
+
+  const failures: FailedFileEntry[] = [];
+
+  if (needsResolution) {
+    status.currentLabel = 'Resolving direct video/audio streams…';
+    status.percent = 12;
+    callbacks.onUpdate({ ...status });
+
+    const res = await fetch('/api/v1/media/resolve-batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items,
+        ytQuality: options.ytQuality || '1080p',
+        ytFormat: options.ytFormat || 'mp4',
+        tiktokAudioOnly: Boolean(options.tiktokAudioOnly),
+      }),
+      signal: callbacks.signal,
+    });
+    const data = (await res.json()) as { resolved?: Record<string, string>; errors?: Record<string, string>; error?: string };
+    if (!res.ok) {
+      throw new Error(data.error || 'Failed to resolve media streams');
+    }
+    const resolvedMap = data.resolved || {};
+    callbacks.onItemsResolved?.(resolvedMap);
+
+    workingItems = items.map((it) => {
+      const url = resolvedMap[it.id];
+      if (!url) {
+        if (data.errors?.[it.id]) {
+          failures.push({
+            itemId: it.id,
+            label: it.title || it.shortcode,
+            url: it.url,
+            reason: data.errors[it.id],
+            archivePath: '',
+          });
+        }
+        return it;
+      }
+      return { ...it, downloadUrl: url, videoUrl: url, isWatermarkFree: true };
+    });
+  }
+
+  const tasks = buildFolderTasks(workingItems, options);
+  status.totalFiles = tasks.length;
+  status.failedFiles = failures.length;
+  status.failures = [...failures];
+  callbacks.onUpdate({ ...status });
+
+  const succeededItemIndices = new Set<number>();
+  const masteringActive = Boolean(
+    options.mastering &&
+      (options.mastering.profile !== 'passthrough' ||
+        (options.mastering.brandWatermarkEnabled && options.mastering.brandWatermarkText?.trim()) ||
+        (options.mastering.ctaEnabled && (options.mastering.ctaLine1?.trim() || options.mastering.ctaLine2?.trim())))
+  );
+
+  // Serialize browser download triggers gently so Chrome never drops concurrent multi-file saves
+  let downloadTriggerChain = Promise.resolve();
+  const enqueueSave = (blob: Blob, fileName: string) => {
+    downloadTriggerChain = downloadTriggerChain.then(
+      () =>
+        new Promise<void>((resolve) => {
+          if (!callbacks.signal.aborted) {
+            triggerBrowserBlobDownload(blob, fileName);
+          }
+          window.setTimeout(resolve, 350);
+        })
+    );
+    return downloadTriggerChain;
+  };
+
+  const concurrency = masteringActive ? 2 : 3;
+  let cursor = 0;
+
+  const worker = async () => {
+    while (cursor < tasks.length) {
+      if (callbacks.signal.aborted) return;
+      const idx = cursor++;
+      const task = tasks[idx];
+      const item = task.itemIndex >= 0 ? workingItems[task.itemIndex] : undefined;
+      const downloadName = item ? buildDirectDownloadFilename(item, task) : task.label;
+
+      status.currentLabel = masteringActive ? `Mastering & saving ${downloadName}` : `Saving ${downloadName}`;
+      callbacks.onUpdate({ ...status });
+
+      try {
+        if (task.textContent !== undefined) {
+          const blob = new Blob([task.textContent], { type: 'text/plain;charset=utf-8' });
+          status.bytesDownloaded += blob.size;
+          await enqueueSave(blob, downloadName);
+        } else if (task.remoteUrl) {
+          const mediaRes = masteringActive
+            ? await fetch('/api/v1/media/master', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  url: task.remoteUrl,
+                  ext: task.ext,
+                  subtitlesText: task.subtitlesText,
+                  mastering: options.mastering,
+                  seedIndex: task.itemIndex,
+                }),
+                signal: callbacks.signal,
+              })
+            : await fetch(proxyMediaUrl(task.remoteUrl), { signal: callbacks.signal });
+          if (!mediaRes.ok) {
+            throw new Error(`Media HTTP ${mediaRes.status}`);
+          }
+          const blob = await mediaRes.blob();
+          status.bytesDownloaded += blob.size;
+          const elapsed = Math.max(0.2, (Date.now() - startedAt) / 1000);
+          status.speedBps = Math.round(status.bytesDownloaded / elapsed);
+          await enqueueSave(blob, downloadName);
+        }
+        if (task.itemIndex >= 0) succeededItemIndices.add(task.itemIndex);
+      } catch (err) {
+        if (callbacks.signal.aborted || (err instanceof Error && err.name === 'AbortError')) return;
+        status.failedFiles += 1;
+        failures.push({
+          itemId: task.itemId,
+          label: downloadName,
+          url: task.remoteUrl || '',
+          reason: err instanceof Error ? err.message : 'Download failed',
+          archivePath: downloadName,
+        });
+        status.failures = [...failures];
+      } finally {
+        if (!callbacks.signal.aborted) {
+          status.processedFiles += 1;
+          status.processedItems = succeededItemIndices.size;
+          const elapsed = Math.max(0.2, (Date.now() - startedAt) / 1000);
+          status.speedBps = Math.round(status.bytesDownloaded / elapsed);
+          status.percent =
+            tasks.length > 0 ? Math.min(99, 20 + Math.round((status.processedFiles / tasks.length) * 79)) : 100;
+          callbacks.onUpdate({ ...status });
+        }
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, tasks.length)) }, () => worker()));
+  await downloadTriggerChain;
+
+  if (callbacks.signal.aborted) {
+    status.status = 'cancelled';
+    status.currentLabel = 'Downloads cancelled';
+    callbacks.onUpdate({ ...status });
+    return {
+      status,
+      succeededItems: workingItems.filter((_, i) => succeededItemIndices.has(i)),
+    };
+  }
+
+  status.status = 'ready';
+  status.percent = 100;
+  status.currentLabel =
+    status.failedFiles > 0
+      ? `Saved to Downloads (${status.failedFiles} failed)`
+      : `Saved ${status.processedFiles} files directly to Downloads`;
+  callbacks.onUpdate({ ...status });
+
+  return {
+    status,
+    succeededItems: workingItems.filter((_, i) => succeededItemIndices.has(i)),
+  };
+}
+

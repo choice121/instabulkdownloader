@@ -87,10 +87,10 @@ export function SettingsView({
               </h2>
               <p className="text-[11px] text-[var(--text-muted)]">
                 {folderName
-                  ? `Saved folder: "${folderName}" · Downloads write directly here automatically.`
+                  ? `Linked subfolder: "${folderName}" · Downloads write directly inside it automatically.`
                   : fsSupported
-                    ? 'No folder locked yet — pick once and it stays remembered for every automatic download.'
-                    : 'This embedded browser falls back to Streaming ZIP automatically; open in Chrome/Edge standalone for direct disk writes.'}
+                    ? 'Auto-saves straight to your browser Downloads folder with zero prompts. Optionally choose a dedicated subfolder (e.g. Videos/Exports) — Chrome blocks root Downloads, Desktop & Documents.'
+                    : 'Auto-saves straight to your browser Downloads folder with zero prompts.'}
               </p>
             </div>
           </div>

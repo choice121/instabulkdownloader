@@ -45,7 +45,7 @@ export function StudioSidebar({
       <div className="flex h-full flex-col justify-between gap-6 p-4">
         <div className="space-y-6">
           {/* Local Output Folder */}
-          <div className="space-y-2">
+          <div className="space-y-1.5">
             <div className="flex items-center justify-between text-xs font-semibold text-[var(--text-primary)]">
               <span className="flex items-center gap-1.5">
                 <FolderOpen className="h-3.5 w-3.5 text-[var(--text-muted)]" />
@@ -58,10 +58,15 @@ export function StudioSidebar({
               className="flex w-full items-center justify-between rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 text-left text-xs transition hover:border-[var(--accent)]"
             >
               <span className="truncate font-medium text-[var(--text-primary)]">
-                {folderName ? folderName : 'Choose local folder…'}
+                {folderName ? folderName : 'Browser Downloads (Default)'}
               </span>
               <HardDrive className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
             </button>
+            <p className="text-[10px] leading-snug text-[var(--text-muted)]">
+              {folderName
+                ? 'Custom folder linked — files write directly inside it.'
+                : 'Auto-saves to Downloads. Optionally click above to link a subfolder (e.g. Videos/Exports).'}
+            </p>
           </div>
 
           {/* Pinned Creators */}

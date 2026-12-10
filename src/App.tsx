@@ -25,6 +25,7 @@ import {
   isDirectoryPickerBlockedError,
   isFileSystemAccessSupported,
   pickLocalDirectory,
+  runDirectBrowserDownloads,
   runDirectFolderSave,
   writeBlobOrResponseToFolder,
   type FileSystemDirectoryHandleLike,
@@ -648,10 +649,16 @@ export default function App() {
       addToast(`Save folder set to "${handle.name}"`, 'success');
       return true;
     } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') return false;
+      if (err instanceof Error && err.name === 'AbortError') {
+        addToast(
+          'Folder not linked — Chrome blocks top-level Downloads, Desktop, or Documents. Pick/create a subfolder (e.g. Videos/Exports), or just click Auto-Save to save directly to Downloads.',
+          'info'
+        );
+        return false;
+      }
       if (isDirectoryPickerBlockedError(err)) {
         addToast(
-          'Embedded preview blocks local folder access — downloads auto-save as Streaming ZIP unless opened in a standalone tab.',
+          'Folder picker blocked here — downloads will save automatically to your browser Downloads folder or as Streaming ZIP.',
           'info'
         );
         return false;
@@ -772,69 +779,68 @@ export default function App() {
       }
 
       setExportDrawerOpen(false);
-      let effectiveOptions = options;
+      const effectiveOptions = options;
 
       if (effectiveOptions.destination === 'folder') {
-        if (!isFileSystemAccessSupported()) {
-          effectiveOptions = { ...effectiveOptions, destination: 'zip' };
-          addToast('Direct folder saving requires Chrome/Edge — auto-saving as Streaming ZIP.', 'info');
-        } else {
-          let activeHandle = dirHandle;
-          if (activeHandle) {
-            const granted = await ensureDirectoryPermission(activeHandle, true);
-            if (!granted) {
-              activeHandle = null;
-            }
+        let activeHandle: FileSystemDirectoryHandleLike | null = null;
+        if (dirHandle && isFileSystemAccessSupported()) {
+          const granted = await ensureDirectoryPermission(dirHandle, true);
+          if (granted) {
+            activeHandle = dirHandle;
           }
-          if (!activeHandle) {
-            try {
-              activeHandle = await pickLocalDirectory();
-              setDirHandle(activeHandle);
-              void saveDirectoryHandle(activeHandle);
-            } catch (err) {
-              if (err instanceof Error && err.name === 'AbortError') return;
-              if (isDirectoryPickerBlockedError(err)) {
-                effectiveOptions = { ...effectiveOptions, destination: 'zip' };
-                addToast(
-                  'Embedded preview blocks folder picker — auto-saving as Streaming ZIP instead. Open the Dev URL in a standalone tab for direct folder saving.',
-                  'info'
-                );
-              } else {
-                addToast(err instanceof Error ? err.message : 'Folder access denied.', 'error');
-                return;
-              }
-            }
-          }
+        }
 
-          if (effectiveOptions.destination === 'folder' && activeHandle) {
-            const jobId = `folder_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-            const controller = new AbortController();
-            folderAbortMapRef.current.set(jobId, controller);
-            jobItemsRef.current.set(jobId, targetItems);
-            jobOptionsRef.current.set(jobId, effectiveOptions);
+        const jobId = `folder_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const controller = new AbortController();
+        folderAbortMapRef.current.set(jobId, controller);
+        jobItemsRef.current.set(jobId, targetItems);
+        jobOptionsRef.current.set(jobId, effectiveOptions);
 
-            const seedJob: DownloadJobStatus = {
-              jobId,
-              status: 'processing',
-              destination: 'folder',
-              totalItems: targetItems.length,
-              processedItems: 0,
-              totalFiles: targetItems.length,
-              processedFiles: 0,
-              failedFiles: 0,
-              bytesDownloaded: 0,
-              speedBps: 0,
-              percent: 2,
-              currentLabel: 'Preparing automatic mastering & folder save…',
-              fileName: `${activeHandle.name}/${effectiveOptions.zipName}`,
-              createdAt: Date.now(),
-            };
+        const usingCustomFolder = Boolean(activeHandle);
+        const seedJob: DownloadJobStatus = {
+          jobId,
+          status: 'processing',
+          destination: 'folder',
+          totalItems: targetItems.length,
+          processedItems: 0,
+          totalFiles: targetItems.length,
+          processedFiles: 0,
+          failedFiles: 0,
+          bytesDownloaded: 0,
+          speedBps: 0,
+          percent: 2,
+          currentLabel: usingCustomFolder
+            ? `Preparing automatic save to "${activeHandle!.name}"…`
+            : 'Preparing automatic Downloads save…',
+          fileName: usingCustomFolder
+            ? `${activeHandle!.name}/${effectiveOptions.zipName}`
+            : `Downloads/${effectiveOptions.zipName}`,
+          createdAt: Date.now(),
+        };
 
-            setDownloadJobs((prev) => [seedJob, ...prev]);
-            setActiveView('queue');
+        setDownloadJobs((prev) => [seedJob, ...prev]);
+        setActiveView('queue');
 
-            try {
-              const result = await runDirectFolderSave(activeHandle, targetItems, effectiveOptions, {
+        if (!usingCustomFolder && targetItems.length > 1) {
+          addToast(
+            'Auto-saving mastered files straight to your Downloads folder (if Chrome prompts to allow multiple files, click Allow).',
+            'info'
+          );
+        }
+
+        try {
+          const result = activeHandle
+            ? await runDirectFolderSave(activeHandle, targetItems, effectiveOptions, {
+                jobId,
+                signal: controller.signal,
+                onUpdate: (updated) => {
+                  setDownloadJobs((prev) => prev.map((j) => (j.jobId === jobId ? updated : j)));
+                },
+                onItemsResolved: (resolvedMap) => {
+                  Object.entries(resolvedMap).forEach(([id, url]) => applyResolvedStreamUrl(id, url));
+                },
+              })
+            : await runDirectBrowserDownloads(targetItems, effectiveOptions, {
                 jobId,
                 signal: controller.signal,
                 onUpdate: (updated) => {
@@ -845,32 +851,30 @@ export default function App() {
                 },
               });
 
-              if (result.succeededItems.length > 0 && !effectiveOptions.metadataOnly) {
-                const nextRecs = await recordDownloadedItems(
-                  result.succeededItems,
-                  'folder',
-                  effectiveOptions.slideSelections
-                );
-                setDownloaded(nextRecs);
-              }
-
-              if (result.status.status === 'ready') {
-                addToast(result.status.currentLabel, result.status.failedFiles > 0 ? 'info' : 'success');
-              }
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : 'Direct folder save failed.';
-              setDownloadJobs((prev) =>
-                prev.map((j) =>
-                  j.jobId === jobId ? { ...j, status: 'error', error: msg, currentLabel: 'Failed' } : j
-                )
-              );
-              addToast(msg, 'error');
-            } finally {
-              folderAbortMapRef.current.delete(jobId);
-            }
-            return;
+          if (result.succeededItems.length > 0 && !effectiveOptions.metadataOnly) {
+            const nextRecs = await recordDownloadedItems(
+              result.succeededItems,
+              'folder',
+              effectiveOptions.slideSelections
+            );
+            setDownloaded(nextRecs);
           }
+
+          if (result.status.status === 'ready') {
+            addToast(result.status.currentLabel, result.status.failedFiles > 0 ? 'info' : 'success');
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Direct save failed.';
+          setDownloadJobs((prev) =>
+            prev.map((j) =>
+              j.jobId === jobId ? { ...j, status: 'error', error: msg, currentLabel: 'Failed' } : j
+            )
+          );
+          addToast(msg, 'error');
+        } finally {
+          folderAbortMapRef.current.delete(jobId);
         }
+        return;
       }
 
       // Server Streaming ZIP or Metadata Export
@@ -951,32 +955,16 @@ export default function App() {
         mediaResponse = masterRes;
       }
 
-      if (settings.defaultDestination === 'folder' && isFileSystemAccessSupported()) {
-        let activeHandle = dirHandle;
-        if (activeHandle) {
-          const granted = await ensureDirectoryPermission(activeHandle, true);
-          if (!granted) activeHandle = null;
-        }
-        if (!activeHandle) {
-          try {
-            activeHandle = await pickLocalDirectory();
-            setDirHandle(activeHandle);
-            void saveDirectoryHandle(activeHandle);
-          } catch (err) {
-            if (err instanceof Error && err.name === 'AbortError') return;
-            if (!isDirectoryPickerBlockedError(err)) {
-              throw err;
-            }
-          }
-        }
-        if (activeHandle) {
+      if (settings.defaultDestination === 'folder' && dirHandle && isFileSystemAccessSupported()) {
+        const granted = await ensureDirectoryPermission(dirHandle, true);
+        if (granted) {
           const resToWrite = mediaResponse ?? (await fetch(proxyMediaUrl(finalUrl)));
           if (!resToWrite.ok) throw new Error(`Download failed (${resToWrite.status})`);
           const subfolder = cleanHandlePreview(profile?.username || item.ownerUsername || item.channelName || query || platform || 'media');
-          await writeBlobOrResponseToFolder(activeHandle, subfolder || null, filename, resToWrite);
+          await writeBlobOrResponseToFolder(dirHandle, subfolder || null, filename, resToWrite);
           const nextRecs = await recordDownloadedItems([item], 'folder');
           setDownloaded(nextRecs);
-          addToast(`Saved ${filename} to "${activeHandle.name}/${subfolder || ''}"`, 'success');
+          addToast(`Saved ${filename} to "${dirHandle.name}/${subfolder || ''}"`, 'success');
           return;
         }
       }
@@ -990,7 +978,7 @@ export default function App() {
         document.body.appendChild(a);
         a.click();
         a.remove();
-        URL.revokeObjectURL(blobUrl);
+        window.setTimeout(() => URL.revokeObjectURL(blobUrl), 15_000);
       } else {
         const a = document.createElement('a');
         a.href = proxyDownloadUrl(finalUrl, filename);
@@ -1002,7 +990,7 @@ export default function App() {
 
       const nextRecs = await recordDownloadedItems([item], 'single');
       setDownloaded(nextRecs);
-      addToast(`Downloaded ${filename}`, 'success');
+      addToast(`Saved ${filename} to Downloads`, 'success');
     },
     [addToast, dirHandle, platform, profile?.username, query, settings.defaultDestination, settings.mastering]
   );

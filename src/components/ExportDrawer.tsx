@@ -211,8 +211,8 @@ export function ExportDrawer({
             <p className="text-[11px] text-[var(--text-muted)]">
               {destination === 'folder'
                 ? folderName
-                  ? `Direct to local folder: ${folderName}/${zipName || 'archive'} · Media files only · Skip duplicates`
-                  : 'Direct to local folder (prompts on first save, or falls back to ZIP inside embedded previews) · Media files only · Skip duplicates'
+                  ? `Linked subfolder: ${folderName}/${zipName || 'archive'} · Media files only · Skip duplicates`
+                  : 'Saves directly to your browser Downloads folder (or pick a subfolder like Videos/Exports) · Media files only · Skip duplicates'
                 : destination === 'metadata'
                   ? 'Metadata CSV + JSON export only'
                   : 'Streaming ZIP bundle · Media files only · Skip duplicates'}

@@ -10,11 +10,15 @@ import type {
 } from '../types/instagram';
 
 const DB_NAME = 'mba_studio_db';
-const DB_VERSION = 1;
-const SETTINGS_STORAGE_KEY = 'mba-studio-settings-v1';
+const DB_VERSION = 2;
+const SETTINGS_STORAGE_KEY = 'mba-studio-settings-v2';
+
+export const DEFAULT_BRAND_TEXT = 'choice properties';
+export const DEFAULT_CTA_LINE_1 = 'Text the number in our bio for more properties';
+export const DEFAULT_CTA_LINE_2 = 'No TikTok DMs';
 
 export const DEFAULT_MASTERING_OPTIONS: MasteringOptions = {
-  profile: 'passthrough',
+  profile: 'remix',
   aspectRatio: 'original',
   framingMode: 'blur-pad',
   colorGrade: 'none',
@@ -25,12 +29,12 @@ export const DEFAULT_MASTERING_OPTIONS: MasteringOptions = {
   burnSubtitles: false,
   overlayText: '',
   crf: 18,
-  brandWatermarkEnabled: false,
-  brandWatermarkText: 'choice properties',
+  brandWatermarkEnabled: true,
+  brandWatermarkText: DEFAULT_BRAND_TEXT,
   brandWatermarkOpacity: 0.14,
-  ctaEnabled: false,
-  ctaLine1: 'Text the number in our bio for more properties',
-  ctaLine2: 'No TikTok DMs',
+  ctaEnabled: true,
+  ctaLine1: DEFAULT_CTA_LINE_1,
+  ctaLine2: DEFAULT_CTA_LINE_2,
   ctaPosition: 'auto',
   ctaStyle: 'auto',
   ctaDelaySec: 1.2,
@@ -40,17 +44,17 @@ export const DEFAULT_MASTERING_OPTIONS: MasteringOptions = {
 export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
   prefetchMedia: false,
   includeSubtitlesOnBrowse: false,
-  defaultDestination: 'zip',
+  defaultDestination: 'folder',
   pathTemplate: DEFAULT_PATH_TEMPLATE,
   organizeFolders: true,
   ytFormat: 'mp4',
   ytQuality: '1080p',
   tiktokAudioOnly: false,
   includeSounds: false,
-  includeThumbnails: true,
+  includeThumbnails: false,
   includeSubtitles: false,
-  includeCaptions: true,
-  includeMetadata: true,
+  includeCaptions: false,
+  includeMetadata: false,
   includeCsv: false,
   skipDuplicates: true,
   concurrency: 4,
@@ -104,6 +108,9 @@ function openStudioDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains('downloaded')) {
         db.createObjectStore('downloaded', { keyPath: 'key' });
+      }
+      if (!db.objectStoreNames.contains('handles')) {
+        db.createObjectStore('handles', { keyPath: 'id' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -286,3 +293,32 @@ export async function importStudioBackup(jsonText: string): Promise<{
   const fresh = await loadStudioData();
   return { ...fresh, settings: parsed.settings ? { ...DEFAULT_STUDIO_SETTINGS, ...parsed.settings } : undefined };
 }
+
+const SAVE_FOLDER_HANDLE_KEY = 'default_save_folder';
+
+export async function saveDirectoryHandle(handle: unknown): Promise<void> {
+  if (!handle) return;
+  await putManyToStore('handles', [{ id: SAVE_FOLDER_HANDLE_KEY, handle, savedAt: Date.now() }]);
+}
+
+export async function loadDirectoryHandle<T>(): Promise<T | null> {
+  try {
+    const db = await openStudioDb();
+    return await new Promise<T | null>((resolve) => {
+      const tx = db.transaction('handles', 'readonly');
+      const req = tx.objectStore('handles').get(SAVE_FOLDER_HANDLE_KEY);
+      req.onsuccess = () => {
+        const rec = req.result as { handle?: T } | undefined;
+        resolve(rec?.handle ?? null);
+      };
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function clearDirectoryHandle(): Promise<void> {
+  await deleteFromStore('handles', SAVE_FOLDER_HANDLE_KEY);
+}
+

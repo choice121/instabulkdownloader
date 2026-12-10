@@ -1,4 +1,4 @@
-import { Download, SlidersHorizontal, X } from 'lucide-react';
+import { Download, Type, X } from 'lucide-react';
 import type { ExportDestination } from '../types/instagram';
 
 interface BatchDockProps {
@@ -63,8 +63,8 @@ export function BatchDock({
             onClick={onOpenDrawer}
             className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
           >
-            <SlidersHorizontal className="h-3.5 w-3.5" />
-            <span>Options</span>
+            <Type className="h-3.5 w-3.5" />
+            <span>Edit Text</span>
           </button>
 
           <button
@@ -75,10 +75,10 @@ export function BatchDock({
             <Download className="h-3.5 w-3.5" />
             <span>
               {destination === 'folder'
-                ? 'Save to Folder'
+                ? 'Auto-Save'
                 : destination === 'metadata'
                   ? 'Export CSV/JSON'
-                  : 'Download ZIP'}
+                  : 'Auto-Save ZIP'}
             </span>
           </button>
         </div>

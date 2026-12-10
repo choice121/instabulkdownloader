@@ -24,6 +24,7 @@ interface InspectorModalProps {
   onSlideSelectionsChange: (itemId: string, indices: number[] | undefined) => void;
   onResolvedStream: (itemId: string, downloadUrl: string) => void;
   onMarkDownloaded: (item: InstagramMediaItem) => void;
+  onSaveMediaFile: (item: InstagramMediaItem, url: string, filename: string, ext: string) => Promise<void>;
   onCopyText: (text: string, label: string) => void;
   onToast: (text: string, tone?: 'info' | 'success' | 'error') => void;
 }
@@ -37,6 +38,7 @@ export function InspectorModal({
   onSlideSelectionsChange,
   onResolvedStream,
   onMarkDownloaded,
+  onSaveMediaFile,
   onCopyText,
   onToast,
 }: InspectorModalProps) {
@@ -140,7 +142,14 @@ export function InspectorModal({
     if (isMultiSlide && activeSlide) {
       const ext = activeSlide.isVideo ? 'mp4' : 'jpg';
       const src = activeSlide.isVideo && activeSlide.videoUrl ? activeSlide.videoUrl : activeSlide.displayUrl;
-      if (src) triggerBrowserSave(src, `${item.shortcode}_slide_${slideIdx + 1}.${ext}`);
+      if (src) {
+        setResolving(true);
+        try {
+          await onSaveMediaFile(item, src, `${item.shortcode}_slide_${slideIdx + 1}.${ext}`, ext);
+        } finally {
+          setResolving(false);
+        }
+      }
       return;
     }
 
@@ -153,9 +162,19 @@ export function InspectorModal({
 
     if (url) {
       const ext = item.platform === 'youtube' ? ytFormat : item.type === 'video' || item.type === 'short' ? 'mp4' : 'jpg';
-      triggerBrowserSave(url, `${item.shortcode}.${ext}`);
+      setResolving(true);
+      try {
+        await onSaveMediaFile(item, url, `${item.shortcode}.${ext}`, ext);
+      } finally {
+        setResolving(false);
+      }
     } else if (item.displayUrl) {
-      triggerBrowserSave(item.displayUrl, `${item.shortcode}.jpg`);
+      setResolving(true);
+      try {
+        await onSaveMediaFile(item, item.displayUrl, `${item.shortcode}.jpg`, 'jpg');
+      } finally {
+        setResolving(false);
+      }
     }
   };
 

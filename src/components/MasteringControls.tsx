@@ -1,4 +1,10 @@
-import { Sparkles } from 'lucide-react';
+import { ChevronDown, ChevronUp, RotateCcw, Sparkles } from 'lucide-react';
+import { useState } from 'react';
+import {
+  DEFAULT_BRAND_TEXT,
+  DEFAULT_CTA_LINE_1,
+  DEFAULT_CTA_LINE_2,
+} from '../lib/storage';
 import type {
   CtaPosition,
   CtaStyle,
@@ -24,93 +30,145 @@ const PROFILES: Array<{ id: MasteringProfile; title: string; subtitle: string }>
 ];
 
 export function MasteringControls({ value, onChange, compact = false }: MasteringControlsProps) {
-  const patch = (partial: Partial<MasteringOptions>) => onChange({ ...value, ...partial });
+  const [showTechnical, setShowTechnical] = useState(false);
 
+  const patch = (partial: Partial<MasteringOptions>) => onChange({ ...value, ...partial });
   const watermarkOpacityPct = Math.round((value.brandWatermarkOpacity ?? 0.14) * 100);
 
-  const applyChoicePropertiesPreset = () => {
-    onChange({
-      ...value,
-      profile: 'remix',
-      normalizeLoudness: true,
+  const handleResetTexts = () => {
+    patch({
       brandWatermarkEnabled: true,
-      brandWatermarkText: value.brandWatermarkText?.trim() || 'choice properties',
-      brandWatermarkOpacity: value.brandWatermarkOpacity ?? 0.14,
+      brandWatermarkText: DEFAULT_BRAND_TEXT,
       ctaEnabled: true,
-      ctaLine1: value.ctaLine1?.trim() || 'Text the number in our bio for more properties',
-      ctaLine2: value.ctaLine2?.trim() || 'No TikTok DMs',
-      ctaPosition: 'auto',
-      ctaStyle: 'auto',
-      ctaDelaySec: 1.2,
-      autoVaryPerVideo: true,
+      ctaLine1: DEFAULT_CTA_LINE_1,
+      ctaLine2: DEFAULT_CTA_LINE_2,
     });
   };
 
   return (
-    <div className="space-y-3.5 rounded-xl border border-[var(--border-hairline)] p-3 text-xs">
+    <div className="space-y-3 rounded-xl border border-[var(--border-hairline)] p-3.5 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
-          <Sparkles className="h-3.5 w-3.5 accent-text" />
-          FFmpeg Mastering &amp; Branding Pipeline
-        </span>
+        <div>
+          <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
+            <Sparkles className="h-3.5 w-3.5 accent-text" />
+            Automatic Video Branding &amp; Uniqueness Text
+          </span>
+          <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+            Auto-runs on every download: metadata strip · micro-crop variation · {watermarkOpacityPct}% animated brand mark · safe-zone CTA after {value.ctaDelaySec ?? 1.2}s · -14 LUFS.
+          </p>
+        </div>
+
         <button
           type="button"
-          onClick={applyChoicePropertiesPreset}
-          className="rounded-md border border-[var(--accent)]/50 accent-soft-bg px-2.5 py-1 text-[11px] font-semibold accent-text transition hover:border-[var(--accent)]"
+          onClick={handleResetTexts}
+          className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
         >
-          Apply Brand + Unique Remix Preset
+          <RotateCcw className="h-3 w-3" />
+          Reset Default Texts
         </button>
       </div>
 
-      <div className={`grid gap-2 ${compact ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-2'}`}>
-        {PROFILES.map((p) => (
-          <button
-            key={p.id}
-            type="button"
-            onClick={() => patch({ profile: p.id })}
-            className={`rounded-lg border px-2.5 py-2 text-left transition ${
-              value.profile === p.id
-                ? 'border-[var(--accent)] accent-soft-bg'
-                : 'border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)]'
-            }`}
-          >
-            <p className="font-semibold text-[var(--text-primary)]">{p.title}</p>
-            <p className="text-[10px] text-[var(--text-muted)]">{p.subtitle}</p>
-          </button>
-        ))}
-      </div>
+      {/* Primary Editable Fields: Text Content Only */}
+      <div className="space-y-2.5 pt-1">
+        <label className="block space-y-1">
+          <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+            Animated Subtle Brand Watermark ({watermarkOpacityPct}% fade in/out)
+          </span>
+          <input
+            type="text"
+            maxLength={60}
+            value={value.brandWatermarkText ?? DEFAULT_BRAND_TEXT}
+            onChange={(e) => patch({ brandWatermarkText: e.target.value, brandWatermarkEnabled: e.target.value.trim().length > 0 })}
+            placeholder={DEFAULT_BRAND_TEXT}
+            className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+          />
+        </label>
 
-      {/* Brand Watermark, Safe-Zone CTA & Per-Video Variation */}
-      <div className="space-y-3 border-t border-[var(--border-hairline)] pt-3">
-        {/* Timed Subtle Brand Watermark */}
-        <div className="space-y-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 p-2.5">
-          <label className="flex cursor-pointer items-center justify-between gap-2 font-medium text-[var(--text-primary)]">
-            <span>Timed Subtle Brand Watermark (fades in/out)</span>
+        <div className="grid gap-2.5 sm:grid-cols-2">
+          <label className="block space-y-1">
+            <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+              Viewer CTA Main Line (after {value.ctaDelaySec ?? 1.2}s)
+            </span>
             <input
-              type="checkbox"
-              checked={Boolean(value.brandWatermarkEnabled)}
-              onChange={(e) => patch({ brandWatermarkEnabled: e.target.checked })}
-              className="accent-[var(--accent)]"
+              type="text"
+              maxLength={90}
+              value={value.ctaLine1 ?? DEFAULT_CTA_LINE_1}
+              onChange={(e) =>
+                patch({
+                  ctaLine1: e.target.value,
+                  ctaEnabled: e.target.value.trim().length > 0 || Boolean(value.ctaLine2?.trim()),
+                })
+              }
+              placeholder={DEFAULT_CTA_LINE_1}
+              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
             />
           </label>
 
-          {value.brandWatermarkEnabled && (
-            <div className="grid gap-2 pt-1 sm:grid-cols-2">
-              <label className="space-y-1">
-                <span className="text-[11px] text-[var(--text-secondary)]">Brand Text</span>
+          <label className="block space-y-1">
+            <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+              Viewer CTA Subtext Line
+            </span>
+            <input
+              type="text"
+              maxLength={60}
+              value={value.ctaLine2 ?? DEFAULT_CTA_LINE_2}
+              onChange={(e) =>
+                patch({
+                  ctaLine2: e.target.value,
+                  ctaEnabled: e.target.value.trim().length > 0 || Boolean(value.ctaLine1?.trim()),
+                })
+              }
+              placeholder={DEFAULT_CTA_LINE_2}
+              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+            />
+          </label>
+        </div>
+      </div>
+
+      {/* Optional Collapsed Technical Overrides */}
+      <div className="border-t border-[var(--border-hairline)] pt-2">
+        <button
+          type="button"
+          onClick={() => setShowTechnical((v) => !v)}
+          className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
+        >
+          {showTechnical ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+          <span>{showTechnical ? 'Hide automatic pipeline settings' : 'View automatic pipeline settings'}</span>
+        </button>
+
+        {showTechnical && (
+          <div className="mt-3 space-y-3 border-t border-[var(--border-hairline)] pt-3">
+            <div className={`grid gap-2 ${compact ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-2'}`}>
+              {PROFILES.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => patch({ profile: p.id })}
+                  className={`rounded-lg border px-2.5 py-2 text-left transition ${
+                    value.profile === p.id
+                      ? 'border-[var(--accent)] accent-soft-bg'
+                      : 'border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)]'
+                  }`}
+                >
+                  <p className="font-semibold text-[var(--text-primary)]">{p.title}</p>
+                  <p className="text-[10px] text-[var(--text-muted)]">{p.subtitle}</p>
+                </button>
+              ))}
+            </div>
+
+            <div className="grid gap-2 sm:grid-cols-2">
+              <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] px-2.5 py-2">
+                <span>Timed Brand Watermark</span>
                 <input
-                  type="text"
-                  maxLength={60}
-                  value={value.brandWatermarkText ?? 'choice properties'}
-                  onChange={(e) => patch({ brandWatermarkText: e.target.value })}
-                  placeholder="choice properties"
-                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                  type="checkbox"
+                  checked={Boolean(value.brandWatermarkEnabled)}
+                  onChange={(e) => patch({ brandWatermarkEnabled: e.target.checked })}
+                  className="accent-[var(--accent)]"
                 />
               </label>
-
-              <label className="space-y-1">
+              <label className="space-y-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5">
                 <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
-                  <span>Subtle Opacity</span>
+                  <span>Watermark Opacity</span>
                   <span className="font-mono font-semibold tabular-nums">{watermarkOpacityPct}%</span>
                 </div>
                 <input
@@ -124,247 +182,163 @@ export function MasteringControls({ value, onChange, compact = false }: Masterin
                 />
               </label>
             </div>
-          )}
-        </div>
 
-        {/* Safe-Zone Viewer CTA */}
-        <div className="space-y-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 p-2.5">
-          <label className="flex cursor-pointer items-center justify-between gap-2 font-medium text-[var(--text-primary)]">
-            <span>Viewer CTA Overlay (TikTok / Reels Safe Zone)</span>
-            <input
-              type="checkbox"
-              checked={Boolean(value.ctaEnabled)}
-              onChange={(e) => patch({ ctaEnabled: e.target.checked })}
-              className="accent-[var(--accent)]"
-            />
-          </label>
-
-          {value.ctaEnabled && (
-            <div className="space-y-2 pt-1">
-              <div className="grid gap-2 sm:grid-cols-2">
-                <label className="space-y-1">
-                  <span className="text-[11px] text-[var(--text-secondary)]">Main Line</span>
-                  <input
-                    type="text"
-                    maxLength={90}
-                    value={value.ctaLine1 ?? 'Text the number in our bio for more properties'}
-                    onChange={(e) => patch({ ctaLine1: e.target.value })}
-                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
-                  />
-                </label>
-                <label className="space-y-1">
-                  <span className="text-[11px] text-[var(--text-secondary)]">Second Line (Subtext)</span>
-                  <input
-                    type="text"
-                    maxLength={60}
-                    value={value.ctaLine2 ?? 'No TikTok DMs'}
-                    onChange={(e) => patch({ ctaLine2: e.target.value })}
-                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
-                  />
-                </label>
-              </div>
-
-              <div className="grid gap-2 sm:grid-cols-3">
-                <label className="space-y-1">
-                  <span className="text-[11px] text-[var(--text-secondary)]">Safe Position</span>
-                  <select
-                    value={value.ctaPosition || 'auto'}
-                    onChange={(e) => patch({ ctaPosition: e.target.value as CtaPosition })}
-                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
-                  >
-                    <option value="auto">Auto Rotate Top/Lower</option>
-                    <option value="top-safe">Top Safe Zone</option>
-                    <option value="lower-safe">Lower Safe Zone</option>
-                  </select>
-                </label>
-
-                <label className="space-y-1">
-                  <span className="text-[11px] text-[var(--text-secondary)]">Card Style</span>
-                  <select
-                    value={value.ctaStyle || 'auto'}
-                    onChange={(e) => patch({ ctaStyle: e.target.value as CtaStyle })}
-                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
-                  >
-                    <option value="auto">Auto Vary Styles</option>
-                    <option value="frosted-dark">Frosted Dark</option>
-                    <option value="crisp-light">Crisp White Card</option>
-                    <option value="midnight-accent">Midnight Accent</option>
-                    <option value="shadow-clean">Clean Shadow Text</option>
-                  </select>
-                </label>
-
-                <label className="space-y-1">
-                  <span className="text-[11px] text-[var(--text-secondary)]">Entrance Delay</span>
-                  <select
-                    value={value.ctaDelaySec ?? 1.2}
-                    onChange={(e) => patch({ ctaDelaySec: Number(e.target.value) })}
-                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
-                  >
-                    <option value={0}>Immediate (0s)</option>
-                    <option value={1.2}>After 1.2s Hook</option>
-                    <option value={2.5}>After 2.5s Hook</option>
-                  </select>
-                </label>
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* Auto-Vary Look Per Video */}
-        <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-[var(--border-hairline)] p-2.5">
-          <div>
-            <p className="font-semibold text-[var(--text-primary)]">Auto-Vary Look Per Video</p>
-            <p className="text-[11px] text-[var(--text-muted)]">
-              Rotates CTA card styles, safe zones, subtle 1–3% crop framing, lighting mood, watermark timing, and micro-pacing across clips.
-            </p>
-          </div>
-          <input
-            type="checkbox"
-            checked={value.autoVaryPerVideo !== false}
-            onChange={(e) => patch({ autoVaryPerVideo: e.target.checked })}
-            className="h-4 w-4 accent-[var(--accent)]"
-          />
-        </label>
-      </div>
-
-      {(value.profile === 'remaster' || value.profile === 'remix') && (
-        <div className="grid gap-2.5 border-t border-[var(--border-hairline)] pt-2.5 sm:grid-cols-2">
-          <label className="space-y-1">
-            <span className="text-[11px] font-medium text-[var(--text-secondary)]">Video Quality (CRF)</span>
-            <select
-              value={value.crf}
-              onChange={(e) => patch({ crf: Number(e.target.value) })}
-              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
-            >
-              <option value={16}>16 — Visually Lossless</option>
-              <option value={18}>18 — Broadcast Master</option>
-              <option value={21}>21 — Balanced HD</option>
-              <option value={23}>23 — Compact Size</option>
-            </select>
-          </label>
-
-          <label className="flex cursor-pointer items-center gap-2 self-end rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 text-[var(--text-secondary)]">
-            <input
-              type="checkbox"
-              checked={value.normalizeLoudness}
-              onChange={(e) => patch({ normalizeLoudness: e.target.checked })}
-              className="accent-[var(--accent)]"
-            />
-            <span>Loudness Normalize (-14 LUFS)</span>
-          </label>
-        </div>
-      )}
-
-      {value.profile === 'remix' && (
-        <div className="space-y-2.5 border-t border-[var(--border-hairline)] pt-2.5">
-          <div className="grid gap-2 sm:grid-cols-2">
-            <label className="space-y-1">
-              <span className="text-[11px] font-medium text-[var(--text-secondary)]">Aspect Ratio</span>
-              <select
-                value={value.aspectRatio}
-                onChange={(e) => patch({ aspectRatio: e.target.value as MasteringAspectRatio })}
-                className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
-              >
-                <option value="original">Keep Original</option>
-                <option value="9:16">9:16 Vertical (1080x1920)</option>
-                <option value="16:9">16:9 Widescreen (1920x1080)</option>
-                <option value="1:1">1:1 Square (1080x1080)</option>
-                <option value="4:5">4:5 Portrait (1080x1350)</option>
-              </select>
-            </label>
-
-            {value.aspectRatio !== 'original' && (
+            <div className="grid gap-2 sm:grid-cols-3">
               <label className="space-y-1">
-                <span className="text-[11px] font-medium text-[var(--text-secondary)]">Reframing Fit</span>
+                <span className="text-[11px] text-[var(--text-secondary)]">CTA Safe Zone</span>
                 <select
-                  value={value.framingMode}
-                  onChange={(e) => patch({ framingMode: e.target.value as MasteringFramingMode })}
-                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                  value={value.ctaPosition || 'auto'}
+                  onChange={(e) => patch({ ctaPosition: e.target.value as CtaPosition })}
+                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
                 >
-                  <option value="blur-pad">Blurred Ambient Backdrop</option>
-                  <option value="crop">Smart Center Crop</option>
+                  <option value="auto">Auto Rotate Top/Lower</option>
+                  <option value="top-safe">Top Safe Zone</option>
+                  <option value="lower-safe">Lower Safe Zone</option>
                 </select>
               </label>
-            )}
+              <label className="space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">CTA Card Style</span>
+                <select
+                  value={value.ctaStyle || 'auto'}
+                  onChange={(e) => patch({ ctaStyle: e.target.value as CtaStyle })}
+                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
+                >
+                  <option value="auto">Auto Vary Styles</option>
+                  <option value="frosted-dark">Frosted Dark</option>
+                  <option value="crisp-light">Crisp White Card</option>
+                  <option value="midnight-accent">Midnight Accent</option>
+                  <option value="shadow-clean">Clean Shadow Text</option>
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">CTA Delay</span>
+                <select
+                  value={value.ctaDelaySec ?? 1.2}
+                  onChange={(e) => patch({ ctaDelaySec: Number(e.target.value) })}
+                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
+                >
+                  <option value={0}>Immediate (0s)</option>
+                  <option value={1.2}>After 1.2s</option>
+                  <option value={2.5}>After 2.5s</option>
+                </select>
+              </label>
+            </div>
 
-            <label className="space-y-1">
-              <span className="text-[11px] font-medium text-[var(--text-secondary)]">Color Look</span>
-              <select
-                value={value.colorGrade}
-                onChange={(e) => patch({ colorGrade: e.target.value as MasteringColorGrade })}
-                className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
-              >
-                <option value="none">{value.autoVaryPerVideo !== false ? 'Auto Vary Color Look' : 'Original Color'}</option>
-                <option value="vivid">Vivid &amp; Crisp</option>
-                <option value="warm">Warm Film</option>
-                <option value="cool">Cool Studio</option>
-                <option value="noir">Noir B&amp;W</option>
-              </select>
-            </label>
+            <div className="grid gap-2 sm:grid-cols-2">
+              <label className="space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">Aspect Ratio</span>
+                <select
+                  value={value.aspectRatio}
+                  onChange={(e) => patch({ aspectRatio: e.target.value as MasteringAspectRatio })}
+                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                >
+                  <option value="original">Keep Original + Micro-Crop</option>
+                  <option value="9:16">9:16 Vertical (1080x1920)</option>
+                  <option value="16:9">16:9 Widescreen (1920x1080)</option>
+                  <option value="1:1">1:1 Square (1080x1080)</option>
+                  <option value="4:5">4:5 Portrait (1080x1350)</option>
+                </select>
+              </label>
 
-            <label className="space-y-1">
-              <span className="text-[11px] font-medium text-[var(--text-secondary)]">Audio Track</span>
-              <select
-                value={value.audioMode}
-                onChange={(e) => patch({ audioMode: e.target.value as MasteringAudioMode })}
-                className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
-              >
-                <option value="original">Keep Original Audio</option>
-                <option value="mute">Mute / Strip Audio</option>
-                <option value="tempo-up">Tempo +5% (Pitch-Locked)</option>
-                <option value="tempo-down">Tempo -5% (Pitch-Locked)</option>
-              </select>
-            </label>
+              {value.aspectRatio !== 'original' && (
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--text-secondary)]">Reframing Fit</span>
+                  <select
+                    value={value.framingMode}
+                    onChange={(e) => patch({ framingMode: e.target.value as MasteringFramingMode })}
+                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                  >
+                    <option value="blur-pad">Blurred Ambient Backdrop</option>
+                    <option value="crop">Smart Center Crop</option>
+                  </select>
+                </label>
+              )}
 
-            <label className="space-y-1">
-              <span className="text-[11px] font-medium text-[var(--text-secondary)]">Trim Start &amp; End</span>
-              <select
-                value={value.trimEdgesSec}
-                onChange={(e) => patch({ trimEdgesSec: Number(e.target.value) })}
-                className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
-              >
-                <option value={0}>{value.autoVaryPerVideo !== false ? 'Auto Micro-Trim (0–0.5s)' : 'No Edge Trim'}</option>
-                <option value={0.5}>Trim 0.5s Edges</option>
-                <option value={1}>Trim 1.0s Edges</option>
-                <option value={2}>Trim 2.0s Edges</option>
-              </select>
-            </label>
+              <label className="space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">Color Look</span>
+                <select
+                  value={value.colorGrade}
+                  onChange={(e) => patch({ colorGrade: e.target.value as MasteringColorGrade })}
+                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                >
+                  <option value="none">Auto Vary Color Look</option>
+                  <option value="vivid">Vivid &amp; Crisp</option>
+                  <option value="warm">Warm Film</option>
+                  <option value="cool">Cool Studio</option>
+                  <option value="noir">Noir B&amp;W</option>
+                </select>
+              </label>
 
-            <label className="space-y-1">
-              <span className="text-[11px] font-medium text-[var(--text-secondary)]">Static Corner Label</span>
-              <input
-                type="text"
-                maxLength={60}
-                value={value.overlayText}
-                onChange={(e) => patch({ overlayText: e.target.value })}
-                placeholder="Optional corner label…"
-                className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
-              />
-            </label>
+              <label className="space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">Audio Track</span>
+                <select
+                  value={value.audioMode}
+                  onChange={(e) => patch({ audioMode: e.target.value as MasteringAudioMode })}
+                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                >
+                  <option value="original">Auto Micro-Tempo (-1.5% to +2%)</option>
+                  <option value="mute">Mute Audio</option>
+                  <option value="tempo-up">Tempo +5%</option>
+                  <option value="tempo-down">Tempo -5%</option>
+                </select>
+              </label>
+
+              <label className="space-y-1">
+                <span className="text-[11px] text-[var(--text-secondary)]">Video Quality (CRF)</span>
+                <select
+                  value={value.crf}
+                  onChange={(e) => patch({ crf: Number(e.target.value) })}
+                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                >
+                  <option value={16}>16 — Visually Lossless</option>
+                  <option value={18}>18 — Broadcast Master</option>
+                  <option value={21}>21 — Balanced HD</option>
+                  <option value={23}>23 — Compact Size</option>
+                </select>
+              </label>
+            </div>
+
+            <div className="flex flex-wrap gap-3">
+              <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={value.autoVaryPerVideo !== false}
+                  onChange={(e) => patch({ autoVaryPerVideo: e.target.checked })}
+                  className="accent-[var(--accent)]"
+                />
+                <span>Auto-vary look per video</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={value.normalizeLoudness}
+                  onChange={(e) => patch({ normalizeLoudness: e.target.checked })}
+                  className="accent-[var(--accent)]"
+                />
+                <span>-14 LUFS loudness</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={value.stabilize}
+                  onChange={(e) => patch({ stabilize: e.target.checked })}
+                  className="accent-[var(--accent)]"
+                />
+                <span>Stabilization</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={value.burnSubtitles}
+                  onChange={(e) => patch({ burnSubtitles: e.target.checked })}
+                  className="accent-[var(--accent)]"
+                />
+                <span>Burn SRT captions</span>
+              </label>
+            </div>
           </div>
-
-          <div className="flex flex-wrap gap-3 pt-1">
-            <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
-              <input
-                type="checkbox"
-                checked={value.stabilize}
-                onChange={(e) => patch({ stabilize: e.target.checked })}
-                className="accent-[var(--accent)]"
-              />
-              <span>Camera stabilization</span>
-            </label>
-            <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
-              <input
-                type="checkbox"
-                checked={value.burnSubtitles}
-                onChange={(e) => patch({ burnSubtitles: e.target.checked })}
-                className="accent-[var(--accent)]"
-              />
-              <span>Burn in SRT captions when present</span>
-            </label>
-          </div>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 }

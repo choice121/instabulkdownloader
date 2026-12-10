@@ -21,10 +21,43 @@ export interface FileSystemDirectoryHandleLike {
   name: string;
   getDirectoryHandle: (name: string, options?: { create?: boolean }) => Promise<FileSystemDirectoryHandleLike>;
   getFileHandle: (name: string, options?: { create?: boolean }) => Promise<FileSystemFileHandleLike>;
+  queryPermission?: (desc?: { mode?: 'read' | 'readwrite' }) => Promise<'granted' | 'denied' | 'prompt'>;
+  requestPermission?: (desc?: { mode?: 'read' | 'readwrite' }) => Promise<'granted' | 'denied' | 'prompt'>;
 }
 
 export function isFileSystemAccessSupported(): boolean {
   return typeof window !== 'undefined' && typeof (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker === 'function';
+}
+
+export function isDirectoryPickerBlockedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = (err as { name?: string }).name || '';
+  const message = (err as { message?: string }).message || '';
+  return (
+    name === 'SecurityError' ||
+    name === 'NotAllowedError' ||
+    /cross origin|sub frames|user activation|Chromium browser/i.test(message)
+  );
+}
+
+export async function ensureDirectoryPermission(
+  handle: FileSystemDirectoryHandleLike,
+  requestIfPrompt = true
+): Promise<boolean> {
+  try {
+    if (typeof handle.queryPermission === 'function') {
+      const state = await handle.queryPermission({ mode: 'readwrite' });
+      if (state === 'granted') return true;
+      if (requestIfPrompt && typeof handle.requestPermission === 'function') {
+        const next = await handle.requestPermission({ mode: 'readwrite' });
+        return next === 'granted';
+      }
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function pickLocalDirectory(): Promise<FileSystemDirectoryHandleLike> {
@@ -32,9 +65,49 @@ export async function pickLocalDirectory(): Promise<FileSystemDirectoryHandleLik
     showDirectoryPicker?: (opts?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandleLike>;
   }).showDirectoryPicker;
   if (!picker) {
-    throw new Error('Direct folder saving requires a Chromium browser (Chrome, Edge, Brave, Arc). Use Streaming ZIP here.');
+    throw new Error('Direct folder saving requires a Chromium browser (Chrome, Edge, Brave, Arc).');
   }
   return picker({ mode: 'readwrite' });
+}
+
+export async function writeBlobOrResponseToFolder(
+  rootHandle: FileSystemDirectoryHandleLike,
+  subfolderName: string | null,
+  fileName: string,
+  responseOrBlob: Response | Blob
+): Promise<void> {
+  const targetDir = subfolderName
+    ? await rootHandle.getDirectoryHandle(sanitizePathSegment(subfolderName, rootHandle.name), { create: true })
+    : rootHandle;
+  const fileHandle = await targetDir.getFileHandle(fileName, { create: true });
+  const writable = await fileHandle.createWritable();
+  try {
+    if (responseOrBlob instanceof Blob) {
+      await writable.write(responseOrBlob);
+      await writable.close();
+      return;
+    }
+    if (responseOrBlob.body) {
+      const reader = responseOrBlob.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) await writable.write(value);
+      }
+      await writable.close();
+    } else {
+      const blob = await responseOrBlob.blob();
+      await writable.write(blob);
+      await writable.close();
+    }
+  } catch (err) {
+    try {
+      await writable.abort?.();
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
 }
 
 interface FolderFileTask {

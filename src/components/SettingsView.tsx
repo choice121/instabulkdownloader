@@ -1,4 +1,5 @@
-import { RefreshCw, RotateCcw, Server } from 'lucide-react';
+import { ChevronDown, ChevronUp, FolderOpen, HardDrive, RefreshCw, RotateCcw, Server, Trash2 } from 'lucide-react';
+import { useState } from 'react';
 import { MasteringControls } from './MasteringControls';
 import { ThemeControls } from './ThemeControls';
 import { PATH_TEMPLATE_PRESETS } from '../lib/templates';
@@ -19,6 +20,10 @@ interface SettingsViewProps {
   mode: ColorMode;
   onThemeChange: (t: ThemeId) => void;
   onModeToggle: () => void;
+  folderName: string | null;
+  fsSupported: boolean;
+  onPickFolder: () => Promise<boolean>;
+  onClearFolder: () => Promise<void>;
   systemStatus: SystemStatusResponse | null;
   poolBusy: boolean;
   onRefreshStatus: () => void;
@@ -33,22 +38,27 @@ export function SettingsView({
   mode,
   onThemeChange,
   onModeToggle,
+  folderName,
+  fsSupported,
+  onPickFolder,
+  onClearFolder,
   systemStatus,
   poolBusy,
   onRefreshStatus,
   onResetPool,
   onReloadPool,
 }: SettingsViewProps) {
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const tokens = systemStatus?.apify.tokens || [];
 
   return (
     <div className="space-y-6">
       <div>
         <h1 className="font-display text-lg font-bold text-[var(--text-primary)]">
-          Studio Preferences &amp; Apify Token Pool
+          Studio Defaults &amp; Apify Token Pool
         </h1>
         <p className="text-xs text-[var(--text-muted)]">
-          Configure appearance, bandwidth-saving extraction behavior, default export templates, and token rotation.
+          All downloads run automatically with zero manual setup. Customize overlay text, saved folder, or theme below.
         </p>
       </div>
 
@@ -66,177 +76,58 @@ export function SettingsView({
         />
       </section>
 
-      {/* Extraction & Bandwidth Controls */}
+      {/* Saved Local Output Folder */}
       <section className="surface-card space-y-3 rounded-xl p-4 text-xs">
-        <div>
-          <h2 className="font-display text-sm font-bold text-[var(--text-primary)]">
-            Extraction &amp; Bandwidth Mode
-          </h2>
-          <p className="text-[var(--text-muted)]">
-            Keep Metadata-First active to browse fast without burning credits or bandwidth on unused videos.
-          </p>
-        </div>
-
-        <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-[var(--border-hairline)] p-3">
-          <div>
-            <p className="font-semibold text-[var(--text-primary)]">Prefetch Media Streams During Search</p>
-            <p className="text-[11px] text-[var(--text-muted)]">
-              Off by default (recommended). Turn on only if you want TikTok video streams resolved upfront during search.
-            </p>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <FolderOpen className="h-4 w-4 accent-text" />
+            <div>
+              <h2 className="font-display text-sm font-bold text-[var(--text-primary)]">
+                Automatic Save Folder
+              </h2>
+              <p className="text-[11px] text-[var(--text-muted)]">
+                {folderName
+                  ? `Saved folder: "${folderName}" · Downloads write directly here automatically.`
+                  : fsSupported
+                    ? 'No folder locked yet — pick once and it stays remembered for every automatic download.'
+                    : 'This embedded browser falls back to Streaming ZIP automatically; open in Chrome/Edge standalone for direct disk writes.'}
+              </p>
+            </div>
           </div>
-          <input
-            type="checkbox"
-            checked={settings.prefetchMedia}
-            onChange={(e) => onChangeSettings({ ...settings, prefetchMedia: e.target.checked })}
-            className="h-4 w-4 accent-[var(--accent)]"
-          />
-        </label>
 
-        <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-[var(--border-hairline)] p-3">
-          <div>
-            <p className="font-semibold text-[var(--text-primary)]">Fetch YouTube Transcripts During Browse</p>
-            <p className="text-[11px] text-[var(--text-muted)]">
-              Downloads SRT subtitles immediately during channel/video lookup when enabled.
-            </p>
+          <div className="flex items-center gap-2">
+            {folderName && (
+              <button
+                type="button"
+                onClick={() => void onClearFolder()}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Forget
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={!fsSupported}
+              onClick={() => void onPickFolder()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-1.5 font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent)] disabled:opacity-50"
+            >
+              <HardDrive className="h-3.5 w-3.5" />
+              {folderName ? 'Change Folder' : 'Choose Folder'}
+            </button>
           </div>
-          <input
-            type="checkbox"
-            checked={settings.includeSubtitlesOnBrowse}
-            onChange={(e) => onChangeSettings({ ...settings, includeSubtitlesOnBrowse: e.target.checked })}
-            className="h-4 w-4 accent-[var(--accent)]"
-          />
-        </label>
-      </section>
-
-      {/* Default Export Preset */}
-      <section className="surface-card space-y-4 rounded-xl p-4 text-xs">
-        <div>
-          <h2 className="font-display text-sm font-bold text-[var(--text-primary)]">Default Export Preset</h2>
-          <p className="text-[var(--text-muted)]">
-            Used automatically when you trigger Quick Export or open the Export Drawer.
-          </p>
-        </div>
-
-        <div className="grid gap-3 sm:grid-cols-3">
-          <label className="space-y-1">
-            <span className="font-semibold text-[var(--text-secondary)]">Destination</span>
-            <select
-              value={settings.defaultDestination}
-              onChange={(e) =>
-                onChangeSettings({ ...settings, defaultDestination: e.target.value as ExportDestination })
-              }
-              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-2 text-xs text-[var(--text-primary)]"
-            >
-              <option value="zip">Streaming ZIP (Level 0)</option>
-              <option value="folder">Direct to Folder</option>
-              <option value="metadata">Metadata CSV / JSON</option>
-            </select>
-          </label>
-
-          <label className="space-y-1">
-            <span className="font-semibold text-[var(--text-secondary)]">YouTube Format</span>
-            <select
-              value={settings.ytFormat}
-              onChange={(e) => onChangeSettings({ ...settings, ytFormat: e.target.value as YouTubeFormat })}
-              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-2 text-xs text-[var(--text-primary)]"
-            >
-              <option value="mp4">MP4 Video</option>
-              <option value="webm">WebM Video</option>
-              <option value="mp3">MP3 Audio</option>
-              <option value="m4a">M4A Audio</option>
-            </select>
-          </label>
-
-          <label className="space-y-1">
-            <span className="font-semibold text-[var(--text-secondary)]">YouTube Quality</span>
-            <select
-              value={settings.ytQuality}
-              onChange={(e) => onChangeSettings({ ...settings, ytQuality: e.target.value as YouTubeQuality })}
-              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-2 text-xs text-[var(--text-primary)]"
-            >
-              <option value="2160p">2160p (4K)</option>
-              <option value="1440p">1440p (2K)</option>
-              <option value="1080p">1080p HD</option>
-              <option value="720p">720p HD</option>
-              <option value="480p">480p</option>
-              <option value="360p">360p</option>
-            </select>
-          </label>
-        </div>
-
-        <label className="block space-y-1">
-          <span className="font-semibold text-[var(--text-secondary)]">Default Path Template</span>
-          <select
-            value={
-              PATH_TEMPLATE_PRESETS.some((p) => p.template === settings.pathTemplate)
-                ? settings.pathTemplate
-                : '__custom__'
-            }
-            onChange={(e) => {
-              if (e.target.value !== '__custom__') {
-                onChangeSettings({ ...settings, pathTemplate: e.target.value });
-              }
-            }}
-            className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-2 text-xs text-[var(--text-primary)]"
-          >
-            {PATH_TEMPLATE_PRESETS.map((p) => (
-              <option key={p.id} value={p.template}>
-                {p.label} — {p.template}
-              </option>
-            ))}
-            <option value="__custom__">Custom: {settings.pathTemplate}</option>
-          </select>
-        </label>
-
-        <div className="grid gap-2 sm:grid-cols-2">
-          <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
-            <input
-              type="checkbox"
-              checked={settings.skipDuplicates}
-              onChange={(e) => onChangeSettings({ ...settings, skipDuplicates: e.target.checked })}
-              className="accent-[var(--accent)]"
-            />
-            <span>Skip already-archived items by default</span>
-          </label>
-          <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
-            <input
-              type="checkbox"
-              checked={settings.includeCaptions}
-              onChange={(e) => onChangeSettings({ ...settings, includeCaptions: e.target.checked })}
-              className="accent-[var(--accent)]"
-            />
-            <span>Include captions in metadata.json</span>
-          </label>
-          <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
-            <input
-              type="checkbox"
-              checked={settings.includeMetadata}
-              onChange={(e) => onChangeSettings({ ...settings, includeMetadata: e.target.checked })}
-              className="accent-[var(--accent)]"
-            />
-            <span>Include metrics in metadata.json</span>
-          </label>
-          <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
-            <input
-              type="checkbox"
-              checked={settings.includeCsv}
-              onChange={(e) => onChangeSettings({ ...settings, includeCsv: e.target.checked })}
-              className="accent-[var(--accent)]"
-            />
-            <span>Always include metadata.csv</span>
-          </label>
         </div>
       </section>
 
-      {/* Default Mastering & Creative Pipeline */}
+      {/* Default Overlay Texts & Automatic Mastering */}
       <section className="surface-card space-y-3 rounded-xl p-4 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="font-display text-sm font-bold text-[var(--text-primary)]">
-              Default Mastering &amp; Post-Processing
+              Default Overlay Texts
             </h2>
             <p className="text-[var(--text-muted)]">
-              Automatically sanitize container metadata, normalize loudness (-14 LUFS), reframe, grade, or burn captions on export.
+              Edit the brand watermark or viewer CTA lines anytime; everything else runs automatically on every download.
             </p>
           </div>
           {systemStatus?.ffmpeg && (
@@ -258,6 +149,167 @@ export function SettingsView({
           onChange={(mastering) => onChangeSettings({ ...settings, mastering })}
           compact
         />
+      </section>
+
+      {/* Collapsed Advanced Studio Overrides */}
+      <section className="surface-card rounded-xl p-4 text-xs">
+        <button
+          type="button"
+          onClick={() => setShowAdvanced((v) => !v)}
+          className="flex w-full items-center justify-between text-left"
+        >
+          <div>
+            <h2 className="font-display text-sm font-bold text-[var(--text-primary)]">
+              Advanced Extraction &amp; Archive Overrides
+            </h2>
+            <p className="text-[11px] text-[var(--text-muted)]">
+              Locked defaults: Direct to folder · Media files only · Skip duplicates · Metadata-First browse.
+            </p>
+          </div>
+          <span className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)]">
+            {showAdvanced ? (
+              <>
+                Hide <ChevronUp className="h-3.5 w-3.5" />
+              </>
+            ) : (
+              <>
+                Show <ChevronDown className="h-3.5 w-3.5" />
+              </>
+            )}
+          </span>
+        </button>
+
+        {showAdvanced && (
+          <div className="mt-4 space-y-4 border-t border-[var(--border-hairline)] pt-4">
+            <div className="grid gap-3 sm:grid-cols-3">
+              <label className="space-y-1">
+                <span className="font-semibold text-[var(--text-secondary)]">Destination</span>
+                <select
+                  value={settings.defaultDestination}
+                  onChange={(e) =>
+                    onChangeSettings({ ...settings, defaultDestination: e.target.value as ExportDestination })
+                  }
+                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-2 text-xs text-[var(--text-primary)]"
+                >
+                  <option value="folder">Direct to Folder</option>
+                  <option value="zip">Streaming ZIP (Level 0)</option>
+                  <option value="metadata">Metadata CSV / JSON</option>
+                </select>
+              </label>
+
+              <label className="space-y-1">
+                <span className="font-semibold text-[var(--text-secondary)]">YouTube Format</span>
+                <select
+                  value={settings.ytFormat}
+                  onChange={(e) => onChangeSettings({ ...settings, ytFormat: e.target.value as YouTubeFormat })}
+                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-2 text-xs text-[var(--text-primary)]"
+                >
+                  <option value="mp4">MP4 Video</option>
+                  <option value="webm">WebM Video</option>
+                  <option value="mp3">MP3 Audio</option>
+                  <option value="m4a">M4A Audio</option>
+                </select>
+              </label>
+
+              <label className="space-y-1">
+                <span className="font-semibold text-[var(--text-secondary)]">YouTube Quality</span>
+                <select
+                  value={settings.ytQuality}
+                  onChange={(e) => onChangeSettings({ ...settings, ytQuality: e.target.value as YouTubeQuality })}
+                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-2 text-xs text-[var(--text-primary)]"
+                >
+                  <option value="2160p">2160p (4K)</option>
+                  <option value="1440p">1440p (2K)</option>
+                  <option value="1080p">1080p HD</option>
+                  <option value="720p">720p HD</option>
+                  <option value="480p">480p</option>
+                  <option value="360p">360p</option>
+                </select>
+              </label>
+            </div>
+
+            <label className="block space-y-1">
+              <span className="font-semibold text-[var(--text-secondary)]">Default Path Template</span>
+              <select
+                value={
+                  PATH_TEMPLATE_PRESETS.some((p) => p.template === settings.pathTemplate)
+                    ? settings.pathTemplate
+                    : '__custom__'
+                }
+                onChange={(e) => {
+                  if (e.target.value !== '__custom__') {
+                    onChangeSettings({ ...settings, pathTemplate: e.target.value });
+                  }
+                }}
+                className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-2 text-xs text-[var(--text-primary)]"
+              >
+                {PATH_TEMPLATE_PRESETS.map((p) => (
+                  <option key={p.id} value={p.template}>
+                    {p.label} — {p.template}
+                  </option>
+                ))}
+                <option value="__custom__">Custom: {settings.pathTemplate}</option>
+              </select>
+            </label>
+
+            <div className="grid gap-2 sm:grid-cols-2">
+              <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={settings.skipDuplicates}
+                  onChange={(e) => onChangeSettings({ ...settings, skipDuplicates: e.target.checked })}
+                  className="accent-[var(--accent)]"
+                />
+                <span>Skip already-archived items</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={settings.prefetchMedia}
+                  onChange={(e) => onChangeSettings({ ...settings, prefetchMedia: e.target.checked })}
+                  className="accent-[var(--accent)]"
+                />
+                <span>Prefetch media streams during search</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={settings.includeCaptions}
+                  onChange={(e) => onChangeSettings({ ...settings, includeCaptions: e.target.checked })}
+                  className="accent-[var(--accent)]"
+                />
+                <span>Include captions in metadata.json</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={settings.includeMetadata}
+                  onChange={(e) => onChangeSettings({ ...settings, includeMetadata: e.target.checked })}
+                  className="accent-[var(--accent)]"
+                />
+                <span>Include metrics in metadata.json</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={settings.includeCsv}
+                  onChange={(e) => onChangeSettings({ ...settings, includeCsv: e.target.checked })}
+                  className="accent-[var(--accent)]"
+                />
+                <span>Include metadata.csv</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={settings.includeThumbnails}
+                  onChange={(e) => onChangeSettings({ ...settings, includeThumbnails: e.target.checked })}
+                  className="accent-[var(--accent)]"
+                />
+                <span>Save extra cover thumbnails</span>
+              </label>
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Apify Token Pool Console */}

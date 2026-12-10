@@ -8,7 +8,7 @@ interface TopBarProps {
   activeJobCount: number;
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
-  onOpenExport: () => void;
+  onAutoExport: () => void;
 }
 
 export function TopBar({
@@ -18,7 +18,7 @@ export function TopBar({
   activeJobCount,
   sidebarOpen,
   onToggleSidebar,
-  onOpenExport,
+  onAutoExport,
 }: TopBarProps) {
   const navItems: Array<{ id: StudioView; label: string }> = [
     { id: 'studio', label: 'Studio' },
@@ -72,11 +72,11 @@ export function TopBar({
         <div className="flex shrink-0 items-center gap-2">
           <button
             type="button"
-            onClick={selectedCount > 0 ? onOpenExport : () => onSelectView('queue')}
+            onClick={selectedCount > 0 ? onAutoExport : () => onSelectView('queue')}
             className="accent-btn inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-4 py-2 text-xs font-semibold"
           >
             <Download className="h-3.5 w-3.5" />
-            <span>{selectedCount > 0 ? `Export (${selectedCount})` : 'Open Queue'}</span>
+            <span>{selectedCount > 0 ? `Auto-Save (${selectedCount})` : 'Open Queue'}</span>
           </button>
         </div>
       </div>

@@ -21,21 +21,27 @@ import {
   proxyMediaUrl,
 } from './lib/format';
 import {
+  ensureDirectoryPermission,
+  isDirectoryPickerBlockedError,
   isFileSystemAccessSupported,
   pickLocalDirectory,
   runDirectFolderSave,
+  writeBlobOrResponseToFolder,
   type FileSystemDirectoryHandleLike,
 } from './lib/folderSaver';
 import {
+  clearDirectoryHandle,
   clearDownloadedHistory,
   deleteHistoryEntry,
   exportStudioBackup,
   getDownloadedKey,
   importStudioBackup,
+  loadDirectoryHandle,
   loadSettingsSync,
   loadStudioData,
   recordDownloadedItems,
   removeDownloadedRecord,
+  saveDirectoryHandle,
   saveSettingsSync,
   toggleBookmarkRecord,
   upsertHistoryEntry,
@@ -192,6 +198,14 @@ export default function App() {
       setHistory(data.history);
       setBookmarks(data.bookmarks);
       setDownloaded(data.downloaded);
+    });
+    void loadDirectoryHandle<FileSystemDirectoryHandleLike>().then(async (savedHandle) => {
+      if (!savedHandle) return;
+      // Verify handle is still usable without prompting on mount; permission prompt runs on user click if needed
+      const perm = await ensureDirectoryPermission(savedHandle, false);
+      if (perm || typeof savedHandle.requestPermission === 'function') {
+        setDirHandle(savedHandle);
+      }
     });
     void refreshSystemStatus();
   }, [refreshSystemStatus]);
@@ -630,13 +644,27 @@ export default function App() {
     try {
       const handle = await pickLocalDirectory();
       setDirHandle(handle);
+      await saveDirectoryHandle(handle);
       addToast(`Save folder set to "${handle.name}"`, 'success');
       return true;
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') return false;
+      if (isDirectoryPickerBlockedError(err)) {
+        addToast(
+          'Embedded preview blocks local folder access — downloads auto-save as Streaming ZIP unless opened in a standalone tab.',
+          'info'
+        );
+        return false;
+      }
       addToast(err instanceof Error ? err.message : 'Folder picker unavailable.', 'error');
       return false;
     }
+  }, [addToast]);
+
+  const handleClearFolder = useCallback(async () => {
+    await clearDirectoryHandle();
+    setDirHandle(null);
+    addToast('Cleared saved local folder.', 'info');
   }, [addToast]);
 
   // Subscribe to Server ZIP SSE
@@ -744,82 +772,105 @@ export default function App() {
       }
 
       setExportDrawerOpen(false);
+      let effectiveOptions = options;
 
-      if (options.destination === 'folder') {
-        let activeHandle = dirHandle;
-        if (!activeHandle) {
-          try {
-            activeHandle = await pickLocalDirectory();
-            setDirHandle(activeHandle);
-          } catch (err) {
-            if (err instanceof Error && err.name === 'AbortError') return;
-            addToast(err instanceof Error ? err.message : 'Folder access denied.', 'error');
+      if (effectiveOptions.destination === 'folder') {
+        if (!isFileSystemAccessSupported()) {
+          effectiveOptions = { ...effectiveOptions, destination: 'zip' };
+          addToast('Direct folder saving requires Chrome/Edge — auto-saving as Streaming ZIP.', 'info');
+        } else {
+          let activeHandle = dirHandle;
+          if (activeHandle) {
+            const granted = await ensureDirectoryPermission(activeHandle, true);
+            if (!granted) {
+              activeHandle = null;
+            }
+          }
+          if (!activeHandle) {
+            try {
+              activeHandle = await pickLocalDirectory();
+              setDirHandle(activeHandle);
+              void saveDirectoryHandle(activeHandle);
+            } catch (err) {
+              if (err instanceof Error && err.name === 'AbortError') return;
+              if (isDirectoryPickerBlockedError(err)) {
+                effectiveOptions = { ...effectiveOptions, destination: 'zip' };
+                addToast(
+                  'Embedded preview blocks folder picker — auto-saving as Streaming ZIP instead. Open the Dev URL in a standalone tab for direct folder saving.',
+                  'info'
+                );
+              } else {
+                addToast(err instanceof Error ? err.message : 'Folder access denied.', 'error');
+                return;
+              }
+            }
+          }
+
+          if (effectiveOptions.destination === 'folder' && activeHandle) {
+            const jobId = `folder_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+            const controller = new AbortController();
+            folderAbortMapRef.current.set(jobId, controller);
+            jobItemsRef.current.set(jobId, targetItems);
+            jobOptionsRef.current.set(jobId, effectiveOptions);
+
+            const seedJob: DownloadJobStatus = {
+              jobId,
+              status: 'processing',
+              destination: 'folder',
+              totalItems: targetItems.length,
+              processedItems: 0,
+              totalFiles: targetItems.length,
+              processedFiles: 0,
+              failedFiles: 0,
+              bytesDownloaded: 0,
+              speedBps: 0,
+              percent: 2,
+              currentLabel: 'Preparing automatic mastering & folder save…',
+              fileName: `${activeHandle.name}/${effectiveOptions.zipName}`,
+              createdAt: Date.now(),
+            };
+
+            setDownloadJobs((prev) => [seedJob, ...prev]);
+            setActiveView('queue');
+
+            try {
+              const result = await runDirectFolderSave(activeHandle, targetItems, effectiveOptions, {
+                jobId,
+                signal: controller.signal,
+                onUpdate: (updated) => {
+                  setDownloadJobs((prev) => prev.map((j) => (j.jobId === jobId ? updated : j)));
+                },
+                onItemsResolved: (resolvedMap) => {
+                  Object.entries(resolvedMap).forEach(([id, url]) => applyResolvedStreamUrl(id, url));
+                },
+              });
+
+              if (result.succeededItems.length > 0 && !effectiveOptions.metadataOnly) {
+                const nextRecs = await recordDownloadedItems(
+                  result.succeededItems,
+                  'folder',
+                  effectiveOptions.slideSelections
+                );
+                setDownloaded(nextRecs);
+              }
+
+              if (result.status.status === 'ready') {
+                addToast(result.status.currentLabel, result.status.failedFiles > 0 ? 'info' : 'success');
+              }
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : 'Direct folder save failed.';
+              setDownloadJobs((prev) =>
+                prev.map((j) =>
+                  j.jobId === jobId ? { ...j, status: 'error', error: msg, currentLabel: 'Failed' } : j
+                )
+              );
+              addToast(msg, 'error');
+            } finally {
+              folderAbortMapRef.current.delete(jobId);
+            }
             return;
           }
         }
-
-        const jobId = `folder_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-        const controller = new AbortController();
-        folderAbortMapRef.current.set(jobId, controller);
-        jobItemsRef.current.set(jobId, targetItems);
-        jobOptionsRef.current.set(jobId, options);
-
-        const seedJob: DownloadJobStatus = {
-          jobId,
-          status: 'processing',
-          destination: 'folder',
-          totalItems: targetItems.length,
-          processedItems: 0,
-          totalFiles: targetItems.length,
-          processedFiles: 0,
-          failedFiles: 0,
-          bytesDownloaded: 0,
-          speedBps: 0,
-          percent: 2,
-          currentLabel: 'Preparing folder save…',
-          fileName: `${activeHandle.name}/${options.zipName}`,
-          createdAt: Date.now(),
-        };
-
-        setDownloadJobs((prev) => [seedJob, ...prev]);
-        setActiveView('queue');
-
-        try {
-          const result = await runDirectFolderSave(activeHandle, targetItems, options, {
-            jobId,
-            signal: controller.signal,
-            onUpdate: (updated) => {
-              setDownloadJobs((prev) => prev.map((j) => (j.jobId === jobId ? updated : j)));
-            },
-            onItemsResolved: (resolvedMap) => {
-              Object.entries(resolvedMap).forEach(([id, url]) => applyResolvedStreamUrl(id, url));
-            },
-          });
-
-          if (result.succeededItems.length > 0 && !options.metadataOnly) {
-            const nextRecs = await recordDownloadedItems(
-              result.succeededItems,
-              'folder',
-              options.slideSelections
-            );
-            setDownloaded(nextRecs);
-          }
-
-          if (result.status.status === 'ready') {
-            addToast(result.status.currentLabel, result.status.failedFiles > 0 ? 'info' : 'success');
-          }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Direct folder save failed.';
-          setDownloadJobs((prev) =>
-            prev.map((j) =>
-              j.jobId === jobId ? { ...j, status: 'error', error: msg, currentLabel: 'Failed' } : j
-            )
-          );
-          addToast(msg, 'error');
-        } finally {
-          folderAbortMapRef.current.delete(jobId);
-        }
-        return;
       }
 
       // Server Streaming ZIP or Metadata Export
@@ -827,7 +878,7 @@ export default function App() {
         const res = await fetch('/api/v1/download/start', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ items: targetItems, options }),
+          body: JSON.stringify({ items: targetItems, options: effectiveOptions }),
         });
         const job = (await res.json()) as DownloadJobStatus & { error?: string };
         if (!res.ok) {
@@ -835,10 +886,10 @@ export default function App() {
         }
 
         jobItemsRef.current.set(job.jobId, targetItems);
-        jobOptionsRef.current.set(job.jobId, options);
+        jobOptionsRef.current.set(job.jobId, effectiveOptions);
         setDownloadJobs((prev) => [job, ...prev]);
         setActiveView('queue');
-        watchDownloadJob(job, targetItems, options);
+        watchDownloadJob(job, targetItems, effectiveOptions);
       } catch (err) {
         addToast(err instanceof Error ? err.message : 'Export failed.', 'error');
       }
@@ -871,6 +922,91 @@ export default function App() {
     void startExport(selectedItems, options, settings.skipDuplicates);
   }, [platform, profile?.username, query, selectedItems, settings, slideSelections, startExport]);
 
+  const saveResolvedMediaWithMastering = useCallback(
+    async (item: InstagramMediaItem, finalUrl: string, filename: string, ext: string) => {
+      const masteringActive =
+        settings.mastering.profile !== 'passthrough' ||
+        Boolean(settings.mastering.brandWatermarkEnabled && settings.mastering.brandWatermarkText?.trim()) ||
+        Boolean(settings.mastering.ctaEnabled && (settings.mastering.ctaLine1?.trim() || settings.mastering.ctaLine2?.trim()));
+
+      let mediaResponse: Response | null = null;
+      if (masteringActive) {
+        addToast(`Mastering ${filename}…`, 'info');
+        const masterRes = await fetch('/api/v1/media/master', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            url: finalUrl,
+            ext,
+            filename,
+            subtitlesText: item.subtitlesText,
+            mastering: settings.mastering,
+            seedIndex: Math.floor(Math.random() * 1000),
+          }),
+        });
+        if (!masterRes.ok) {
+          const errJson = (await masterRes.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errJson.error || `Mastering failed (${masterRes.status})`);
+        }
+        mediaResponse = masterRes;
+      }
+
+      if (settings.defaultDestination === 'folder' && isFileSystemAccessSupported()) {
+        let activeHandle = dirHandle;
+        if (activeHandle) {
+          const granted = await ensureDirectoryPermission(activeHandle, true);
+          if (!granted) activeHandle = null;
+        }
+        if (!activeHandle) {
+          try {
+            activeHandle = await pickLocalDirectory();
+            setDirHandle(activeHandle);
+            void saveDirectoryHandle(activeHandle);
+          } catch (err) {
+            if (err instanceof Error && err.name === 'AbortError') return;
+            if (!isDirectoryPickerBlockedError(err)) {
+              throw err;
+            }
+          }
+        }
+        if (activeHandle) {
+          const resToWrite = mediaResponse ?? (await fetch(proxyMediaUrl(finalUrl)));
+          if (!resToWrite.ok) throw new Error(`Download failed (${resToWrite.status})`);
+          const subfolder = cleanHandlePreview(profile?.username || item.ownerUsername || item.channelName || query || platform || 'media');
+          await writeBlobOrResponseToFolder(activeHandle, subfolder || null, filename, resToWrite);
+          const nextRecs = await recordDownloadedItems([item], 'folder');
+          setDownloaded(nextRecs);
+          addToast(`Saved ${filename} to "${activeHandle.name}/${subfolder || ''}"`, 'success');
+          return;
+        }
+      }
+
+      if (mediaResponse) {
+        const blob = await mediaResponse.blob();
+        const blobUrl = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = blobUrl;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(blobUrl);
+      } else {
+        const a = document.createElement('a');
+        a.href = proxyDownloadUrl(finalUrl, filename);
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
+
+      const nextRecs = await recordDownloadedItems([item], 'single');
+      setDownloaded(nextRecs);
+      addToast(`Downloaded ${filename}`, 'success');
+    },
+    [addToast, dirHandle, platform, profile?.username, query, settings.defaultDestination, settings.mastering]
+  );
+
   const handleQuickDownloadSingle = useCallback(
     async (item: InstagramMediaItem) => {
       try {
@@ -900,10 +1036,10 @@ export default function App() {
         }
 
         if (!url && item.slides.length > 0) {
-          // Multi-slide quick download sends straight to Export pipeline
+          // Multi-slide quick download sends straight to automatic Export pipeline
           const opts: DownloadOptions = {
             platform: item.platform,
-            destination: settings.defaultDestination === 'metadata' ? 'zip' : settings.defaultDestination,
+            destination: settings.defaultDestination === 'metadata' ? 'folder' : settings.defaultDestination,
             quality: 'original',
             organizeFolders: settings.organizeFolders,
             pathTemplate: settings.pathTemplate,
@@ -929,50 +1065,7 @@ export default function App() {
               : 'jpg';
         const filename = `${item.shortcode}.${ext}`;
 
-        const masteringActive =
-          settings.mastering.profile !== 'passthrough' ||
-          Boolean(settings.mastering.brandWatermarkEnabled && settings.mastering.brandWatermarkText?.trim()) ||
-          Boolean(settings.mastering.ctaEnabled && (settings.mastering.ctaLine1?.trim() || settings.mastering.ctaLine2?.trim()));
-
-        if (masteringActive) {
-          addToast(`Mastering ${filename}…`, 'info');
-          const masterRes = await fetch('/api/v1/media/master', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              url: finalUrl,
-              ext,
-              filename,
-              subtitlesText: item.subtitlesText,
-              mastering: settings.mastering,
-              seedIndex: Math.floor(Math.random() * 1000),
-            }),
-          });
-          if (!masterRes.ok) {
-            const errJson = (await masterRes.json().catch(() => ({}))) as { error?: string };
-            throw new Error(errJson.error || `Mastering failed (${masterRes.status})`);
-          }
-          const blob = await masterRes.blob();
-          const blobUrl = URL.createObjectURL(blob);
-          const a = document.createElement('a');
-          a.href = blobUrl;
-          a.download = filename;
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          URL.revokeObjectURL(blobUrl);
-        } else {
-          const a = document.createElement('a');
-          a.href = proxyDownloadUrl(finalUrl, filename);
-          a.download = filename;
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-        }
-
-        const nextRecs = await recordDownloadedItems([item], 'single');
-        setDownloaded(nextRecs);
-        addToast(`Downloaded ${filename}`, 'success');
+        await saveResolvedMediaWithMastering(item, finalUrl, filename, ext);
       } catch (err) {
         addToast(err instanceof Error ? err.message : 'Quick download failed.', 'error');
       }
@@ -980,6 +1073,7 @@ export default function App() {
     [
       addToast,
       applyResolvedStreamUrl,
+      saveResolvedMediaWithMastering,
       settings.defaultDestination,
       settings.mastering,
       settings.organizeFolders,
@@ -1132,7 +1226,7 @@ export default function App() {
         activeJobCount={activeJobCount}
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
-        onOpenExport={() => setExportDrawerOpen(true)}
+        onAutoExport={handleQuickExportFromDock}
       />
 
       <div className="mx-auto flex w-full max-w-[1600px] flex-1 flex-col lg:flex-row">
@@ -1436,6 +1530,10 @@ export default function App() {
               mode={mode}
               onThemeChange={setTheme}
               onModeToggle={() => setMode((m) => (m === 'dark' ? 'light' : 'dark'))}
+              folderName={dirHandle?.name || null}
+              fsSupported={fsSupported}
+              onPickFolder={handlePickFolder}
+              onClearFolder={handleClearFolder}
               systemStatus={systemStatus}
               poolBusy={poolBusy}
               onRefreshStatus={async () => {
@@ -1515,6 +1613,13 @@ export default function App() {
         onResolvedStream={applyResolvedStreamUrl}
         onMarkDownloaded={(it) => {
           void recordDownloadedItems([it], 'single').then(setDownloaded);
+        }}
+        onSaveMediaFile={async (it, mediaUrl, fname, mediaExt) => {
+          try {
+            await saveResolvedMediaWithMastering(it, mediaUrl, fname, mediaExt);
+          } catch (err) {
+            addToast(err instanceof Error ? err.message : 'Download failed.', 'error');
+          }
         }}
         onCopyText={(txt, lbl) => void handleCopyText(txt, lbl)}
         onToast={addToast}

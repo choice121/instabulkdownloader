@@ -1,0 +1,557 @@
+import {
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Cookie,
+  Cpu,
+  Download,
+  FolderOpen,
+  HardDrive,
+  Puzzle,
+  RefreshCw,
+  RotateCcw,
+  Server,
+  Trash2,
+} from 'lucide-react';
+import { useState } from 'react';
+import { MasteringControls } from './MasteringControls';
+import { ThemeControls } from './ThemeControls';
+import { PATH_TEMPLATE_PRESETS } from '../lib/templates';
+import type {
+  ColorMode,
+  ExportDestination,
+  PlatformType,
+  StudioSettings,
+  SystemStatusResponse,
+  ThemeId,
+  YouTubeFormat,
+  YouTubeQuality,
+} from '../types/instagram';
+
+interface SettingsViewProps {
+  settings: StudioSettings;
+  onChangeSettings: (next: StudioSettings) => void;
+  theme: ThemeId;
+  mode: ColorMode;
+  onThemeChange: (t: ThemeId) => void;
+  onModeToggle: () => void;
+  folderName: string | null;
+  fsSupported: boolean;
+  onPickFolder: () => Promise<boolean>;
+  onClearFolder: () => Promise<void>;
+  systemStatus: SystemStatusResponse | null;
+  poolBusy: boolean;
+  onRefreshStatus: () => void;
+  onResetPool: () => void;
+  onReloadPool: () => void;
+  onClearCookies: (platform?: PlatformType) => Promise<void>;
+}
+
+export function SettingsView({
+  settings,
+  onChangeSettings,
+  theme,
+  mode,
+  onThemeChange,
+  onModeToggle,
+  folderName,
+  fsSupported,
+  onPickFolder,
+  onClearFolder,
+  systemStatus,
+  poolBusy,
+  onRefreshStatus,
+  onResetPool,
+  onReloadPool,
+  onClearCookies,
+}: SettingsViewProps) {
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [copiedOrigin, setCopiedOrigin] = useState(false);
+  const [newTokenInput, setNewTokenInput] = useState('');
+  const [savingToken, setSavingToken] = useState(false);
+  const [tokenSaveMsg, setTokenSaveMsg] = useState<string | null>(null);
+
+  const handleAddToken = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newTokenInput.trim()) return;
+    setSavingToken(true);
+    setTokenSaveMsg(null);
+    try {
+      const res = await fetch('/api/v1/system/tokens', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: newTokenInput.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to add token');
+      setNewTokenInput('');
+      setTokenSaveMsg('Apify token added successfully!');
+      onRefreshStatus();
+      window.setTimeout(() => setTokenSaveMsg(null), 3000);
+    } catch (err) {
+      setTokenSaveMsg(err instanceof Error ? err.message : 'Failed to add token');
+    } finally {
+      setSavingToken(false);
+    }
+  };
+
+  const tokens = systemStatus?.apify.tokens || [];
+  const cookies = systemStatus?.ytdlp?.cookies;
+  const anyCookiesConnected = Boolean(
+    cookies && (cookies.youtube?.connected || cookies.tiktok?.connected || cookies.instagram?.connected)
+  );
+  const studioOrigin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+
+  const handleCopyOrigin = async () => {
+    try {
+      await navigator.clipboard.writeText(studioOrigin);
+      setCopiedOrigin(true);
+      window.setTimeout(() => setCopiedOrigin(false), 2000);
+    } catch {
+      // ignore clipboard restrictions
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="font-display text-lg font-bold text-[var(--text-primary)]">
+          Studio &amp; Engine Settings
+        </h1>
+        <p className="text-xs text-[var(--text-muted)]">
+          Direct extraction runs automatically via yt-dlp &amp; FFmpeg, powered by Apify for profile and batch scraping.
+        </p>
+      </div>
+
+      {/* Direct Engine status */}
+      <section className="surface-card space-y-4 rounded-xl p-4 text-xs">
+        <div className="flex items-center gap-2.5">
+          <Cpu className="h-4 w-4 accent-text" />
+          <div>
+            <h2 className="font-display text-sm font-bold text-[var(--text-primary)]">
+              Direct Engine Capabilities
+            </h2>
+            <p className="text-[11px] text-[var(--text-muted)]">
+              yt-dlp and FFmpeg muxing engines ready for high-resolution video and audio downloads.
+            </p>
+          </div>
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3">
+            <div className="flex items-center gap-1.5 font-semibold text-[var(--text-secondary)]">
+              <Cpu className="h-3.5 w-3.5" />
+              <span>yt-dlp Direct Core</span>
+            </div>
+            <p
+              className={`mt-1 font-mono text-xs font-semibold ${
+                systemStatus?.ytdlp?.available
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-[var(--text-muted)]'
+              }`}
+            >
+              {systemStatus?.ytdlp?.available
+                ? `v${systemStatus.ytdlp.version} ready`
+                : 'Auto-bootstraps on first run'}
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3">
+            <div className="flex items-center gap-1.5 font-semibold text-[var(--text-secondary)]">
+              <Server className="h-3.5 w-3.5" />
+              <span>FFmpeg Mux Engine</span>
+            </div>
+            <p
+              className={`mt-1 font-mono text-xs font-semibold ${
+                systemStatus?.ffmpeg?.available
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-amber-600 dark:text-amber-400'
+              }`}
+            >
+              {systemStatus?.ffmpeg?.available
+                ? `v${systemStatus.ffmpeg.version} ready`
+                : 'FFmpeg unavailable'}
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* Appearance */}
+      <section className="surface-card flex flex-wrap items-center justify-between gap-4 rounded-xl p-4">
+        <div>
+          <h2 className="font-display text-sm font-bold text-[var(--text-primary)]">Appearance</h2>
+          <p className="text-xs text-[var(--text-muted)]">Accent palette and light/dark color mode.</p>
+        </div>
+        <ThemeControls
+          theme={theme}
+          mode={mode}
+          onThemeChange={onThemeChange}
+          onModeToggle={onModeToggle}
+        />
+      </section>
+
+      {/* Saved Local Output Folder */}
+      <section className="surface-card space-y-3 rounded-xl p-4 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <FolderOpen className="h-4 w-4 accent-text" />
+            <div>
+              <h2 className="font-display text-sm font-bold text-[var(--text-primary)]">
+                Automatic Export Format &amp; Folder
+              </h2>
+              <p className="text-[11px] text-[var(--text-muted)]">
+                {settings.defaultDestination === 'zip'
+                  ? 'Batch selections automatically bundle into one organized .zip folder ready to extract anywhere (Desktop, Videos, etc.).'
+                  : folderName
+                    ? `Linked subfolder: "${folderName}" · Downloads write directly inside it automatically.`
+                    : fsSupported
+                      ? 'Direct mode saves individual files to Downloads, or pick a dedicated subfolder (Chrome blocks root Downloads, Desktop & Documents).'
+                      : 'Auto-saves straight to your browser Downloads folder with zero prompts.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {folderName && (
+              <button
+                type="button"
+                onClick={() => void onClearFolder()}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Forget
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={!fsSupported}
+              onClick={() => void onPickFolder()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-1.5 font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent)] disabled:opacity-50"
+            >
+              <HardDrive className="h-3.5 w-3.5" />
+              {folderName ? 'Change Folder' : 'Choose Folder'}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Default Overlay Texts & Automatic Mastering */}
+      <section className="surface-card space-y-3 rounded-xl p-4 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="font-display text-sm font-bold text-[var(--text-primary)]">
+              Video Processing Engine
+            </h2>
+            <p className="text-[var(--text-muted)]">
+              Choose a processing profile, adaptive analysis, audio loudness, and optional overlays applied after each download.
+            </p>
+          </div>
+          {systemStatus?.ffmpeg && (
+            <span
+              className={`font-mono text-[11px] font-semibold ${
+                systemStatus.ffmpeg.available
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-amber-600 dark:text-amber-400'
+              }`}
+            >
+              {systemStatus.ffmpeg.available
+                ? `FFmpeg ${systemStatus.ffmpeg.version} ready`
+                : 'FFmpeg unavailable'}
+            </span>
+          )}
+        </div>
+        <MasteringControls
+          value={settings.mastering}
+          onChange={(mastering) => onChangeSettings({ ...settings, mastering })}
+          compact
+        />
+      </section>
+
+      {/* Collapsed Advanced Studio Overrides */}
+      <section className="surface-card rounded-xl p-4 text-xs">
+        <button
+          type="button"
+          onClick={() => setShowAdvanced((v) => !v)}
+          className="flex w-full items-center justify-between text-left"
+        >
+          <div>
+            <h2 className="font-display text-sm font-bold text-[var(--text-primary)]">
+              Advanced Extraction &amp; Archive Overrides
+            </h2>
+            <p className="text-[11px] text-[var(--text-muted)]">
+              Locked defaults: Single Organized ZIP · Media files only · Skip duplicates · Metadata-First browse.
+            </p>
+          </div>
+          <span className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)]">
+            {showAdvanced ? (
+              <>
+                Hide <ChevronUp className="h-3.5 w-3.5" />
+              </>
+            ) : (
+              <>
+                Show <ChevronDown className="h-3.5 w-3.5" />
+              </>
+            )}
+          </span>
+        </button>
+
+        {showAdvanced && (
+          <div className="mt-4 space-y-4 border-t border-[var(--border-hairline)] pt-4">
+            <div className="grid gap-3 sm:grid-cols-3">
+              <label className="space-y-1">
+                <span className="font-semibold text-[var(--text-secondary)]">Destination</span>
+                <select
+                  value={settings.defaultDestination}
+                  onChange={(e) =>
+                    onChangeSettings({ ...settings, defaultDestination: e.target.value as ExportDestination })
+                  }
+                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-2 text-xs text-[var(--text-primary)]"
+                >
+                  <option value="zip">Single Organized ZIP (Default)</option>
+                  <option value="folder">Direct Individual Files</option>
+                  <option value="metadata">Metadata CSV / JSON</option>
+                </select>
+              </label>
+
+              <label className="space-y-1">
+                <span className="font-semibold text-[var(--text-secondary)]">YouTube Format</span>
+                <select
+                  value={settings.ytFormat}
+                  onChange={(e) => onChangeSettings({ ...settings, ytFormat: e.target.value as YouTubeFormat })}
+                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-2 text-xs text-[var(--text-primary)]"
+                >
+                  <option value="mp4">MP4 Video</option>
+                  <option value="webm">WebM Video</option>
+                  <option value="mp3">MP3 Audio</option>
+                  <option value="m4a">M4A Audio</option>
+                </select>
+              </label>
+
+              <label className="space-y-1">
+                <span className="font-semibold text-[var(--text-secondary)]">YouTube Quality</span>
+                <select
+                  value={settings.ytQuality}
+                  onChange={(e) => onChangeSettings({ ...settings, ytQuality: e.target.value as YouTubeQuality })}
+                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-2 text-xs text-[var(--text-primary)]"
+                >
+                  <option value="2160p">2160p (4K)</option>
+                  <option value="1440p">1440p (2K)</option>
+                  <option value="1080p">1080p HD</option>
+                  <option value="720p">720p HD</option>
+                  <option value="480p">480p</option>
+                  <option value="360p">360p</option>
+                </select>
+              </label>
+            </div>
+
+            <label className="block space-y-1">
+              <span className="font-semibold text-[var(--text-secondary)]">Default Path Template</span>
+              <select
+                value={
+                  PATH_TEMPLATE_PRESETS.some((p) => p.template === settings.pathTemplate)
+                    ? settings.pathTemplate
+                    : '__custom__'
+                }
+                onChange={(e) => {
+                  if (e.target.value !== '__custom__') {
+                    onChangeSettings({ ...settings, pathTemplate: e.target.value });
+                  }
+                }}
+                className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-2 text-xs text-[var(--text-primary)]"
+              >
+                {PATH_TEMPLATE_PRESETS.map((p) => (
+                  <option key={p.id} value={p.template}>
+                    {p.label} — {p.template}
+                  </option>
+                ))}
+                <option value="__custom__">Custom: {settings.pathTemplate}</option>
+              </select>
+            </label>
+
+            <div className="grid gap-2 sm:grid-cols-2">
+              <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={settings.skipDuplicates}
+                  onChange={(e) => onChangeSettings({ ...settings, skipDuplicates: e.target.checked })}
+                  className="accent-[var(--accent)]"
+                />
+                <span>Skip already-archived items</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={settings.prefetchMedia}
+                  onChange={(e) => onChangeSettings({ ...settings, prefetchMedia: e.target.checked })}
+                  className="accent-[var(--accent)]"
+                />
+                <span>Prefetch media streams during search</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={settings.includeCaptions}
+                  onChange={(e) => onChangeSettings({ ...settings, includeCaptions: e.target.checked })}
+                  className="accent-[var(--accent)]"
+                />
+                <span>Include captions in metadata.json</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={settings.includeMetadata}
+                  onChange={(e) => onChangeSettings({ ...settings, includeMetadata: e.target.checked })}
+                  className="accent-[var(--accent)]"
+                />
+                <span>Include metrics in metadata.json</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={settings.includeCsv}
+                  onChange={(e) => onChangeSettings({ ...settings, includeCsv: e.target.checked })}
+                  className="accent-[var(--accent)]"
+                />
+                <span>Include metadata.csv</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={settings.includeThumbnails}
+                  onChange={(e) => onChangeSettings({ ...settings, includeThumbnails: e.target.checked })}
+                  className="accent-[var(--accent)]"
+                />
+                <span>Save extra cover thumbnails</span>
+              </label>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Optional Apify Fallback Pool */}
+      <section className="surface-card space-y-3 rounded-xl p-4 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Server className="h-4 w-4 text-[var(--text-muted)]" />
+            <div>
+              <h2 className="font-display text-sm font-bold text-[var(--text-primary)]">
+                Optional Apify Fallback Pool
+              </h2>
+              <p className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                {systemStatus
+                  ? `${systemStatus.apify.activeTokens} active / ${systemStatus.apify.totalTokens} total tokens · Used only if direct extraction hits a login wall`
+                  : 'Loading pool status…'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={poolBusy}
+              onClick={onRefreshStatus}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${poolBusy ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+            <button
+              type="button"
+              disabled={poolBusy}
+              onClick={onReloadPool}
+              className="rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+            >
+              Reload Vault/Env
+            </button>
+            <button
+              type="button"
+              disabled={poolBusy}
+              onClick={onResetPool}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 font-semibold text-[var(--text-primary)] hover:border-[var(--accent)] disabled:opacity-50"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Reset Cooldowns
+            </button>
+          </div>
+        </div>
+
+        {systemStatus?.apify.vaultError && (
+          <p className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-red-700 dark:border-red-900 dark:bg-red-950/30 dark:text-red-300">
+            Vault Error: {systemStatus.apify.vaultError}
+          </p>
+        )}
+
+        <form onSubmit={handleAddToken} className="flex flex-wrap items-center gap-2 pt-1">
+          <input
+            type="password"
+            placeholder="Paste Apify API token (apify_api_...)"
+            value={newTokenInput}
+            onChange={(e) => setNewTokenInput(e.target.value)}
+            className="flex-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
+          />
+          <button
+            type="submit"
+            disabled={savingToken || !newTokenInput.trim()}
+            className="accent-btn inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold shadow-sm disabled:opacity-50"
+          >
+            {savingToken ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : null}
+            Add Token
+          </button>
+        </form>
+        {tokenSaveMsg && (
+          <p className={`text-xs font-medium ${tokenSaveMsg.includes('success') ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}`}>
+            {tokenSaveMsg}
+          </p>
+        )}
+
+        {tokens.length === 0 ? (
+          <p className="rounded-lg bg-[var(--bg-subtle)] p-3 text-[var(--text-muted)]">
+            No Apify tokens configured in environment variables or encrypted vault.
+          </p>
+        ) : (
+          <div className="overflow-x-auto rounded-lg border border-[var(--border-hairline)]">
+            <table className="w-full border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[11px] text-[var(--text-muted)]">
+                  <th className="px-3 py-2">#</th>
+                  <th className="px-3 py-2">Token</th>
+                  <th className="px-3 py-2">Status</th>
+                  <th className="px-3 py-2 text-right">Success</th>
+                  <th className="px-3 py-2 text-right">Fail</th>
+                  <th className="px-3 py-2">Notes</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-hairline)]">
+                {tokens.map((t) => (
+                  <tr key={t.index} className="tabular-nums">
+                    <td className="px-3 py-2 font-mono text-[var(--text-muted)]">{t.index}</td>
+                    <td className="px-3 py-2 font-mono text-[var(--text-primary)]">{t.masked}</td>
+                    <td className="px-3 py-2">
+                      <span
+                        className={`font-semibold uppercase ${
+                          t.status === 'active'
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : t.status === 'cooldown'
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : 'text-red-600 dark:text-red-400'
+                        }`}
+                      >
+                        {t.status}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2 text-right font-mono">{t.successCount}</td>
+                    <td className="px-3 py-2 text-right font-mono">{t.failCount}</td>
+                    <td className="max-w-[240px] truncate px-3 py-2 text-[var(--text-muted)]">
+                      {t.lastError || (t.cooldownUntil && t.cooldownUntil > Date.now() ? 'In temporary cooldown' : 'Ready')}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

@@ -1,6 +1,7 @@
 import { ChevronDown, ChevronUp, RotateCcw, ShieldCheck, SlidersHorizontal, Sparkles } from 'lucide-react';
 import { useState } from 'react';
 import type {
+  BrandWatermarkPosition,
   CtaPosition,
   CtaStyle,
   MasteringAspectRatio,
@@ -43,7 +44,8 @@ export function MasteringControls({ value, onChange, compact = false }: Masterin
 
   const patch = (partial: Partial<MasteringOptions>) => onChange({ ...value, ...partial });
   const activeProfile = normalizeDisplayProfile(value.profile);
-  const watermarkOpacityPct = Math.round((value.brandWatermarkOpacity ?? 0.16) * 100);
+  const watermarkOpacityPct = Math.round((value.brandWatermarkOpacity ?? 0.48) * 100);
+  const watermarkPosLabel = (value.brandWatermarkPosition || 'bottom-left').replace('-', ' ');
   const hasOverlayTexts = Boolean(
     value.brandWatermarkText?.trim() || value.ctaLine1?.trim() || value.ctaLine2?.trim() || value.overlayText?.trim()
   );
@@ -178,7 +180,7 @@ export function MasteringControls({ value, onChange, compact = false }: Masterin
         <div className="space-y-2.5 pt-1">
           <label className="block space-y-1">
             <span className="text-[11px] font-medium text-[var(--text-secondary)]">
-              Optional Brand Watermark ({watermarkOpacityPct}% opacity · leave blank for none)
+              Brand Watermark ({watermarkOpacityPct}% opacity · {watermarkPosLabel} · leave blank for none)
             </span>
             <input
               type="text"
@@ -303,7 +305,7 @@ export function MasteringControls({ value, onChange, compact = false }: Masterin
                     onChange={(e) => patch({ preset: e.target.value as MasteringPreset })}
                     className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
                   >
-                    <option value="veryfast">Very Fast</option>
+                    <option value="veryfast">Very Fast (Default)</option>
                     <option value="faster">Faster</option>
                     <option value="fast">Fast (Balanced)</option>
                     <option value="medium">Medium (Higher Efficiency)</option>
@@ -319,8 +321,9 @@ export function MasteringControls({ value, onChange, compact = false }: Masterin
                     className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
                   >
                     <option value={16}>16 — Visually Lossless</option>
-                    <option value={18}>18 — High Master (Default)</option>
+                    <option value={18}>18 — High Master</option>
                     <option value={20}>20 — Crisp Web HD</option>
+                    <option value={21}>21 — Fast &amp; Crisp (Default)</option>
                     <option value={23}>23 — Balanced Size</option>
                     <option value={26}>26 — Compact Archive</option>
                   </select>
@@ -454,6 +457,20 @@ export function MasteringControls({ value, onChange, compact = false }: Masterin
                     <option value="crisp-light">Crisp White Card</option>
                     <option value="midnight-accent">Midnight Accent</option>
                     <option value="shadow-clean">Clean Shadow Text</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--text-secondary)]">Watermark Corner</span>
+                  <select
+                    value={value.brandWatermarkPosition || 'bottom-left'}
+                    onChange={(e) => patch({ brandWatermarkPosition: e.target.value as BrandWatermarkPosition })}
+                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                  >
+                    <option value="bottom-left">Bottom Left (Reels/TikTok Safe)</option>
+                    <option value="bottom-right">Bottom Right</option>
+                    <option value="top-right">Top Right</option>
+                    <option value="top-left">Top Left</option>
                   </select>
                 </label>
 

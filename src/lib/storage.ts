@@ -1,19 +1,25 @@
 import { DEFAULT_PATH_TEMPLATE } from './templates';
 import type {
   DownloadedRecord,
+  FilterState,
   HistoryEntry,
+  InspectTab,
   InstagramMediaItem,
+  InstagramProfile,
   MasteringOptions,
   PlatformType,
   SavedCreator,
   StudioSettings,
+  StudioView,
 } from '../types/instagram';
 
 const DB_NAME = 'mba_studio_db';
-const DB_VERSION = 2;
-const SETTINGS_STORAGE_KEY = 'mba-studio-settings-v5';
+const DB_VERSION = 3;
+const SETTINGS_STORAGE_KEY = 'mba-studio-settings-v7';
+const LEGACY_V6_KEY = 'mba-studio-settings-v6';
+const LEGACY_V5_KEY = 'mba-studio-settings-v5';
 
-export const DEFAULT_BRAND_TEXT = '';
+export const DEFAULT_BRAND_TEXT = 'choice properties';
 export const DEFAULT_CTA_LINE_1 = '';
 export const DEFAULT_CTA_LINE_2 = '';
 
@@ -28,10 +34,11 @@ export const DEFAULT_MASTERING_OPTIONS: MasteringOptions = {
   audioMode: 'original',
   burnSubtitles: false,
   overlayText: '',
-  crf: 18,
-  brandWatermarkEnabled: false,
-  brandWatermarkText: '',
-  brandWatermarkOpacity: 0.16,
+  crf: 21,
+  brandWatermarkEnabled: true,
+  brandWatermarkText: 'choice properties',
+  brandWatermarkOpacity: 0.48,
+  brandWatermarkPosition: 'bottom-left',
   ctaEnabled: false,
   ctaLine1: '',
   ctaLine2: '',
@@ -42,16 +49,16 @@ export const DEFAULT_MASTERING_OPTIONS: MasteringOptions = {
   adaptiveAnalysis: true,
   allowPassthroughWhenClean: true,
   codec: 'h264',
-  preset: 'fast',
-  denoise: 'auto',
-  sharpen: 'auto',
+  preset: 'veryfast',
+  denoise: 'off',
+  sharpen: 'off',
   audioNormMode: 'auto',
   audioDenoise: 'off',
   preserveChronology: true,
   transitionStyle: 'none',
   targetFps: null,
   maxResolutionHeight: null,
-  runQa: true,
+  runQa: false,
 };
 
 export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
@@ -77,16 +84,51 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
 export function loadSettingsSync(): StudioSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (!raw) return DEFAULT_STUDIO_SETTINGS;
-    const parsed = JSON.parse(raw) as Partial<StudioSettings>;
-    return {
-      ...DEFAULT_STUDIO_SETTINGS,
-      ...parsed,
-      mastering: {
-        ...DEFAULT_MASTERING_OPTIONS,
-        ...(parsed.mastering || {}),
-      },
-    };
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<StudioSettings>;
+      return {
+        ...DEFAULT_STUDIO_SETTINGS,
+        ...parsed,
+        mastering: {
+          ...DEFAULT_MASTERING_OPTIONS,
+          ...(parsed.mastering || {}),
+        },
+      };
+    }
+
+    const legacyRaw = localStorage.getItem(LEGACY_V6_KEY) || localStorage.getItem(LEGACY_V5_KEY);
+    if (legacyRaw) {
+      const legacy = JSON.parse(legacyRaw) as Partial<StudioSettings>;
+      const legacyMastering = legacy.mastering || ({} as Partial<MasteringOptions>);
+      const hasLegacyWatermark = Boolean(legacyMastering.brandWatermarkText?.trim());
+      const migrated: StudioSettings = {
+        ...DEFAULT_STUDIO_SETTINGS,
+        ...legacy,
+        mastering: {
+          ...DEFAULT_MASTERING_OPTIONS,
+          ...legacyMastering,
+          crf: 21,
+          preset: 'veryfast',
+          denoise: 'off',
+          sharpen: 'off',
+          runQa: false,
+          brandWatermarkEnabled: hasLegacyWatermark
+            ? Boolean(legacyMastering.brandWatermarkEnabled)
+            : true,
+          brandWatermarkText: hasLegacyWatermark
+            ? legacyMastering.brandWatermarkText
+            : DEFAULT_MASTERING_OPTIONS.brandWatermarkText,
+          brandWatermarkOpacity: hasLegacyWatermark
+            ? legacyMastering.brandWatermarkOpacity
+            : DEFAULT_MASTERING_OPTIONS.brandWatermarkOpacity,
+          brandWatermarkPosition: legacyMastering.brandWatermarkPosition || 'bottom-left',
+        },
+      };
+      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(migrated));
+      return migrated;
+    }
+
+    return DEFAULT_STUDIO_SETTINGS;
   } catch {
     return DEFAULT_STUDIO_SETTINGS;
   }
@@ -124,6 +166,9 @@ function openStudioDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains('handles')) {
         db.createObjectStore('handles', { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains('workspace')) {
+        db.createObjectStore('workspace', { keyPath: 'id' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -334,4 +379,46 @@ export async function loadDirectoryHandle<T>(): Promise<T | null> {
 export async function clearDirectoryHandle(): Promise<void> {
   await deleteFromStore('handles', SAVE_FOLDER_HANDLE_KEY);
 }
+
+const WORKSPACE_KEY = 'active_studio_workspace';
+
+export interface PersistedWorkspace {
+  platform: PlatformType;
+  query: string;
+  activeTab: InspectTab;
+  activeView: StudioView;
+  profile: InstagramProfile | null;
+  items: InstagramMediaItem[];
+  hasMore: boolean;
+  selectedIds: string[];
+  slideSelections: Record<string, number[]>;
+  filters: FilterState;
+  savedAt: number;
+}
+
+export async function saveWorkspaceState(state: Omit<PersistedWorkspace, 'savedAt'>): Promise<void> {
+  try {
+    await putManyToStore('workspace', [{ id: WORKSPACE_KEY, ...state, savedAt: Date.now() }]);
+  } catch {
+    // ignore IndexedDB quota/privacy errors
+  }
+}
+
+export async function loadWorkspaceState(): Promise<PersistedWorkspace | null> {
+  try {
+    const db = await openStudioDb();
+    return await new Promise<PersistedWorkspace | null>((resolve) => {
+      const tx = db.transaction('workspace', 'readonly');
+      const req = tx.objectStore('workspace').get(WORKSPACE_KEY);
+      req.onsuccess = () => {
+        const rec = req.result as (PersistedWorkspace & { id?: string }) | undefined;
+        resolve(rec || null);
+      };
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
+}
+
 

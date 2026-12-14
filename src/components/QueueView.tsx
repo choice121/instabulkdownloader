@@ -112,25 +112,15 @@ export function QueueView({
                       ) : (
                         <>
                           {job.status === 'ready' && job.downloadUrl && (
-                            onDownloadFile ? (
-                              <button
-                                type="button"
-                                onClick={() => onDownloadFile(job.downloadUrl!, job.fileName)}
-                                className="accent-btn inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold"
-                              >
-                                <Download className="h-3.5 w-3.5" />
-                                Download ZIP
-                              </button>
-                            ) : (
-                              <a
-                                href={job.downloadUrl}
-                                download={job.fileName}
-                                className="accent-btn inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold"
-                              >
-                                <Download className="h-3.5 w-3.5" />
-                                Download ZIP
-                              </a>
-                            )
+                            <a
+                              href={job.downloadUrl}
+                              download={job.fileName}
+                              onClick={() => onDownloadFile?.(job.downloadUrl!, job.fileName)}
+                              className="accent-btn inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold"
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              Download ZIP
+                            </a>
                           )}
                           {failures.length > 0 && (
                             <button

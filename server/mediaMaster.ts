@@ -12,6 +12,7 @@ import {
   validateProcessedOutput,
 } from './mediaAnalyzer';
 import type {
+  BrandWatermarkPosition,
   CtaPosition,
   CtaStyle,
   MasteringAspectRatio,
@@ -34,7 +35,7 @@ import type {
 const execFileAsync = promisify(execFile);
 
 const MAX_CONCURRENT_FFMPEG = 2;
-const MAX_QUEUE_DEPTH = 16;
+const MAX_QUEUE_DEPTH = 200;
 const MAX_SUBTITLE_BYTES = 512 * 1024;
 
 let activeWorkers = 0;
@@ -115,7 +116,8 @@ export const PROFESSIONAL_REMASTER_DEFAULTS: MasteringOptions = {
   crf: 18,
   brandWatermarkEnabled: false,
   brandWatermarkText: '',
-  brandWatermarkOpacity: 0.16,
+  brandWatermarkOpacity: 0.45,
+  brandWatermarkPosition: 'bottom-left',
   ctaEnabled: false,
   ctaLine1: '',
   ctaLine2: '',
@@ -173,6 +175,7 @@ export function normalizeMasteringOptions(raw?: Partial<MasteringOptions>): Mast
   const validAudioDenoise: MasteringAudioDenoiseMode[] = ['off', 'auto', 'light'];
   const validCtaPos: CtaPosition[] = ['auto', 'top-safe', 'lower-safe'];
   const validCtaStyles: CtaStyle[] = ['auto', 'frosted-dark', 'crisp-light', 'midnight-accent', 'shadow-clean'];
+  const validWmPositions: BrandWatermarkPosition[] = ['top-right', 'top-left', 'bottom-left', 'bottom-right'];
 
   const crfNum = Number(input.crf);
   const safeCrf = Number.isFinite(crfNum) ? Math.max(14, Math.min(32, Math.round(crfNum))) : 18;
@@ -234,6 +237,9 @@ export function normalizeMasteringOptions(raw?: Partial<MasteringOptions>): Mast
     brandWatermarkEnabled: Boolean(input.brandWatermarkEnabled),
     brandWatermarkText: cleanText(input.brandWatermarkText, 60),
     brandWatermarkOpacity: safeOpacity,
+    brandWatermarkPosition: validWmPositions.includes(input.brandWatermarkPosition as BrandWatermarkPosition)
+      ? (input.brandWatermarkPosition as BrandWatermarkPosition)
+      : 'bottom-left',
     ctaEnabled: Boolean(input.ctaEnabled),
     ctaLine1: cleanText(input.ctaLine1, 90),
     ctaLine2: cleanText(input.ctaLine2, 60),
@@ -475,11 +481,23 @@ async function buildOverlayFilters(
   if (mastering.brandWatermarkEnabled && mastering.brandWatermarkText?.trim()) {
     const filePath = await writeTextFile(workDir, 'watermark', mastering.brandWatermarkText.trim());
     entries.push({ key: 'wm', filePath });
-    const opacity = Math.max(0.05, Math.min(0.8, Number(mastering.brandWatermarkOpacity ?? 0.16))).toFixed(2);
+    const opacity = Math.max(0.05, Math.min(0.8, Number(mastering.brandWatermarkOpacity ?? 0.45))).toFixed(2);
+    const wmPos: BrandWatermarkPosition = mastering.brandWatermarkPosition || 'bottom-left';
+    const coords =
+      wmPos === 'bottom-left'
+        ? 'x=28:y=h*0.80-th'
+        : wmPos === 'bottom-right'
+          ? 'x=w-tw-28:y=h*0.80-th'
+          : wmPos === 'top-left'
+            ? 'x=28:y=h*0.08'
+            : 'x=w-tw-28:y=h*0.08';
+    const smallWmSize = hasFixedDims
+      ? String(Math.max(14, Math.round(Math.min(dims!.w * 0.026, dims!.h * 0.018))))
+      : 'min(w*0.026\\,h*0.018)';
     filters.push(
-      `drawtext=fontfile=${OVERLAY_FONT_FILE}:textfile='${escapeFilterPath(filePath)}':expansion=none:fontcolor=white@${opacity}:fontsize=${wmFontSize}:x=w-tw-28:y=h*0.08`
+      `drawtext=fontfile=${OVERLAY_FONT_FILE}:textfile='${escapeFilterPath(filePath)}':expansion=none:fontcolor=white@${opacity}:fontsize=${smallWmSize}:shadowcolor=black@0.45:shadowx=1:shadowy=1:${coords}`
     );
-    applied.push('brand-watermark');
+    applied.push(`brand-watermark-${wmPos}`);
   }
 
   if (mastering.ctaEnabled && (mastering.ctaLine1?.trim() || mastering.ctaLine2?.trim())) {
@@ -880,7 +898,7 @@ export async function masterMediaFile(
       ctx.onStage?.('analyzing', 'Analyzing video exposure, noise, scenes & loudness', 20);
       analysis = await analyzeMedia(inputPath, signal, {
         detectScenes: canonical === 'creative' && mastering.transitionStyle !== 'none',
-        sampleSeconds: 15,
+        sampleSeconds: 8,
       });
     }
 

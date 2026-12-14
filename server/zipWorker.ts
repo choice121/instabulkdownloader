@@ -20,6 +20,7 @@ import type {
 } from '../src/types/instagram';
 
 const JOBS_DIR = path.join(os.tmpdir(), 'ibd-zip-jobs');
+const JOBS_INDEX_FILE = path.join(JOBS_DIR, 'jobs.json');
 if (!fs.existsSync(JOBS_DIR)) {
   fs.mkdirSync(JOBS_DIR, { recursive: true });
 }
@@ -34,7 +35,127 @@ interface InternalDownloadControl {
   tempFiles: string[];
 }
 
+interface PersistedJobRecord {
+  job: DownloadJobStatus;
+  filePath: string;
+}
+
 const jobRegistry = new Map<string, InternalDownloadControl>();
+let persistTimer: NodeJS.Timeout | null = null;
+
+function flushJobsIndexSync() {
+  try {
+    const records: PersistedJobRecord[] = [];
+    for (const entry of jobRegistry.values()) {
+      records.push({ job: entry.job, filePath: entry.filePath });
+    }
+    const tmpFile = `${JOBS_INDEX_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(records), 'utf8');
+    fs.renameSync(tmpFile, JOBS_INDEX_FILE);
+  } catch {
+    // ignore disk index persistence errors
+  }
+}
+
+function schedulePersistJobs(immediate = false) {
+  if (immediate) {
+    if (persistTimer) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    flushJobsIndexSync();
+    return;
+  }
+  if (persistTimer) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    flushJobsIndexSync();
+  }, 600);
+  persistTimer.unref?.();
+}
+
+function restorePersistedJobs() {
+  let dirty = false;
+  try {
+    if (fs.existsSync(JOBS_INDEX_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(JOBS_INDEX_FILE, 'utf8')) as PersistedJobRecord[];
+      if (Array.isArray(parsed)) {
+        for (const rec of parsed) {
+          const j = rec?.job;
+          if (!j?.jobId || !/^[a-f0-9-]+$/i.test(j.jobId)) continue;
+          const filePath = rec.filePath || path.join(JOBS_DIR, `${j.jobId}.zip`);
+          if (j.status === 'ready') {
+            if (!fs.existsSync(filePath)) {
+              dirty = true;
+              continue;
+            }
+          } else if (j.status === 'processing' || j.status === 'queued') {
+            j.status = 'error';
+            j.error = 'Server restarted before export finished. Please retry.';
+            j.currentLabel = 'Interrupted by restart';
+            dirty = true;
+          }
+          jobRegistry.set(j.jobId, {
+            job: j,
+            filePath,
+            controller: new AbortController(),
+            runs: [],
+            listeners: new Set(),
+            tempFiles: [],
+          });
+        }
+      }
+    }
+  } catch {
+    // ignore corrupt index and fall through to orphan scan
+  }
+
+  // Recover any valid completed ZIP files already sitting on disk (e.g. from before persistence was added)
+  try {
+    const files = fs.readdirSync(JOBS_DIR);
+    for (const f of files) {
+      const match = f.match(/^([a-f0-9-]{36})\.zip$/i);
+      if (!match) continue;
+      const jobId = match[1];
+      if (jobRegistry.has(jobId)) continue;
+      const fullPath = path.join(JOBS_DIR, f);
+      const stat = fs.statSync(fullPath);
+      if (stat.size < 1024) continue;
+      const job: DownloadJobStatus = {
+        jobId,
+        status: 'ready',
+        destination: 'zip',
+        totalItems: 1,
+        processedItems: 1,
+        totalFiles: 1,
+        processedFiles: 1,
+        failedFiles: 0,
+        bytesDownloaded: stat.size,
+        speedBps: 0,
+        percent: 100,
+        currentLabel: 'Ready to save (recovered)',
+        fileName: `archive_${jobId.slice(0, 8)}.zip`,
+        downloadUrl: `/api/v1/download/${jobId}/file`,
+        createdAt: Math.round(stat.mtimeMs || Date.now()),
+      };
+      jobRegistry.set(jobId, {
+        job,
+        filePath: fullPath,
+        controller: new AbortController(),
+        runs: [],
+        listeners: new Set(),
+        tempFiles: [],
+      });
+      dirty = true;
+    }
+  } catch {
+    // ignore scan errors
+  }
+
+  if (dirty) flushJobsIndexSync();
+}
+
+restorePersistedJobs();
 
 function cleanupTempFiles(paths: string[]) {
   for (const p of paths) {
@@ -44,9 +165,10 @@ function cleanupTempFiles(paths: string[]) {
   }
 }
 
-// Clean up expired jobs older than 2 hours periodically
+// Clean up expired jobs older than 6 hours periodically
 setInterval(() => {
-  const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+  const cutoff = Date.now() - 6 * 60 * 60 * 1000;
+  let removed = false;
   for (const [jobId, entry] of jobRegistry.entries()) {
     if (entry.job.createdAt < cutoff) {
       if (entry.filePath && fs.existsSync(entry.filePath)) {
@@ -54,11 +176,16 @@ setInterval(() => {
       }
       cleanupTempFiles(entry.tempFiles);
       jobRegistry.delete(jobId);
+      removed = true;
     }
   }
+  if (removed) schedulePersistJobs(true);
 }, 15 * 60 * 1000).unref();
 
 function emitJobUpdate(entry: InternalDownloadControl) {
+  const isTerminal =
+    entry.job.status === 'ready' || entry.job.status === 'error' || entry.job.status === 'cancelled';
+  schedulePersistJobs(isTerminal);
   for (const listener of entry.listeners) {
     try {
       listener(entry.job);
@@ -537,6 +664,7 @@ export function startDownloadJob(items: InstagramMediaItem[], options: DownloadO
     tempFiles: [],
   };
   jobRegistry.set(jobId, entry);
+  schedulePersistJobs(true);
 
   void processZipJob(entry, items, options, hasYouTube, hasTikTokMissing, hasInstagramMissing);
 
@@ -686,10 +814,9 @@ async function processZipJob(
     throttledEmit(true);
 
     const completedItemIndices = new Set<number>();
-    const concurrency = 5;
-    let cursor = 0;
-
     const masteringActive = isMasteringRequired(options.mastering);
+    const concurrency = masteringActive ? 2 : 5;
+    let cursor = 0;
 
     const worker = async () => {
       while (cursor < tasks.length) {
@@ -722,12 +849,17 @@ async function processZipJob(
               {
                 ext: safeExt,
                 subtitlesText: task.subtitlesText,
-                mastering: options.mastering,
+                // Skip redundant 3rd-pass SSIM/ebur128 QA decode inside bulk ZIPs for 2-3x faster processing
+                mastering: { ...options.mastering, runQa: false },
                 seedIndex: task.itemIndex,
               },
               controller.signal
             );
             if (controller.signal.aborted) return;
+            const outStat = await fs.promises.stat(masteredPath).catch(() => null);
+            if (!outStat || outStat.size === 0) {
+              throw new Error('Processed output file was empty.');
+            }
             if (fs.existsSync(partPath)) fs.unlink(partPath, () => {});
             finalArchiveFile = masteredPath;
           }
@@ -809,6 +941,20 @@ async function processZipJob(
     await archive.finalize();
     await finishPromise;
 
+    const hasSidecarFiles = Boolean(
+      options.includeSubtitles || options.includeCaptions || options.includeMetadata || options.includeCsv
+    );
+    if (tasks.length > 0 && completedItemIndices.size === 0 && job.failedFiles > 0 && !hasSidecarFiles) {
+      if (fs.existsSync(zipPath)) fs.unlink(zipPath, () => {});
+      const sampleReason = job.failures?.[0]?.reason || 'All media files failed to process.';
+      job.status = 'error';
+      job.error = `All ${job.failedFiles} files failed: ${sampleReason}`;
+      job.currentLabel = 'Export failed';
+      job.downloadUrl = undefined;
+      throttledEmit(true);
+      return;
+    }
+
     job.status = 'ready';
     job.percent = 100;
     job.processedItems = workingItems.length;
@@ -836,6 +982,27 @@ async function processZipJob(
 export function getDownloadJob(jobId: string): DownloadJobStatus | null {
   if (!/^[a-f0-9-]+$/i.test(jobId)) return null;
   return jobRegistry.get(jobId)?.job || null;
+}
+
+export function listDownloadJobs(): DownloadJobStatus[] {
+  return Array.from(jobRegistry.values())
+    .map((entry) => entry.job)
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+    .slice(0, 30);
+}
+
+export function deleteDownloadJob(jobId: string): boolean {
+  if (!/^[a-f0-9-]+$/i.test(jobId)) return false;
+  const entry = jobRegistry.get(jobId);
+  if (!entry) return false;
+  entry.controller.abort();
+  if (entry.filePath && fs.existsSync(entry.filePath)) {
+    fs.unlink(entry.filePath, () => {});
+  }
+  cleanupTempFiles(entry.tempFiles);
+  jobRegistry.delete(jobId);
+  schedulePersistJobs(true);
+  return true;
 }
 
 export async function abortDownloadJob(jobId: string): Promise<DownloadJobStatus | null> {

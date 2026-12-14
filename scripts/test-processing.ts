@@ -196,7 +196,7 @@ async function main() {
       }),
     });
     assert.equal(creativeRes.effectiveProfile, 'creative');
-    assert.ok(creativeRes.operationsApplied.includes('brand-watermark'));
+    assert.ok(creativeRes.operationsApplied.includes('brand-watermark-bottom-left'));
     assert.ok(creativeRes.operationsApplied.includes('scene-transitions-dissolve'), 'Should detect scenes & apply dissolve');
     assert.equal(creativeRes.qa?.passed, true);
     console.log('PASS 6: Creative Edit (scene transitions + injection-safe textfile watermark) ->', {
@@ -257,7 +257,7 @@ async function main() {
         brandWatermarkText: 'Studio 100%',
       }),
     });
-    assert.ok(imgRes.operationsApplied.includes('brand-watermark'));
+    assert.ok(imgRes.operationsApplied.includes('brand-watermark-bottom-left'));
     const imgProbe = await probeMediaDetailed(imgOut);
     assert.equal(imgProbe.width, 1080);
     assert.equal(imgProbe.height, 1080);

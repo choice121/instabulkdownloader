@@ -1,4 +1,4 @@
-import { Download, Type, X } from 'lucide-react';
+import { Download, Loader2, Type, X } from 'lucide-react';
 import type { ExportDestination } from '../types/instagram';
 
 interface BatchDockProps {
@@ -6,6 +6,7 @@ interface BatchDockProps {
   totalSlides: number;
   undownloadedSelectedCount: number;
   destination: ExportDestination;
+  busy?: boolean;
   onQuickExport: () => void;
   onOpenDrawer: () => void;
   onSkipArchived: () => void;
@@ -17,6 +18,7 @@ export function BatchDock({
   totalSlides,
   undownloadedSelectedCount,
   destination,
+  busy = false,
   onQuickExport,
   onOpenDrawer,
   onSkipArchived,
@@ -69,16 +71,19 @@ export function BatchDock({
 
           <button
             type="button"
+            disabled={busy}
             onClick={onQuickExport}
-            className="accent-btn inline-flex items-center gap-1.5 rounded-lg px-4 py-1.5 text-xs font-semibold"
+            className="accent-btn inline-flex items-center gap-1.5 rounded-lg px-4 py-1.5 text-xs font-semibold disabled:opacity-60"
           >
-            <Download className="h-3.5 w-3.5" />
+            {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
             <span>
-              {destination === 'folder'
-                ? 'Auto-Save'
-                : destination === 'metadata'
-                  ? 'Export CSV/JSON'
-                  : 'Auto-Save ZIP'}
+              {busy
+                ? 'Starting…'
+                : destination === 'folder'
+                  ? 'Auto-Save'
+                  : destination === 'metadata'
+                    ? 'Export CSV/JSON'
+                    : 'Auto-Save ZIP'}
             </span>
           </button>
         </div>

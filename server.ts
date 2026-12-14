@@ -41,8 +41,10 @@ import {
 } from './server/processingJobs';
 import {
   abortDownloadJob,
+  deleteDownloadJob,
   getDownloadJob,
   getDownloadJobFile,
+  listDownloadJobs,
   startDownloadJob,
   subscribeDownloadJob,
 } from './server/zipWorker';
@@ -1120,12 +1122,21 @@ async function startServer() {
   app.post('/api/v1/download/start', handleDownloadStart);
   app.post('/api/v1/instagram/download', handleDownloadStart);
 
+  app.get('/api/v1/downloads', (_req, res) => {
+    return res.json({ jobs: listDownloadJobs() });
+  });
+
   app.get(['/api/v1/download/:jobId', '/api/v1/instagram/download/:jobId'], (req, res) => {
     const job = getDownloadJob(req.params.jobId);
     if (!job) {
       return res.status(404).json({ error: 'Download job not found or expired.' });
     }
     return res.json(job);
+  });
+
+  app.delete('/api/v1/download/:jobId', (req, res) => {
+    const ok = deleteDownloadJob(req.params.jobId);
+    return res.json({ ok });
   });
 
   // SSE live updates for ZIP packaging progress
@@ -1181,7 +1192,13 @@ async function startServer() {
     if (!fileInfo) {
       return res.status(404).json({ error: 'Archive file not ready or expired.' });
     }
-    return res.download(fileInfo.filePath, fileInfo.fileName);
+    const ext = path.extname(fileInfo.fileName).toLowerCase();
+    if (ext === '.zip') {
+      res.setHeader('Content-Type', 'application/zip');
+    }
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.download(fileInfo.filePath, fileInfo.fileName, { acceptRanges: true });
   });
 
   // Vite dev middleware vs production static dist

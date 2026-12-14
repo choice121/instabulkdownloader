@@ -50,9 +50,11 @@ import {
   loadDirectoryHandle,
   loadSettingsSync,
   loadStudioData,
+  loadWorkspaceState,
   recordDownloadedItems,
   removeDownloadedRecord,
   saveDirectoryHandle,
+  saveWorkspaceState,
   saveSettingsSync,
   toggleBookmarkRecord,
   upsertHistoryEntry,
@@ -165,6 +167,7 @@ export default function App() {
   const [slideSelections, setSlideSelections] = useState<Record<string, number[]>>({});
   const [inspectedItem, setInspectedItem] = useState<InstagramMediaItem | null>(null);
   const [exportDrawerOpen, setExportDrawerOpen] = useState(false);
+  const [isStartingExport, setIsStartingExport] = useState(false);
 
   // Jobs & Batch Queue
   const [downloadJobs, setDownloadJobs] = useState<DownloadJobStatus[]>([]);
@@ -181,6 +184,8 @@ export default function App() {
   const jobOptionsRef = useRef<Map<string, DownloadOptions>>(new Map());
   const batchAbortRef = useRef<boolean>(false);
   const deepLinkedRef = useRef<boolean>(false);
+  const exportStartLockRef = useRef<boolean>(false);
+  const workspaceHydratedRef = useRef<boolean>(false);
 
   const addToast = useCallback((text: string, tone: 'info' | 'success' | 'error' = 'info') => {
     const id = Date.now() + Math.floor(Math.random() * 10000);
@@ -217,6 +222,41 @@ export default function App() {
       setDownloaded(data.downloaded);
       setRecentPastedLinks((prev) => seedPastedLinksFromHistory(data.history, prev));
     });
+    const params = new URLSearchParams(window.location.search);
+    const hasDeepLink = Boolean(params.get('jobId')?.trim() || params.get('u')?.trim() || params.get('q')?.trim());
+    void loadWorkspaceState().then((saved) => {
+      if (saved && !hasDeepLink) {
+        if (saved.platform) setPlatform(saved.platform);
+        if (typeof saved.query === 'string') setQuery(saved.query);
+        if (saved.activeTab) setActiveTab(saved.activeTab);
+        if (saved.activeView) setActiveView(saved.activeView);
+        if (saved.profile !== undefined) setProfile(saved.profile);
+        if (Array.isArray(saved.items)) setItems(saved.items);
+        if (typeof saved.hasMore === 'boolean') setHasMore(saved.hasMore);
+        if (Array.isArray(saved.selectedIds)) setSelectedIds(new Set(saved.selectedIds));
+        if (saved.slideSelections && typeof saved.slideSelections === 'object') {
+          setSlideSelections(saved.slideSelections);
+        }
+        if (saved.filters) setFilters({ ...DEFAULT_FILTERS, ...saved.filters });
+      }
+      workspaceHydratedRef.current = true;
+    });
+    void fetch('/api/v1/downloads')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { jobs?: DownloadJobStatus[] } | null) => {
+        if (!data?.jobs?.length) return;
+        setDownloadJobs((prev) => {
+          const map = new Map<string, DownloadJobStatus>();
+          for (const j of prev) map.set(j.jobId, j);
+          for (const j of data.jobs!) {
+            if (!map.has(j.jobId)) map.set(j.jobId, j);
+          }
+          return Array.from(map.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        });
+      })
+      .catch(() => {
+        // ignore transient fetch errors
+      });
     void loadDirectoryHandle<FileSystemDirectoryHandleLike>().then(async (savedHandle) => {
       if (!savedHandle) return;
       // Verify handle is still usable without prompting on mount; permission prompt runs on user click if needed
@@ -227,6 +267,26 @@ export default function App() {
     });
     void refreshSystemStatus();
   }, [refreshSystemStatus]);
+
+  // Persist workspace state to IndexedDB so browser refreshes never lose loaded properties, selections, or active view
+  useEffect(() => {
+    if (!workspaceHydratedRef.current) return;
+    const timer = window.setTimeout(() => {
+      void saveWorkspaceState({
+        platform,
+        query,
+        activeTab,
+        activeView,
+        profile,
+        items,
+        hasMore,
+        selectedIds: Array.from(selectedIds),
+        slideSelections,
+        filters,
+      });
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [platform, query, activeTab, activeView, profile, items, hasMore, selectedIds, slideSelections, filters]);
 
   // Global Studio paste detector when user pastes anywhere outside an active text input
   useEffect(() => {
@@ -764,15 +824,19 @@ export default function App() {
   const downloadArchiveSafely = useCallback(
     async (downloadUrl: string, fileName: string) => {
       try {
-        const res = await fetchVerifiedNonHtmlResponse(downloadUrl, { cache: 'no-store' }, 3);
-        const blob = await res.blob();
-        await assertNonHtmlBlob(blob, fileName);
-        triggerBrowserBlobDownload(blob, fileName);
+        // Stream natively through the browser download manager instead of buffering 200-400MB into JS RAM
+        const a = document.createElement('a');
+        a.href = downloadUrl;
+        a.download = fileName;
+        a.rel = 'noopener';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
       } catch (err) {
         addToast(
           err instanceof Error
             ? `${fileName}: ${err.message}`
-            : `Could not download ${fileName}. Click Download File in Queue to retry.`,
+            : `Could not download ${fileName}. Tap Download ZIP in Queue to retry.`,
           'error'
         );
       }
@@ -866,6 +930,26 @@ export default function App() {
     },
     [addToast, downloadArchiveSafely]
   );
+
+  // Resume live progress tracking for any active server ZIP jobs recovered after a page refresh
+  useEffect(() => {
+    for (const job of downloadJobs) {
+      if (job.destination !== 'zip') continue;
+      if (job.status !== 'processing' && job.status !== 'queued') continue;
+      if (downloadEsMapRef.current.has(job.jobId)) continue;
+      if (!/^[a-f0-9-]+$/i.test(job.jobId)) continue;
+      watchDownloadJob(job, jobItemsRef.current.get(job.jobId) || [], jobOptionsRef.current.get(job.jobId) || {
+        destination: 'zip',
+        quality: 'original',
+        organizeFolders: true,
+        includeCaptions: false,
+        includeMetadata: false,
+        includeCsv: false,
+        metadataOnly: false,
+        zipName: job.fileName.replace(/\.zip$/i, '') || 'media_archive',
+      });
+    }
+  }, [downloadJobs, watchDownloadJob]);
 
   // Unified Export Dispatcher (Direct Folder vs Streaming ZIP vs Metadata)
   const startExport = useCallback(
@@ -979,6 +1063,9 @@ export default function App() {
       }
 
       // Server Streaming ZIP or Metadata Export
+      if (exportStartLockRef.current) return;
+      exportStartLockRef.current = true;
+      setIsStartingExport(true);
       try {
         const res = await fetch('/api/v1/download/start', {
           method: 'POST',
@@ -997,6 +1084,9 @@ export default function App() {
         watchDownloadJob(job, targetItems, effectiveOptions);
       } catch (err) {
         addToast(err instanceof Error ? err.message : 'Export failed.', 'error');
+      } finally {
+        exportStartLockRef.current = false;
+        setIsStartingExport(false);
       }
     },
     [addToast, applyResolvedStreamUrl, dirHandle, downloadedMap, watchDownloadJob]
@@ -1541,12 +1631,14 @@ export default function App() {
             <QueueView
               downloadJobs={downloadJobs}
               batchQueue={batchQueue}
-              onDownloadFile={(url, name) => void downloadArchiveSafely(url, name)}
               onCancelDownload={(jobId) => void handleCancelDownload(jobId)}
               onRetryFailed={handleRetryFailed}
-              onRemoveJob={(jobId) =>
-                setDownloadJobs((prev) => prev.filter((j) => j.jobId !== jobId))
-              }
+              onRemoveJob={(jobId) => {
+                setDownloadJobs((prev) => prev.filter((j) => j.jobId !== jobId));
+                if (/^[a-f0-9-]+$/i.test(jobId)) {
+                  void fetch(`/api/v1/download/${jobId}`, { method: 'DELETE' }).catch(() => {});
+                }
+              }}
               onCancelBatch={() => {
                 batchAbortRef.current = true;
                 void handleCancelInspect();
@@ -1692,6 +1784,7 @@ export default function App() {
           totalSlides={selectedSlidesTotal}
           undownloadedSelectedCount={Math.max(0, selectedItems.length - alreadyDownloadedSelectedCount)}
           destination={settings.defaultDestination}
+          busy={isStartingExport}
           onQuickExport={handleQuickExportFromDock}
           onOpenDrawer={() => setExportDrawerOpen(true)}
           onSkipArchived={() => {

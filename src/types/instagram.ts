@@ -111,6 +111,7 @@ export type MasteringAudioNormMode = 'off' | 'auto' | 'ebu-r128' | 'dynaudnorm';
 export type MasteringAudioDenoiseMode = 'off' | 'auto' | 'light';
 export type CtaPosition = 'auto' | 'top-safe' | 'lower-safe';
 export type CtaStyle = 'auto' | 'frosted-dark' | 'crisp-light' | 'midnight-accent' | 'shadow-clean';
+export type BrandWatermarkPosition = 'top-right' | 'top-left' | 'bottom-left' | 'bottom-right';
 
 export interface MasteringOptions {
   profile: MasteringProfile;
@@ -127,6 +128,7 @@ export interface MasteringOptions {
   brandWatermarkEnabled?: boolean;
   brandWatermarkText?: string;
   brandWatermarkOpacity?: number;
+  brandWatermarkPosition?: BrandWatermarkPosition;
   ctaEnabled?: boolean;
   ctaLine1?: string;
   ctaLine2?: string;

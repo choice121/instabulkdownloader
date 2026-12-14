@@ -979,19 +979,30 @@ export async function downloadFileChunked(
       }
       const start = loaded;
       const end = Math.min(total - 1, start + chunkSize - 1);
-      const res = await fetchRange(start, end);
+      
+      let res: Response;
+      try {
+        res = await fetchRange(start, end);
+      } catch (err) {
+        if (opts?.signal?.aborted) {
+          throw Object.assign(new Error('Download paused — progress saved.'), { name: 'AbortError' });
+        }
+        // Network dropped mid-loop — pause gracefully with saved progress intact
+        throw Object.assign(new Error('Network offline or unstable. Tap Resume ZIP to continue where it stopped.'), {
+          name: 'AbortError',
+        });
+      }
+
       const contentRange = res.headers.get('content-range');
       if (contentRange) {
         const m = contentRange.match(/\/(\d+)$/);
         const serverTotal = m ? Number.parseInt(m[1], 10) : total;
         if (serverTotal !== total) {
-          // Server archive changed size; reset cache and fail cleanly for fresh retry
           await clearCachedDownload(url);
           throw new Error('Archive updated on server. Please tap Download again.');
         }
       }
       if (res.status === 200) {
-        // Server ignored Range and sent full file from byte 0
         const fullBuf = new Uint8Array(await res.arrayBuffer());
         parts = [fullBuf.slice().buffer];
         loaded = fullBuf.byteLength;
@@ -1001,7 +1012,9 @@ export async function downloadFileChunked(
       }
       const buf = new Uint8Array(await res.arrayBuffer());
       if (buf.byteLength === 0) {
-        throw new Error('Connection dropped mid-download. Tap Resume to continue where it stopped.');
+        throw Object.assign(new Error('Connection interrupted. Tap Resume ZIP to continue.'), {
+          name: 'AbortError',
+        });
       }
       const chunkBuf = buf.slice().buffer;
       parts.push(chunkBuf);

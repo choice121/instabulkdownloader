@@ -266,7 +266,23 @@ export default function App() {
           for (const j of data.jobs!) {
             if (!map.has(j.jobId)) map.set(j.jobId, j);
           }
-          return Array.from(map.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+          const sorted = Array.from(map.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+          const latestReady = sorted.find((j) => j.status === 'ready' && j.downloadUrl && !autoSavedJobsRef.current.has(j.jobId));
+          if (latestReady && latestReady.downloadUrl) {
+            pendingAutoSaveRef.current.add(latestReady.jobId);
+            autoSavedJobsRef.current.add(latestReady.jobId);
+            window.setTimeout(() => {
+              void runChunkedSave(
+                latestReady.jobId,
+                latestReady.downloadUrl!,
+                latestReady.fileName,
+                latestReady.bytesDownloaded || undefined,
+                false,
+                true
+              );
+            }, 600);
+          }
+          return sorted;
         });
       })
       .catch(() => {

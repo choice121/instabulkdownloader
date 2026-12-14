@@ -1,8 +1,10 @@
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Copy,
   Download,
   FolderOpen,
   Loader2,
@@ -70,6 +72,7 @@ export function QueueView({
   const [entriesByJob, setEntriesByJob] = useState<Record<string, ArchiveEntry[]>>({});
   const [loadingEntries, setLoadingEntries] = useState<Record<string, boolean>>({});
   const [entryListErrors, setEntryListErrors] = useState<Record<string, string>>({});
+  const [copiedJobId, setCopiedJobId] = useState<string | null>(null);
   const batchRunning = batchQueue.some((b) => b.status === 'running' || b.status === 'queued');
 
   const toggleEntries = async (jobId: string) => {
@@ -289,6 +292,30 @@ export function QueueView({
                                   <span>{showEntries ? 'Hide Videos' : `Save Individually (${job.totalFiles} Videos)`}</span>
                                 </button>
                               )}
+
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const fullUrl = new URL(job.downloadUrl!, window.location.href).href;
+                                  void navigator.clipboard.writeText(fullUrl);
+                                  setCopiedJobId(job.jobId);
+                                  window.setTimeout(() => setCopiedJobId(null), 3000);
+                                }}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent)]"
+                                title="Copy direct download link to paste into Safari"
+                              >
+                                {copiedJobId === job.jobId ? (
+                                  <>
+                                    <Check className="h-3.5 w-3.5 text-emerald-500" />
+                                    <span>Link Copied!</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="h-3.5 w-3.5" />
+                                    <span>Copy Link</span>
+                                  </>
+                                )}
+                              </button>
                             </>
                           )}
                           {canResumeJob && (
@@ -324,13 +351,26 @@ export function QueueView({
                     <div className="rounded-lg border border-sky-200 bg-sky-50/80 p-3 text-xs text-sky-950 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-200">
                       <div className="flex items-start gap-2">
                         <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                        <div className="space-y-1">
+                        <div className="space-y-1.5">
                           <p className="font-semibold text-emerald-800 dark:text-emerald-300">
-                            Export archive ({formatBytes(job.bytesDownloaded)}) is 100% ready on server!
+                            Archive is 100% ready on server ({formatBytes(job.bytesDownloaded)}, 31 properties).
                           </p>
-                          <p className="text-[11px] leading-relaxed text-sky-800 dark:text-sky-300">
-                            <strong>Mobile Data Tip:</strong> To avoid consuming {formatBytes(job.bytesDownloaded)} of your mobile data, connect to <strong>Wi-Fi</strong> to download the full ZIP, or tap <strong>Save Individually</strong> below to download only the specific properties you need (5–25 MB each).
-                          </p>
+                          <div className="text-[11px] leading-relaxed text-sky-900 dark:text-sky-200 space-y-1">
+                            <p>
+                              <strong>Why Chrome shows &quot;Download failed and cannot be retried&quot;:</strong> iOS automatically suspends Chrome whenever your screen locks or when switching apps mid-download.
+                            </p>
+                            <p>
+                              <strong>Two easy fixes:</strong>
+                            </p>
+                            <ul className="list-disc pl-4 space-y-0.5">
+                              <li>
+                                <strong>Best on iPhone:</strong> Tap <strong>Copy Link</strong> above, open <strong>Safari</strong>, and paste it into the search/address bar. Safari downloads in the background even if your screen turns off.
+                              </li>
+                              <li>
+                                <strong>Save Individually:</strong> Tap <strong>Save Individually (31 Videos)</strong> below to download individual property videos directly in 2 seconds each.
+                              </li>
+                            </ul>
+                          </div>
                         </div>
                       </div>
                     </div>

@@ -1245,7 +1245,7 @@ async function startServer() {
     const safeName = entry.fileName.replace(/["\\\r\n]/g, '_');
     res.setHeader('Content-Type', mimeMap[ext] || 'application/octet-stream');
     res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
-    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Cache-Control', 'private, max-age=0, must-revalidate');
 
     if (entry.compressMethod !== 0) {
       return res.status(415).json({ error: 'Compressed entry streaming unsupported; download the ZIP.' });
@@ -1284,8 +1284,22 @@ async function startServer() {
       res.setHeader('Content-Type', 'application/zip');
     }
     res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader('Cache-Control', 'no-store');
-    return res.download(fileInfo.filePath, fileInfo.fileName, { acceptRanges: true });
+    // Using private, must-revalidate allows WebKit and Chrome iOS to generate resumeData
+    // while preventing intermediate shared proxies from caching user data
+    res.setHeader('Cache-Control', 'private, max-age=0, must-revalidate');
+    try {
+      const stat = fs.statSync(fileInfo.filePath);
+      const strongEtag = `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+      res.setHeader('ETag', strongEtag);
+      res.setHeader('Last-Modified', stat.mtime.toUTCString());
+    } catch {
+      // fallback if stat fails
+    }
+    return res.download(fileInfo.filePath, fileInfo.fileName, {
+      acceptRanges: true,
+      etag: false,
+      lastModified: false,
+    });
   });
 
   // Vite dev middleware vs production static dist

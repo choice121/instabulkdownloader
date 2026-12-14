@@ -9,3 +9,4 @@ coverage/
 .aistudio/
 bun.lock
 public/assets/
+*.keystore

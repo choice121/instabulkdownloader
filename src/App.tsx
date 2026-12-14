@@ -1,0 +1,1776 @@
+import { Bookmark, Check, Download, ExternalLink, Loader2, ShieldCheck } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BatchDock } from './components/BatchDock';
+import { CommandBar } from './components/CommandBar';
+import { ExportDrawer } from './components/ExportDrawer';
+import { FilterToolbar } from './components/FilterToolbar';
+import { HistoryView } from './components/HistoryView';
+import { InspectorModal } from './components/InspectorModal';
+import { MediaGrid } from './components/MediaGrid';
+import { MediaTable } from './components/MediaTable';
+import { QueueView } from './components/QueueView';
+import { SettingsView } from './components/SettingsView';
+import { StudioSidebar } from './components/StudioSidebar';
+import { useThemeState } from './components/ThemeControls';
+import { TopBar } from './components/TopBar';
+import {
+  cleanHandlePreview,
+  detectPlatformFromInput,
+  formatCount,
+  proxyDownloadUrl,
+  proxyMediaUrl,
+} from './lib/format';
+import {
+  assertNonHtmlBlob,
+  ensureDirectoryPermission,
+  fetchVerifiedNonHtmlResponse,
+  isDirectoryPickerBlockedError,
+  isFileSystemAccessSupported,
+  pickLocalDirectory,
+  runDirectBrowserDownloads,
+  runDirectFolderSave,
+  triggerBrowserBlobDownload,
+  writeBlobOrResponseToFolder,
+  type FileSystemDirectoryHandleLike,
+} from './lib/folderSaver';
+import {
+  clearRecentPastedLinks,
+  loadRecentPastedLinks,
+  recordPastedLinksFromText,
+  removeRecentPastedLink,
+  seedPastedLinksFromHistory,
+} from './lib/pastedLinks';
+import {
+  clearDirectoryHandle,
+  clearDownloadedHistory,
+  deleteHistoryEntry,
+  exportStudioBackup,
+  getDownloadedKey,
+  importStudioBackup,
+  loadDirectoryHandle,
+  loadSettingsSync,
+  loadStudioData,
+  recordDownloadedItems,
+  removeDownloadedRecord,
+  saveDirectoryHandle,
+  saveSettingsSync,
+  toggleBookmarkRecord,
+  upsertHistoryEntry,
+} from './lib/storage';
+import type {
+  BatchIntakeItem,
+  DisplayMode,
+  DownloadedRecord,
+  DownloadJobStatus,
+  DownloadOptions,
+  FilterState,
+  HistoryEntry,
+  InspectJobStatus,
+  InspectTab,
+  InstagramMediaItem,
+  InstagramProfile,
+  PlatformType,
+  RecentPastedLink,
+  SavedCreator,
+  StudioSettings,
+  StudioView,
+  SystemStatusResponse,
+} from './types/instagram';
+
+interface ToastMessage {
+  id: number;
+  text: string;
+  tone: 'info' | 'success' | 'error';
+}
+
+interface TabCacheEntry {
+  profile: InstagramProfile | null;
+  items: InstagramMediaItem[];
+  hasMore: boolean;
+}
+
+const DEFAULT_FILTERS: FilterState = {
+  search: '',
+  typeFilter: 'all',
+  sortBy: 'newest',
+  dateRange: 'all',
+  customFrom: '',
+  customTo: '',
+  minViews: 0,
+  minLikes: 0,
+  hideDownloaded: false,
+};
+
+function defaultTabForPlatform(p: PlatformType): InspectTab {
+  if (p === 'youtube') return 'videos';
+  if (p === 'tiktok') return 'tiktoks';
+  return 'posts';
+}
+
+function buildQueryKey(query: string, platform: PlatformType): string {
+  return `${platform}:${query.trim().toLowerCase()}`;
+}
+
+export default function App() {
+  const { theme, setTheme, mode, setMode } = useThemeState();
+  const [settings, setSettings] = useState<StudioSettings>(() => loadSettingsSync());
+  const [activeView, setActiveView] = useState<StudioView>('studio');
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
+
+  // Local IndexedDB & recent pasted links registries
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const [bookmarks, setBookmarks] = useState<SavedCreator[]>([]);
+  const [downloaded, setDownloaded] = useState<DownloadedRecord[]>([]);
+  const [recentPastedLinks, setRecentPastedLinks] = useState<RecentPastedLink[]>(() => loadRecentPastedLinks());
+  const [systemStatus, setSystemStatus] = useState<SystemStatusResponse | null>(null);
+  const [poolBusy, setPoolBusy] = useState(false);
+
+  // Direct Folder Save directory handle
+  const [dirHandle, setDirHandle] = useState<FileSystemDirectoryHandleLike | null>(null);
+  const fsSupported = useMemo(() => isFileSystemAccessSupported(), []);
+
+  // Workspace inspect state
+  const [platform, setPlatform] = useState<PlatformType>(() => {
+    const params = new URLSearchParams(window.location.search);
+    const u = params.get('u') || params.get('q') || '';
+    return detectPlatformFromInput(u) || 'instagram';
+  });
+  const [query, setQuery] = useState<string>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('u') || params.get('q') || '';
+  });
+  const [fetchLimit, setFetchLimit] = useState<number>(50);
+  const [activeTab, setActiveTab] = useState<InspectTab>(() => {
+    const params = new URLSearchParams(window.location.search);
+    const u = params.get('u') || params.get('q') || '';
+    return defaultTabForPlatform(detectPlatformFromInput(u) || 'instagram');
+  });
+
+  const [cacheQueryKey, setCacheQueryKey] = useState<string>('');
+  const [tabCache, setTabCache] = useState<Partial<Record<InspectTab, TabCacheEntry>>>({});
+  const [profile, setProfile] = useState<InstagramProfile | null>(null);
+  const [items, setItems] = useState<InstagramMediaItem[]>([]);
+  const [hasMore, setHasMore] = useState(false);
+
+  const [inspectJob, setInspectJob] = useState<InspectJobStatus | null>(null);
+  const [inspectLoading, setInspectLoading] = useState(false);
+  const [inspectError, setInspectError] = useState<string | null>(null);
+
+  // Filtering, View & Selection
+  const [filters, setFilters] = useState<FilterState>(DEFAULT_FILTERS);
+  const [displayMode, setDisplayMode] = useState<DisplayMode>('grid');
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [slideSelections, setSlideSelections] = useState<Record<string, number[]>>({});
+  const [inspectedItem, setInspectedItem] = useState<InstagramMediaItem | null>(null);
+  const [exportDrawerOpen, setExportDrawerOpen] = useState(false);
+
+  // Jobs & Batch Queue
+  const [downloadJobs, setDownloadJobs] = useState<DownloadJobStatus[]>([]);
+  const [batchQueue, setBatchQueue] = useState<BatchIntakeItem[]>([]);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const lastSelectedIdRef = useRef<string | null>(null);
+  const inspectEsRef = useRef<EventSource | null>(null);
+  const inspectPollRef = useRef<number | null>(null);
+  const downloadEsMapRef = useRef<Map<string, EventSource>>(new Map());
+  const folderAbortMapRef = useRef<Map<string, AbortController>>(new Map());
+  const jobItemsRef = useRef<Map<string, InstagramMediaItem[]>>(new Map());
+  const jobOptionsRef = useRef<Map<string, DownloadOptions>>(new Map());
+  const batchAbortRef = useRef<boolean>(false);
+  const deepLinkedRef = useRef<boolean>(false);
+
+  const addToast = useCallback((text: string, tone: 'info' | 'success' | 'error' = 'info') => {
+    const id = Date.now() + Math.floor(Math.random() * 10000);
+    setToasts((prev) => [...prev.slice(-3), { id, text, tone }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4500);
+  }, []);
+
+  const updateSettings = useCallback((next: StudioSettings) => {
+    setSettings(next);
+    saveSettingsSync(next);
+  }, []);
+
+  const refreshSystemStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/v1/system/status');
+      if (!res.ok) return;
+      const data = (await res.json()) as SystemStatusResponse;
+      setSystemStatus(data);
+    } catch {
+      // ignore offline transient fetch
+    }
+  }, []);
+
+  const handlePastedTextDetected = useCallback((text: string) => {
+    setRecentPastedLinks((prev) => recordPastedLinksFromText(text, prev).links);
+  }, []);
+
+  useEffect(() => {
+    void loadStudioData().then((data) => {
+      setHistory(data.history);
+      setBookmarks(data.bookmarks);
+      setDownloaded(data.downloaded);
+      setRecentPastedLinks((prev) => seedPastedLinksFromHistory(data.history, prev));
+    });
+    void loadDirectoryHandle<FileSystemDirectoryHandleLike>().then(async (savedHandle) => {
+      if (!savedHandle) return;
+      // Verify handle is still usable without prompting on mount; permission prompt runs on user click if needed
+      const perm = await ensureDirectoryPermission(savedHandle, false);
+      if (perm || typeof savedHandle.requestPermission === 'function') {
+        setDirHandle(savedHandle);
+      }
+    });
+    void refreshSystemStatus();
+  }, [refreshSystemStatus]);
+
+  // Global Studio paste detector when user pastes anywhere outside an active text input
+  useEffect(() => {
+    const onWindowPaste = (e: ClipboardEvent) => {
+      if (activeView !== 'studio') return;
+      const target = e.target as HTMLElement | null;
+      const isTextField =
+        target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA' || target?.isContentEditable;
+      if (isTextField) return;
+      const pasted = e.clipboardData?.getData('text') || '';
+      if (!pasted.trim()) return;
+      const res = recordPastedLinksFromText(pasted);
+      if (res.detectedCount === 0) return;
+      setRecentPastedLinks(res.links);
+      if (res.detectedCount === 1 && res.firstDetected) {
+        setPlatform(res.firstDetected.platform);
+        setQuery(res.firstDetected.url);
+        searchInputRef.current?.focus();
+        addToast(`Detected pasted ${res.firstDetected.platform} link`, 'info');
+      } else {
+        addToast(`Saved ${res.detectedCount} pasted links to suggestions`, 'info');
+      }
+    };
+    window.addEventListener('paste', onWindowPaste);
+    return () => window.removeEventListener('paste', onWindowPaste);
+  }, [activeView, addToast]);
+
+  useEffect(() => {
+    return () => {
+      inspectEsRef.current?.close();
+      if (inspectPollRef.current) window.clearInterval(inspectPollRef.current);
+      downloadEsMapRef.current.forEach((es) => es.close());
+      folderAbortMapRef.current.forEach((ctrl) => ctrl.abort());
+    };
+  }, []);
+
+  const downloadedMap = useMemo(() => {
+    const map = new Map<string, DownloadedRecord>();
+    for (const rec of downloaded) {
+      map.set(rec.key, rec);
+    }
+    return map;
+  }, [downloaded]);
+
+  // Filtered + Sorted items in active workspace
+  const filteredItems = useMemo(() => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const searchLower = filters.search.trim().toLowerCase();
+    const customFromSec = filters.customFrom ? Math.floor(new Date(filters.customFrom).getTime() / 1000) : 0;
+    const customToSec = filters.customTo ? Math.floor(new Date(filters.customTo).getTime() / 1000) + 86400 : 0;
+
+    const list = items.filter((item) => {
+      if (filters.typeFilter !== 'all') {
+        if (filters.typeFilter === 'short' && item.source !== 'short' && item.type !== 'short') return false;
+        if (filters.typeFilter === 'photo' && item.type !== 'photo') return false;
+        if (filters.typeFilter === 'video' && item.type !== 'video') return false;
+        if (filters.typeFilter === 'carousel' && item.type !== 'carousel' && item.slides.length <= 1) return false;
+      }
+
+      if (filters.hideDownloaded && downloadedMap.has(getDownloadedKey(item))) {
+        return false;
+      }
+
+      if (filters.minViews > 0 && (item.views ?? 0) < filters.minViews) return false;
+      if (filters.minLikes > 0 && (item.likes ?? 0) < filters.minLikes) return false;
+
+      if (filters.dateRange === '7d' && item.takenAt && nowSec - item.takenAt > 7 * 86400) return false;
+      if (filters.dateRange === '30d' && item.takenAt && nowSec - item.takenAt > 30 * 86400) return false;
+      if (filters.dateRange === '90d' && item.takenAt && nowSec - item.takenAt > 90 * 86400) return false;
+      if (filters.dateRange === 'custom') {
+        if (customFromSec && item.takenAt && item.takenAt < customFromSec) return false;
+        if (customToSec && item.takenAt && item.takenAt > customToSec) return false;
+      }
+
+      if (searchLower) {
+        const hay = `${item.title || ''} ${item.caption || ''} ${item.musicTitle || ''} ${item.ownerUsername || ''} ${item.channelName || ''} ${item.shortcode}`.toLowerCase();
+        if (!hay.includes(searchLower)) return false;
+      }
+
+      return true;
+    });
+
+    list.sort((a, b) => {
+      if (filters.sortBy === 'oldest') return (a.takenAt || 0) - (b.takenAt || 0);
+      if (filters.sortBy === 'views') return (b.views ?? 0) - (a.views ?? 0);
+      if (filters.sortBy === 'likes') return (b.likes ?? 0) - (a.likes ?? 0);
+      if (filters.sortBy === 'comments') return (b.comments || 0) - (a.comments || 0);
+      return (b.takenAt || 0) - (a.takenAt || 0);
+    });
+
+    return list;
+  }, [items, filters, downloadedMap]);
+
+  const selectedItems = useMemo(
+    () => items.filter((item) => selectedIds.has(item.id)),
+    [items, selectedIds]
+  );
+
+  const selectedSlidesTotal = useMemo(() => {
+    let total = 0;
+    for (const item of selectedItems) {
+      const custom = slideSelections[item.id];
+      if (item.slides.length > 1) {
+        total += custom && custom.length > 0 ? custom.length : item.slides.length;
+      } else {
+        total += 1;
+      }
+    }
+    return total;
+  }, [selectedItems, slideSelections]);
+
+  const alreadyDownloadedSelectedCount = useMemo(
+    () => selectedItems.filter((item) => downloadedMap.has(getDownloadedKey(item))).length,
+    [selectedItems, downloadedMap]
+  );
+
+  const tabCounts = useMemo(() => {
+    const counts: Partial<Record<InspectTab, number>> = {};
+    (Object.keys(tabCache) as InspectTab[]).forEach((t) => {
+      const entry = tabCache[t];
+      if (entry) counts[t] = entry.items.length;
+    });
+    return counts;
+  }, [tabCache]);
+
+  // Cleanup inspect streams
+  const stopInspectListeners = useCallback(() => {
+    if (inspectEsRef.current) {
+      inspectEsRef.current.close();
+      inspectEsRef.current = null;
+    }
+    if (inspectPollRef.current) {
+      window.clearInterval(inspectPollRef.current);
+      inspectPollRef.current = null;
+    }
+  }, []);
+
+  const applyResolvedStreamUrl = useCallback(
+    (itemId: string, resolvedUrl: string) => {
+      setItems((prev) =>
+        prev.map((it) =>
+          it.id === itemId ? { ...it, downloadUrl: resolvedUrl, videoUrl: resolvedUrl, isWatermarkFree: true } : it
+        )
+      );
+      setInspectedItem((prev) =>
+        prev && prev.id === itemId
+          ? { ...prev, downloadUrl: resolvedUrl, videoUrl: resolvedUrl, isWatermarkFree: true }
+          : prev
+      );
+      setTabCache((prev) => {
+        const current = prev[activeTab];
+        if (!current) return prev;
+        return {
+          ...prev,
+          [activeTab]: {
+            ...current,
+            items: current.items.map((it) =>
+              it.id === itemId ? { ...it, downloadUrl: resolvedUrl, videoUrl: resolvedUrl, isWatermarkFree: true } : it
+            ),
+          },
+        };
+      });
+    },
+    [activeTab]
+  );
+
+  // Core Inspect Runner (SSE with polling fallback)
+  const runInspect = useCallback(
+    async (
+      targetQuery: string,
+      targetPlatform: PlatformType,
+      targetTab: InspectTab,
+      opts?: { existingProfile?: InstagramProfile | null; appendOnly?: boolean; limitOverride?: number }
+    ): Promise<InspectJobStatus | null> => {
+      const trimmed = targetQuery.trim();
+      if (!trimmed) return null;
+
+      setRecentPastedLinks((prev) => recordPastedLinksFromText(trimmed, prev).links);
+      stopInspectListeners();
+      setActiveView('studio');
+      setInspectError(null);
+      setInspectLoading(true);
+      setPlatform(targetPlatform);
+      setQuery(trimmed);
+      setActiveTab(targetTab);
+
+      const qKey = buildQueryKey(trimmed, targetPlatform);
+      const isSameQuery = qKey === cacheQueryKey;
+      if (!isSameQuery && !opts?.appendOnly) {
+        setCacheQueryKey(qKey);
+        setTabCache({});
+        setProfile(null);
+        setItems([]);
+        setSelectedIds(new Set());
+        setSlideSelections({});
+      } else if (!opts?.appendOnly) {
+        setSelectedIds(new Set());
+      }
+
+      try {
+        const res = await fetch('/api/v1/inspect/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            query: trimmed,
+            limit: opts?.limitOverride || fetchLimit,
+            tab: targetTab,
+            existingProfile: opts?.existingProfile ?? (isSameQuery ? profile : null),
+            platform: targetPlatform,
+            prefetchMedia: settings.prefetchMedia,
+            includeSubtitles: settings.includeSubtitlesOnBrowse,
+          }),
+        });
+
+        const started = (await res.json()) as InspectJobStatus & { error?: string };
+        if (!res.ok) {
+          throw new Error(started.error || 'Failed to start lookup.');
+        }
+
+        setInspectJob(started);
+        setActiveTab(started.tab);
+
+        return await new Promise<InspectJobStatus | null>((resolve) => {
+          let finished = false;
+
+          const finishJob = (finalJob: InspectJobStatus) => {
+            if (finished) return;
+            finished = true;
+            stopInspectListeners();
+            setInspectJob(finalJob);
+            setInspectLoading(false);
+
+            if (finalJob.status === 'done') {
+              const nextProfile = finalJob.profile || profile;
+              if (nextProfile) setProfile(nextProfile);
+
+              if (opts?.appendOnly) {
+                setItems((prev) => {
+                  const seen = new Set(prev.map((i) => i.id));
+                  const merged = [...prev, ...finalJob.items.filter((i) => !seen.has(i.id))];
+                  setTabCache((tc) => ({
+                    ...tc,
+                    [finalJob.tab]: { profile: nextProfile, items: merged, hasMore: finalJob.hasMore },
+                  }));
+                  return merged;
+                });
+              } else {
+                setItems(finalJob.items);
+                setHasMore(finalJob.hasMore);
+                setTabCache((tc) => ({
+                  ...tc,
+                  [finalJob.tab]: {
+                    profile: nextProfile,
+                    items: finalJob.items,
+                    hasMore: finalJob.hasMore,
+                  },
+                }));
+              }
+
+              const entry: HistoryEntry = {
+                id: `${finalJob.platform}:${cleanHandlePreview(trimmed).toLowerCase() || trimmed.toLowerCase()}`,
+                query: trimmed,
+                platform: finalJob.platform,
+                tab: finalJob.tab,
+                username: nextProfile?.username,
+                fullName: nextProfile?.fullName,
+                avatarUrl: nextProfile?.profilePicUrl,
+                itemCount: finalJob.items.length,
+                lastFetchedAt: Date.now(),
+              };
+              void upsertHistoryEntry(entry).then(setHistory);
+              void refreshSystemStatus();
+              addToast(`Loaded ${finalJob.items.length} ${finalJob.platform} items`, 'success');
+            } else if (finalJob.status === 'error') {
+              const msg = finalJob.error || 'Lookup failed.';
+              setInspectError(msg);
+              addToast(msg, 'error');
+            } else if (finalJob.status === 'cancelled') {
+              addToast('Run aborted.', 'info');
+            }
+
+            resolve(finalJob);
+          };
+
+          const handleUpdate = (jobState: InspectJobStatus) => {
+            setInspectJob(jobState);
+            if (jobState.profile) setProfile(jobState.profile);
+            if (!opts?.appendOnly && jobState.items.length > 0) {
+              setItems(jobState.items);
+              setHasMore(jobState.hasMore);
+            }
+            if (jobState.status !== 'running') {
+              finishJob(jobState);
+            }
+          };
+
+          const startPollingFallback = () => {
+            if (inspectPollRef.current || finished) return;
+            inspectPollRef.current = window.setInterval(async () => {
+              try {
+                const pollRes = await fetch(`/api/v1/inspect/${started.jobId}`);
+                if (!pollRes.ok) return;
+                const data = (await pollRes.json()) as InspectJobStatus;
+                handleUpdate(data);
+              } catch {
+                // ignore transient errors
+              }
+            }, 900);
+          };
+
+          if (typeof EventSource !== 'undefined') {
+            const es = new EventSource(`/api/v1/inspect/${started.jobId}/events`);
+            inspectEsRef.current = es;
+            es.onmessage = (ev) => {
+              try {
+                const payload = JSON.parse(ev.data) as InspectJobStatus;
+                handleUpdate(payload);
+              } catch {
+                // ignore malformed chunk
+              }
+            };
+            es.onerror = () => {
+              es.close();
+              if (inspectEsRef.current === es) inspectEsRef.current = null;
+              if (!finished) startPollingFallback();
+            };
+          } else {
+            startPollingFallback();
+          }
+        });
+      } catch (err) {
+        stopInspectListeners();
+        setInspectLoading(false);
+        const msg = err instanceof Error ? err.message : 'Lookup failed.';
+        setInspectError(msg);
+        addToast(msg, 'error');
+        return null;
+      }
+    },
+    [
+      addToast,
+      cacheQueryKey,
+      fetchLimit,
+      profile,
+      refreshSystemStatus,
+      settings.includeSubtitlesOnBrowse,
+      settings.prefetchMedia,
+      stopInspectListeners,
+    ]
+  );
+
+  // Deep-link launch on initial load (?jobId= from Extension or ?u=/?q= URL launch)
+  useEffect(() => {
+    if (deepLinkedRef.current) return;
+    const params = new URLSearchParams(window.location.search);
+    const jobId = params.get('jobId');
+    if (jobId && jobId.trim()) {
+      deepLinkedRef.current = true;
+      void (async () => {
+        try {
+          setInspectLoading(true);
+          setInspectError(null);
+          const res = await fetch(`/api/v1/inspect/${encodeURIComponent(jobId.trim())}`);
+          const job = (await res.json()) as InspectJobStatus & { error?: string };
+          if (!res.ok) {
+            throw new Error(job.error || 'Extension capture job expired or not found.');
+          }
+          setPlatform(job.platform);
+          setActiveTab(job.tab);
+          setInspectJob(job);
+          setProfile(job.profile);
+          setItems(job.items || []);
+          setHasMore(job.hasMore);
+          if (job.profile?.username) {
+            setQuery(`@${job.profile.username}`);
+          } else if (job.items?.[0]?.url) {
+            setQuery(job.items[0].url);
+          }
+          setTabCache({
+            [job.tab]: {
+              profile: job.profile,
+              items: job.items || [],
+              hasMore: job.hasMore,
+            },
+          });
+          setActiveView('studio');
+          addToast(`Loaded ${job.items?.length || 0} captured ${job.platform} items from Extension`, 'success');
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Failed to load extension capture.';
+          setInspectError(msg);
+          addToast(msg, 'error');
+        } finally {
+          setInspectLoading(false);
+        }
+      })();
+      return;
+    }
+    const u = params.get('u') || params.get('q');
+    if (u && u.trim()) {
+      deepLinkedRef.current = true;
+      const detected = detectPlatformFromInput(u) || 'instagram';
+      void runInspect(u, detected, defaultTabForPlatform(detected));
+    }
+  }, [addToast, runInspect]);
+
+  const handleCancelInspect = useCallback(async () => {
+    stopInspectListeners();
+    setInspectLoading(false);
+    if (!inspectJob) return;
+    try {
+      const res = await fetch(`/api/v1/inspect/${inspectJob.jobId}/cancel`, { method: 'POST' });
+      if (res.ok) {
+        const updated = (await res.json()) as InspectJobStatus;
+        setInspectJob(updated);
+      }
+    } catch {
+      // ignore
+    }
+    addToast('Inspect run cancelled.', 'info');
+  }, [addToast, inspectJob, stopInspectListeners]);
+
+  const handlePlatformChange = useCallback(
+    (nextPlatform: PlatformType) => {
+      if (nextPlatform === platform) return;
+      setPlatform(nextPlatform);
+      setActiveTab(defaultTabForPlatform(nextPlatform));
+    },
+    [platform]
+  );
+
+  const handleTabSwitch = useCallback(
+    (nextTab: InspectTab) => {
+      setActiveTab(nextTab);
+      setSelectedIds(new Set());
+      const cached = tabCache[nextTab];
+      if (cached) {
+        if (cached.profile) setProfile(cached.profile);
+        setItems(cached.items);
+        setHasMore(cached.hasMore);
+        return;
+      }
+      if (query.trim()) {
+        void runInspect(query, platform, nextTab, { existingProfile: profile });
+      }
+    },
+    [platform, profile, query, runInspect, tabCache]
+  );
+
+  const handleSubmitBatch = useCallback(
+    async (lines: string[]) => {
+      setRecentPastedLinks((prev) => recordPastedLinksFromText(lines.join('\n'), prev).links);
+      batchAbortRef.current = false;
+      const queueEntries: BatchIntakeItem[] = lines.map((line, i) => ({
+        id: `batch_${Date.now()}_${i}`,
+        query: line,
+        platform: detectPlatformFromInput(line) || platform,
+        status: 'queued',
+        itemsFound: 0,
+      }));
+      setBatchQueue(queueEntries);
+      setActiveView('queue');
+      addToast(`Queued ${queueEntries.length} targets`, 'info');
+
+      for (let i = 0; i < queueEntries.length; i += 1) {
+        const entry = queueEntries[i];
+        if (batchAbortRef.current) {
+          setBatchQueue((prev) =>
+            prev.map((b, idx) => (idx >= i && b.status === 'queued' ? { ...b, status: 'cancelled' } : b))
+          );
+          break;
+        }
+
+        setBatchQueue((prev) =>
+          prev.map((b) => (b.id === entry.id ? { ...b, status: 'running' } : b))
+        );
+
+        const job = await runInspect(
+          entry.query,
+          entry.platform,
+          defaultTabForPlatform(entry.platform),
+          { appendOnly: i > 0 }
+        );
+
+        setBatchQueue((prev) =>
+          prev.map((b) => {
+            if (b.id !== entry.id) return b;
+            if (!job || job.status === 'error') {
+              return { ...b, status: 'error', error: job?.error || 'Failed' };
+            }
+            if (job.status === 'cancelled') {
+              return { ...b, status: 'cancelled' };
+            }
+            return { ...b, status: 'done', itemsFound: job.items.length };
+          })
+        );
+      }
+    },
+    [addToast, platform, runInspect]
+  );
+
+  // Pick local directory for Direct Folder Save
+  const handlePickFolder = useCallback(async (): Promise<boolean> => {
+    try {
+      const handle = await pickLocalDirectory();
+      setDirHandle(handle);
+      await saveDirectoryHandle(handle);
+      addToast(`Save folder set to "${handle.name}"`, 'success');
+      return true;
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        addToast(
+          'Folder not linked — Chrome blocks top-level Downloads, Desktop, or Documents. Pick/create a subfolder (e.g. Videos/Exports), or just click Auto-Save to save directly to Downloads.',
+          'info'
+        );
+        return false;
+      }
+      if (isDirectoryPickerBlockedError(err)) {
+        addToast(
+          'Folder picker blocked here — downloads will save automatically to your browser Downloads folder or as Streaming ZIP.',
+          'info'
+        );
+        return false;
+      }
+      addToast(err instanceof Error ? err.message : 'Folder picker unavailable.', 'error');
+      return false;
+    }
+  }, [addToast]);
+
+  const handleClearFolder = useCallback(async () => {
+    await clearDirectoryHandle();
+    setDirHandle(null);
+    addToast('Cleared saved local folder.', 'info');
+  }, [addToast]);
+
+  const downloadArchiveSafely = useCallback(
+    async (downloadUrl: string, fileName: string) => {
+      try {
+        const res = await fetchVerifiedNonHtmlResponse(downloadUrl, { cache: 'no-store' }, 3);
+        const blob = await res.blob();
+        await assertNonHtmlBlob(blob, fileName);
+        triggerBrowserBlobDownload(blob, fileName);
+      } catch (err) {
+        addToast(
+          err instanceof Error
+            ? `${fileName}: ${err.message}`
+            : `Could not download ${fileName}. Click Download File in Queue to retry.`,
+          'error'
+        );
+      }
+    },
+    [addToast]
+  );
+
+  // Subscribe to Server ZIP SSE
+  const watchDownloadJob = useCallback(
+    (initialJob: DownloadJobStatus, sourceItems: InstagramMediaItem[], options: DownloadOptions) => {
+      let finished = false;
+      let pollTimer: number | null = null;
+
+      const handleTerminal = (finalJob: DownloadJobStatus) => {
+        if (finished) return;
+        finished = true;
+        if (pollTimer) {
+          window.clearInterval(pollTimer);
+          pollTimer = null;
+        }
+        const es = downloadEsMapRef.current.get(initialJob.jobId);
+        if (es) {
+          es.close();
+          downloadEsMapRef.current.delete(initialJob.jobId);
+        }
+
+        if (finalJob.status === 'ready') {
+          const failedIds = new Set((finalJob.failures || []).map((f) => f.itemId));
+          const succeeded = sourceItems.filter((it) => !failedIds.has(it.id));
+          if (succeeded.length > 0 && !options.metadataOnly) {
+            void recordDownloadedItems(succeeded, options.destination || 'zip', options.slideSelections).then(
+              setDownloaded
+            );
+          }
+          addToast(
+            finalJob.failedFiles > 0
+              ? `${finalJob.fileName} ready (${finalJob.failedFiles} failed)`
+              : `${finalJob.fileName} ready — saving ZIP!`,
+            finalJob.failedFiles > 0 ? 'info' : 'success'
+          );
+          if (finalJob.downloadUrl) {
+            void downloadArchiveSafely(finalJob.downloadUrl, finalJob.fileName);
+          }
+        } else if (finalJob.status === 'error') {
+          addToast(finalJob.error || 'Archive failed.', 'error');
+        } else if (finalJob.status === 'cancelled') {
+          addToast(`${finalJob.fileName} cancelled.`, 'info');
+        }
+      };
+
+      const applyUpdate = (updated: DownloadJobStatus) => {
+        setDownloadJobs((prev) => prev.map((j) => (j.jobId === updated.jobId ? updated : j)));
+        if (updated.status === 'ready' || updated.status === 'error' || updated.status === 'cancelled') {
+          handleTerminal(updated);
+        }
+      };
+
+      const startPoll = () => {
+        if (pollTimer || finished) return;
+        pollTimer = window.setInterval(async () => {
+          try {
+            const res = await fetch(`/api/v1/download/${initialJob.jobId}`);
+            if (!res.ok) return;
+            const data = (await res.json()) as DownloadJobStatus;
+            applyUpdate(data);
+          } catch {
+            // ignore
+          }
+        }, 800);
+      };
+
+      if (typeof EventSource !== 'undefined') {
+        const es = new EventSource(`/api/v1/download/${initialJob.jobId}/events`);
+        downloadEsMapRef.current.set(initialJob.jobId, es);
+        es.onmessage = (ev) => {
+          try {
+            const parsed = JSON.parse(ev.data) as DownloadJobStatus;
+            applyUpdate(parsed);
+          } catch {
+            // ignore
+          }
+        };
+        es.onerror = () => {
+          es.close();
+          downloadEsMapRef.current.delete(initialJob.jobId);
+          if (!finished) startPoll();
+        };
+      } else {
+        startPoll();
+      }
+    },
+    [addToast, downloadArchiveSafely]
+  );
+
+  // Unified Export Dispatcher (Direct Folder vs Streaming ZIP vs Metadata)
+  const startExport = useCallback(
+    async (rawItems: InstagramMediaItem[], options: DownloadOptions, skipDuplicates: boolean) => {
+      const targetItems = skipDuplicates
+        ? rawItems.filter((it) => !downloadedMap.has(getDownloadedKey(it)))
+        : rawItems;
+
+      if (targetItems.length === 0) {
+        addToast('All selected items are already in your Archived Registry.', 'info');
+        return;
+      }
+
+      setExportDrawerOpen(false);
+      const effectiveOptions = options;
+
+      if (effectiveOptions.destination === 'folder') {
+        let activeHandle: FileSystemDirectoryHandleLike | null = null;
+        if (dirHandle && isFileSystemAccessSupported()) {
+          const granted = await ensureDirectoryPermission(dirHandle, true);
+          if (granted) {
+            activeHandle = dirHandle;
+          }
+        }
+
+        const jobId = `folder_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const controller = new AbortController();
+        folderAbortMapRef.current.set(jobId, controller);
+        jobItemsRef.current.set(jobId, targetItems);
+        jobOptionsRef.current.set(jobId, effectiveOptions);
+
+        const usingCustomFolder = Boolean(activeHandle);
+        const seedJob: DownloadJobStatus = {
+          jobId,
+          status: 'processing',
+          destination: 'folder',
+          totalItems: targetItems.length,
+          processedItems: 0,
+          totalFiles: targetItems.length,
+          processedFiles: 0,
+          failedFiles: 0,
+          bytesDownloaded: 0,
+          speedBps: 0,
+          percent: 2,
+          currentLabel: usingCustomFolder
+            ? `Preparing automatic save to "${activeHandle!.name}"…`
+            : 'Preparing automatic Downloads save…',
+          fileName: usingCustomFolder
+            ? `${activeHandle!.name}/${effectiveOptions.zipName}`
+            : `Downloads/${effectiveOptions.zipName}`,
+          createdAt: Date.now(),
+        };
+
+        setDownloadJobs((prev) => [seedJob, ...prev]);
+        setActiveView('queue');
+
+        if (!usingCustomFolder && targetItems.length > 1) {
+          addToast(
+            'Auto-saving mastered files straight to your Downloads folder (if Chrome prompts to allow multiple files, click Allow).',
+            'info'
+          );
+        }
+
+        try {
+          const result = activeHandle
+            ? await runDirectFolderSave(activeHandle, targetItems, effectiveOptions, {
+                jobId,
+                signal: controller.signal,
+                onUpdate: (updated) => {
+                  setDownloadJobs((prev) => prev.map((j) => (j.jobId === jobId ? updated : j)));
+                },
+                onItemsResolved: (resolvedMap) => {
+                  Object.entries(resolvedMap).forEach(([id, url]) => applyResolvedStreamUrl(id, url));
+                },
+              })
+            : await runDirectBrowserDownloads(targetItems, effectiveOptions, {
+                jobId,
+                signal: controller.signal,
+                onUpdate: (updated) => {
+                  setDownloadJobs((prev) => prev.map((j) => (j.jobId === jobId ? updated : j)));
+                },
+                onItemsResolved: (resolvedMap) => {
+                  Object.entries(resolvedMap).forEach(([id, url]) => applyResolvedStreamUrl(id, url));
+                },
+              });
+
+          if (result.succeededItems.length > 0 && !effectiveOptions.metadataOnly) {
+            const nextRecs = await recordDownloadedItems(
+              result.succeededItems,
+              'folder',
+              effectiveOptions.slideSelections
+            );
+            setDownloaded(nextRecs);
+          }
+
+          if (result.status.status === 'ready') {
+            addToast(result.status.currentLabel, result.status.failedFiles > 0 ? 'info' : 'success');
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Direct save failed.';
+          setDownloadJobs((prev) =>
+            prev.map((j) =>
+              j.jobId === jobId ? { ...j, status: 'error', error: msg, currentLabel: 'Failed' } : j
+            )
+          );
+          addToast(msg, 'error');
+        } finally {
+          folderAbortMapRef.current.delete(jobId);
+        }
+        return;
+      }
+
+      // Server Streaming ZIP or Metadata Export
+      try {
+        const res = await fetch('/api/v1/download/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ items: targetItems, options: effectiveOptions }),
+        });
+        const job = (await res.json()) as DownloadJobStatus & { error?: string };
+        if (!res.ok) {
+          throw new Error(job.error || 'Failed to start export job.');
+        }
+
+        jobItemsRef.current.set(job.jobId, targetItems);
+        jobOptionsRef.current.set(job.jobId, effectiveOptions);
+        setDownloadJobs((prev) => [job, ...prev]);
+        setActiveView('queue');
+        watchDownloadJob(job, targetItems, effectiveOptions);
+      } catch (err) {
+        addToast(err instanceof Error ? err.message : 'Export failed.', 'error');
+      }
+    },
+    [addToast, applyResolvedStreamUrl, dirHandle, downloadedMap, watchDownloadJob]
+  );
+
+  const handleQuickExportFromDock = useCallback(() => {
+    const defaultZipName = cleanHandlePreview(profile?.username || query || platform || 'media_archive');
+    const options: DownloadOptions = {
+      platform,
+      destination: settings.defaultDestination,
+      quality: 'original',
+      organizeFolders: settings.organizeFolders,
+      pathTemplate: settings.pathTemplate,
+      slideSelections,
+      includeCaptions: settings.includeCaptions,
+      includeMetadata: settings.includeMetadata,
+      includeCsv: settings.defaultDestination === 'metadata' ? true : settings.includeCsv,
+      metadataOnly: settings.defaultDestination === 'metadata',
+      zipName: defaultZipName || 'media_archive',
+      ytFormat: settings.ytFormat,
+      ytQuality: settings.ytQuality,
+      includeThumbnails: settings.includeThumbnails,
+      includeSubtitles: settings.includeSubtitles,
+      tiktokAudioOnly: settings.tiktokAudioOnly,
+      includeSounds: settings.includeSounds,
+      mastering: settings.mastering,
+    };
+    void startExport(selectedItems, options, settings.skipDuplicates);
+  }, [platform, profile?.username, query, selectedItems, settings, slideSelections, startExport]);
+
+  const saveResolvedMediaWithMastering = useCallback(
+    async (item: InstagramMediaItem, finalUrl: string, filename: string, ext: string) => {
+      const masteringActive =
+        settings.mastering.profile !== 'passthrough' ||
+        Boolean(settings.mastering.brandWatermarkEnabled && settings.mastering.brandWatermarkText?.trim()) ||
+        Boolean(settings.mastering.ctaEnabled && (settings.mastering.ctaLine1?.trim() || settings.mastering.ctaLine2?.trim()));
+
+      let mediaResponse: Response | null = null;
+      if (masteringActive) {
+        addToast(`Mastering ${filename}…`, 'info');
+        mediaResponse = await fetchVerifiedNonHtmlResponse('/api/v1/media/master', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            url: finalUrl,
+            ext,
+            filename,
+            subtitlesText: item.subtitlesText,
+            mastering: settings.mastering,
+            seedIndex: Math.floor(Math.random() * 1000),
+          }),
+        });
+      }
+
+      if (settings.defaultDestination === 'folder' && dirHandle && isFileSystemAccessSupported()) {
+        const granted = await ensureDirectoryPermission(dirHandle, true);
+        if (granted) {
+          const resToWrite = mediaResponse ?? (await fetchVerifiedNonHtmlResponse(proxyMediaUrl(finalUrl)));
+          const subfolder = cleanHandlePreview(profile?.username || item.ownerUsername || item.channelName || query || platform || 'media');
+          await writeBlobOrResponseToFolder(dirHandle, subfolder || null, filename, resToWrite);
+          const nextRecs = await recordDownloadedItems([item], 'folder');
+          setDownloaded(nextRecs);
+          addToast(`Saved ${filename} to "${dirHandle.name}/${subfolder || ''}"`, 'success');
+          return;
+        }
+      }
+
+      const verifiedRes = mediaResponse ?? (await fetchVerifiedNonHtmlResponse(proxyMediaUrl(finalUrl)));
+      const blob = await verifiedRes.blob();
+      await assertNonHtmlBlob(blob, filename);
+      triggerBrowserBlobDownload(blob, filename);
+
+      const nextRecs = await recordDownloadedItems([item], 'single');
+      setDownloaded(nextRecs);
+      addToast(`Saved ${filename} to Downloads`, 'success');
+    },
+    [addToast, dirHandle, platform, profile?.username, query, settings.defaultDestination, settings.mastering]
+  );
+
+  const handleQuickDownloadSingle = useCallback(
+    async (item: InstagramMediaItem) => {
+      try {
+        let url = item.downloadUrl || item.videoUrl;
+        if (item.platform === 'youtube' && !url) {
+          addToast('Resolving YouTube stream…', 'info');
+          const res = await fetch('/api/v1/youtube/resolve', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ item, quality: settings.ytQuality, format: settings.ytFormat }),
+          });
+          const data = (await res.json()) as { downloadUrl?: string; error?: string };
+          if (!res.ok || !data.downloadUrl) throw new Error(data.error || 'Could not resolve stream');
+          url = data.downloadUrl;
+          applyResolvedStreamUrl(item.id, url);
+        } else if (item.platform === 'tiktok' && item.slides.length === 0 && !url) {
+          addToast('Resolving watermark-free TikTok stream…', 'info');
+          const res = await fetch('/api/v1/tiktok/resolve', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ item }),
+          });
+          const data = (await res.json()) as { downloadUrl?: string; error?: string };
+          if (!res.ok || !data.downloadUrl) throw new Error(data.error || 'Could not resolve stream');
+          url = data.downloadUrl;
+          applyResolvedStreamUrl(item.id, url);
+        }
+
+        if (!url && item.slides.length > 0) {
+          // Multi-slide quick download sends straight to automatic Export pipeline
+          const opts: DownloadOptions = {
+            platform: item.platform,
+            destination: settings.defaultDestination === 'metadata' ? 'zip' : settings.defaultDestination,
+            quality: 'original',
+            organizeFolders: settings.organizeFolders,
+            pathTemplate: settings.pathTemplate,
+            slideSelections,
+            includeCaptions: false,
+            includeMetadata: false,
+            includeCsv: false,
+            metadataOnly: false,
+            zipName: `${item.shortcode}_slides`,
+            mastering: settings.mastering,
+          };
+          await startExport([item], opts, false);
+          return;
+        }
+
+        const finalUrl = url || item.displayUrl;
+        if (!finalUrl) throw new Error('No downloadable media URL found.');
+        const ext =
+          item.platform === 'youtube'
+            ? settings.ytFormat
+            : item.type === 'video' || item.type === 'short'
+              ? 'mp4'
+              : 'jpg';
+        const filename = `${item.shortcode}.${ext}`;
+
+        await saveResolvedMediaWithMastering(item, finalUrl, filename, ext);
+      } catch (err) {
+        addToast(err instanceof Error ? err.message : 'Quick download failed.', 'error');
+      }
+    },
+    [
+      addToast,
+      applyResolvedStreamUrl,
+      saveResolvedMediaWithMastering,
+      settings.defaultDestination,
+      settings.mastering,
+      settings.organizeFolders,
+      settings.pathTemplate,
+      settings.ytFormat,
+      settings.ytQuality,
+      slideSelections,
+      startExport,
+    ]
+  );
+
+  // Selection with Shift+Click range
+  const handleToggleSelect = useCallback(
+    (id: string, shiftKey: boolean) => {
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        if (shiftKey && lastSelectedIdRef.current) {
+          const anchorIdx = filteredItems.findIndex((it) => it.id === lastSelectedIdRef.current);
+          const targetIdx = filteredItems.findIndex((it) => it.id === id);
+          if (anchorIdx !== -1 && targetIdx !== -1) {
+            const [start, end] = anchorIdx < targetIdx ? [anchorIdx, targetIdx] : [targetIdx, anchorIdx];
+            const shouldSelect = !prev.has(id);
+            for (let i = start; i <= end; i += 1) {
+              if (shouldSelect) next.add(filteredItems[i].id);
+              else next.delete(filteredItems[i].id);
+            }
+            lastSelectedIdRef.current = id;
+            return next;
+          }
+        }
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        lastSelectedIdRef.current = id;
+        return next;
+      });
+    },
+    [filteredItems]
+  );
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA' || target?.isContentEditable;
+
+      if (e.key === '/' && !isTyping && activeView === 'studio') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && !isTyping && activeView === 'studio') {
+        if (filteredItems.length > 0) {
+          e.preventDefault();
+          setSelectedIds(new Set(filteredItems.map((it) => it.id)));
+        }
+      } else if (e.key === 'Escape') {
+        if (inspectedItem) {
+          setInspectedItem(null);
+        } else if (exportDrawerOpen) {
+          setExportDrawerOpen(false);
+        } else if (selectedIds.size > 0 && !isTyping) {
+          setSelectedIds(new Set());
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeView, exportDrawerOpen, filteredItems, inspectedItem, selectedIds.size]);
+
+  const handleCopyText = useCallback(
+    async (text: string, label = 'Text') => {
+      try {
+        await navigator.clipboard.writeText(text);
+        addToast(`${label} copied to clipboard`, 'success');
+      } catch {
+        addToast('Clipboard copy failed', 'error');
+      }
+    },
+    [addToast]
+  );
+
+  const handleCancelDownload = useCallback(async (jobId: string) => {
+    const folderCtrl = folderAbortMapRef.current.get(jobId);
+    if (folderCtrl) {
+      folderCtrl.abort();
+      return;
+    }
+    try {
+      const res = await fetch(`/api/v1/download/${jobId}/cancel`, { method: 'POST' });
+      if (res.ok) {
+        const updated = (await res.json()) as DownloadJobStatus;
+        setDownloadJobs((prev) => prev.map((j) => (j.jobId === jobId ? updated : j)));
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleRetryFailed = useCallback(
+    (job: DownloadJobStatus) => {
+      const sourceItems = jobItemsRef.current.get(job.jobId);
+      const sourceOptions = jobOptionsRef.current.get(job.jobId);
+      if (!sourceItems || !sourceOptions) {
+        addToast('Original job items are no longer in memory.', 'error');
+        return;
+      }
+      const failedIds = new Set((job.failures || []).map((f) => f.itemId));
+      const retryItems = sourceItems.filter((it) => failedIds.has(it.id));
+      if (retryItems.length === 0) {
+        addToast('No retryable media items found.', 'info');
+        return;
+      }
+      void startExport(retryItems, { ...sourceOptions, zipName: `${sourceOptions.zipName}_retry` }, false);
+    },
+    [addToast, startExport]
+  );
+
+  const isProfilePinned = Boolean(
+    profile && bookmarks.some((b) => b.id === `${profile.platform || platform}:${profile.username.toLowerCase()}`)
+  );
+
+  const handleTogglePinProfile = useCallback(async () => {
+    if (!profile) return;
+    const p = profile.platform || platform;
+    const creator: SavedCreator = {
+      id: `${p}:${profile.username.toLowerCase()}`,
+      platform: p,
+      query: query || profile.channelUrl || `@${profile.username}`,
+      username: profile.username,
+      fullName: profile.fullName || profile.username,
+      avatarUrl: profile.profilePicUrl,
+      followersCount: profile.subscribersCount ?? profile.followersCount,
+      pinnedAt: Date.now(),
+    };
+    const next = await toggleBookmarkRecord(creator);
+    setBookmarks(next);
+  }, [platform, profile, query]);
+
+  const activeJobCount =
+    downloadJobs.filter((j) => j.status === 'queued' || j.status === 'processing').length +
+    batchQueue.filter((b) => b.status === 'queued' || b.status === 'running').length;
+
+  const defaultZipName = cleanHandlePreview(profile?.username || query || platform || 'media_archive');
+
+  return (
+    <div className="flex min-h-screen flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      <TopBar
+        activeView={activeView}
+        onSelectView={setActiveView}
+        selectedCount={selectedIds.size}
+        activeJobCount={activeJobCount}
+        sidebarOpen={sidebarOpen}
+        onToggleSidebar={() => setSidebarOpen((v) => !v)}
+        onAutoExport={handleQuickExportFromDock}
+      />
+
+      <div className="mx-auto flex w-full max-w-[1600px] flex-1 flex-col lg:flex-row">
+        <StudioSidebar
+          open={sidebarOpen}
+          bookmarks={bookmarks}
+          history={history}
+          downloadedCount={downloaded.length}
+          systemStatus={systemStatus}
+          folderName={dirHandle?.name || null}
+          defaultDestination={settings.defaultDestination}
+          onQuickLoad={(q, p, tab) => {
+            void runInspect(q, p, tab || defaultTabForPlatform(p));
+          }}
+          onRemoveBookmark={(creator) => {
+            void toggleBookmarkRecord(creator).then(setBookmarks);
+          }}
+          onDeleteHistory={(id) => {
+            void deleteHistoryEntry(id).then(() => setHistory((prev) => prev.filter((h) => h.id !== id)));
+          }}
+          onPickFolder={() => void handlePickFolder()}
+          onOpenView={setActiveView}
+        />
+
+        <main className="min-w-0 flex-1 px-4 py-4 pb-24 sm:px-6">
+          {activeView === 'studio' && (
+            <div className="space-y-4">
+              <CommandBar
+                platform={platform}
+                query={query}
+                fetchLimit={fetchLimit}
+                loading={inspectLoading}
+                prefetchMedia={settings.prefetchMedia}
+                inputRef={searchInputRef}
+                recentPastedLinks={recentPastedLinks}
+                onPlatformChange={handlePlatformChange}
+                onQueryChange={setQuery}
+                onLimitChange={setFetchLimit}
+                onTogglePrefetch={() =>
+                  updateSettings({ ...settings, prefetchMedia: !settings.prefetchMedia })
+                }
+                onSubmitSingle={() => void runInspect(query, platform, activeTab)}
+                onSubmitBatch={(lines) => void handleSubmitBatch(lines)}
+                onCancel={() => void handleCancelInspect()}
+                onPastedTextDetected={handlePastedTextDetected}
+                onSelectRecentLink={(link) => {
+                  setPlatform(link.platform);
+                  setQuery(link.url);
+                  if (!inspectLoading) {
+                    void runInspect(link.url, link.platform, defaultTabForPlatform(link.platform));
+                  }
+                }}
+                onRemoveRecentLink={(url) => setRecentPastedLinks(removeRecentPastedLink(url))}
+                onClearRecentLinks={() => setRecentPastedLinks(clearRecentPastedLinks())}
+              />
+
+              {/* Live Inspect Progress Strip */}
+              {inspectLoading && inspectJob && (
+                <div className="surface-card space-y-2 rounded-xl px-4 py-3">
+                  <div className="flex items-center justify-between gap-3 text-xs">
+                    <div className="flex items-center gap-2">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin accent-text" />
+                      <span className="font-medium text-[var(--text-primary)]">{inspectJob.stageLabel}</span>
+                    </div>
+                    <span className="font-mono font-semibold text-[var(--text-secondary)] tabular-nums">
+                      {inspectJob.items.length} loaded · {inspectJob.percent}%
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
+                    <div
+                      className="accent-gradient-bg h-full transition-all duration-300"
+                      style={{ width: `${Math.max(4, inspectJob.percent)}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {inspectError && !inspectLoading && (
+                <div className="rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-xs font-medium text-red-700 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300">
+                  {inspectError}
+                </div>
+              )}
+
+              {/* Compact Profile / Channel Summary Header */}
+              {profile && (
+                <section className="surface-card flex flex-wrap items-center justify-between gap-4 rounded-xl px-4 py-3">
+                  <div className="flex min-w-0 items-center gap-3">
+                    {profile.profilePicUrl ? (
+                      <img
+                        src={proxyMediaUrl(profile.profilePicUrl)}
+                        alt={profile.username}
+                        referrerPolicy="no-referrer"
+                        className="h-12 w-12 shrink-0 rounded-full border border-[var(--border-hairline)] object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-[var(--bg-subtle)] font-display text-sm font-bold uppercase text-[var(--text-secondary)]">
+                        {profile.username.slice(0, 2)}
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <h2 className="truncate font-display text-sm font-bold text-[var(--text-primary)]">
+                          {profile.fullName || `@${profile.username}`}
+                        </h2>
+                        {profile.isVerified && <ShieldCheck className="h-3.5 w-3.5 shrink-0 accent-text" />}
+                      </div>
+                      <p className="truncate text-xs text-[var(--text-muted)] tabular-nums">
+                        @{profile.username} · {formatCount(profile.subscribersCount ?? profile.followersCount)}{' '}
+                        {profile.platform === 'youtube' ? 'subscribers' : 'followers'} ·{' '}
+                        {formatCount(profile.postsCount || items.length)} items
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleTogglePinProfile()}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                        isProfilePinned
+                          ? 'border-[var(--accent)] accent-soft-bg accent-text'
+                          : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
+                      }`}
+                    >
+                      {isProfilePinned ? <Check className="h-3.5 w-3.5" /> : <Bookmark className="h-3.5 w-3.5" />}
+                      <span>{isProfilePinned ? 'Pinned' : 'Pin Creator'}</span>
+                    </button>
+
+                    {(profile.profilePicUrlHd || profile.profilePicUrl) && (
+                      <a
+                        href={proxyDownloadUrl(
+                          profile.profilePicUrlHd || profile.profilePicUrl,
+                          `${profile.username}_avatar.jpg`
+                        )}
+                        download={`${profile.username}_avatar.jpg`}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>Avatar</span>
+                      </a>
+                    )}
+
+                    {profile.channelUrl && (
+                      <a
+                        href={profile.channelUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
+                    )}
+                  </div>
+                </section>
+              )}
+
+              {/* Tabs, Filters, Sort, View Switcher, Selection Bar */}
+              <FilterToolbar
+                platform={platform}
+                activeTab={activeTab}
+                tabCounts={tabCounts}
+                tabLoading={false}
+                loading={inspectLoading}
+                filters={filters}
+                displayMode={displayMode}
+                totalVisible={filteredItems.length}
+                selectedCount={selectedIds.size}
+                onTabSwitch={handleTabSwitch}
+                onFiltersChange={setFilters}
+                onDisplayModeChange={setDisplayMode}
+                onSelectVisible={() => setSelectedIds(new Set(filteredItems.map((it) => it.id)))}
+                onSelectUndownloaded={() =>
+                  setSelectedIds(
+                    new Set(
+                      filteredItems
+                        .filter((it) => !downloadedMap.has(getDownloadedKey(it)))
+                        .map((it) => it.id)
+                    )
+                  )
+                }
+                onClearSelection={() => setSelectedIds(new Set())}
+              />
+
+              {/* Media Grid or Compact Table */}
+              {displayMode === 'table' && filteredItems.length > 0 ? (
+                <MediaTable
+                  items={filteredItems}
+                  selectedIds={selectedIds}
+                  slideSelections={slideSelections}
+                  downloadedMap={downloadedMap}
+                  onToggleSelect={handleToggleSelect}
+                  onInspect={setInspectedItem}
+                  onQuickDownload={(it) => void handleQuickDownloadSingle(it)}
+                  onCopyUrl={(url) => void handleCopyText(url, 'URL')}
+                />
+              ) : (
+                <MediaGrid
+                  items={filteredItems}
+                  loading={inspectLoading}
+                  selectedIds={selectedIds}
+                  slideSelections={slideSelections}
+                  downloadedMap={downloadedMap}
+                  recentPastedLinks={recentPastedLinks}
+                  onToggleSelect={handleToggleSelect}
+                  onInspect={setInspectedItem}
+                  onQuickDownload={(it) => void handleQuickDownloadSingle(it)}
+                  onCopyUrl={(url) => void handleCopyText(url, 'URL')}
+                  onQuickSearch={(q, p) => {
+                    const targetP = p || 'instagram';
+                    void runInspect(q, targetP, defaultTabForPlatform(targetP));
+                  }}
+                  onSelectRecentLink={(link) => {
+                    setPlatform(link.platform);
+                    setQuery(link.url);
+                    if (!inspectLoading) {
+                      void runInspect(link.url, link.platform, defaultTabForPlatform(link.platform));
+                    }
+                  }}
+                />
+              )}
+
+              {/* Load More when source has additional items */}
+              {hasMore && !inspectLoading && items.length > 0 && query.trim() && (
+                <div className="flex justify-center pt-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void runInspect(query, platform, activeTab, {
+                        existingProfile: profile,
+                        limitOverride: Math.min(1000, Math.max(fetchLimit * 2, items.length + 50)),
+                      })
+                    }
+                    className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-5 py-2 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent)]"
+                  >
+                    Load More Items ({items.length} loaded)
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeView === 'queue' && (
+            <QueueView
+              downloadJobs={downloadJobs}
+              batchQueue={batchQueue}
+              onDownloadFile={(url, name) => void downloadArchiveSafely(url, name)}
+              onCancelDownload={(jobId) => void handleCancelDownload(jobId)}
+              onRetryFailed={handleRetryFailed}
+              onRemoveJob={(jobId) =>
+                setDownloadJobs((prev) => prev.filter((j) => j.jobId !== jobId))
+              }
+              onCancelBatch={() => {
+                batchAbortRef.current = true;
+                void handleCancelInspect();
+              }}
+              onClearBatch={() => setBatchQueue([])}
+              onOpenStudio={() => setActiveView('studio')}
+            />
+          )}
+
+          {activeView === 'history' && (
+            <HistoryView
+              history={history}
+              bookmarks={bookmarks}
+              downloaded={downloaded}
+              onLoadLookup={(q, p, tab) => {
+                void runInspect(q, p, tab || defaultTabForPlatform(p));
+              }}
+              onDeleteHistory={(id) => {
+                void deleteHistoryEntry(id).then(() =>
+                  setHistory((prev) => prev.filter((h) => h.id !== id))
+                );
+              }}
+              onToggleBookmark={(creator) => {
+                void toggleBookmarkRecord(creator).then(setBookmarks);
+              }}
+              onRemoveDownloaded={(key) => {
+                void removeDownloadedRecord(key).then(() =>
+                  setDownloaded((prev) => prev.filter((d) => d.key !== key))
+                );
+              }}
+              onClearDownloaded={() => {
+                void clearDownloadedHistory().then(() => {
+                  setDownloaded([]);
+                  addToast('Cleared archived registry.', 'info');
+                });
+              }}
+              onExportBackup={async () => {
+                const json = await exportStudioBackup();
+                const blob = new Blob([json], { type: 'application/json' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `mediabulkarchiver_backup_${new Date().toISOString().slice(0, 10)}.json`;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                URL.revokeObjectURL(url);
+                addToast('Backup JSON exported', 'success');
+              }}
+              onImportBackup={async (file) => {
+                try {
+                  const text = await file.text();
+                  const restored = await importStudioBackup(text);
+                  setHistory(restored.history);
+                  setBookmarks(restored.bookmarks);
+                  setDownloaded(restored.downloaded);
+                  if (restored.settings) setSettings(restored.settings);
+                  addToast('Backup imported successfully', 'success');
+                } catch {
+                  addToast('Invalid backup JSON file', 'error');
+                }
+              }}
+            />
+          )}
+
+          {activeView === 'settings' && (
+            <SettingsView
+              settings={settings}
+              onChangeSettings={updateSettings}
+              theme={theme}
+              mode={mode}
+              onThemeChange={setTheme}
+              onModeToggle={() => setMode((m) => (m === 'dark' ? 'light' : 'dark'))}
+              folderName={dirHandle?.name || null}
+              fsSupported={fsSupported}
+              onPickFolder={handlePickFolder}
+              onClearFolder={handleClearFolder}
+              systemStatus={systemStatus}
+              poolBusy={poolBusy}
+              onRefreshStatus={async () => {
+                setPoolBusy(true);
+                await refreshSystemStatus();
+                setPoolBusy(false);
+              }}
+              onResetPool={async () => {
+                setPoolBusy(true);
+                try {
+                  const res = await fetch('/api/v1/system/pool/reset', { method: 'POST' });
+                  const data = (await res.json()) as { apify?: SystemStatusResponse['apify'] };
+                  if (data.apify) {
+                    setSystemStatus((prev) => (prev ? { ...prev, apify: data.apify! } : prev));
+                  }
+                  addToast('All token cooldowns reset', 'success');
+                } catch {
+                  addToast('Failed to reset pool', 'error');
+                } finally {
+                  setPoolBusy(false);
+                }
+              }}
+              onReloadPool={async () => {
+                setPoolBusy(true);
+                try {
+                  const res = await fetch('/api/v1/system/pool/reload', { method: 'POST' });
+                  const data = (await res.json()) as { apify?: SystemStatusResponse['apify'] };
+                  if (data.apify) {
+                    setSystemStatus((prev) => (prev ? { ...prev, apify: data.apify! } : prev));
+                  }
+                  addToast('Reloaded Apify tokens from vault/env', 'success');
+                } catch {
+                  addToast('Failed to reload pool', 'error');
+                } finally {
+                  setPoolBusy(false);
+                }
+              }}
+              onClearCookies={async (targetPlat) => {
+                setPoolBusy(true);
+                try {
+                  const qs = targetPlat ? `?platform=${encodeURIComponent(targetPlat)}` : '';
+                  const res = await fetch(`/api/v1/system/cookies${qs}`, { method: 'DELETE' });
+                  const data = (await res.json()) as { ytdlp?: SystemStatusResponse['ytdlp'] };
+                  if (data.ytdlp) {
+                    setSystemStatus((prev) => (prev ? { ...prev, ytdlp: data.ytdlp } : prev));
+                  }
+                  addToast(
+                    targetPlat ? `Cleared synced ${targetPlat} session cookies` : 'Cleared all synced browser cookies',
+                    'info'
+                  );
+                } catch {
+                  addToast('Failed to clear synced cookies', 'error');
+                } finally {
+                  setPoolBusy(false);
+                }
+              }}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* Compact Sticky Batch Action Dock (<= 15% height) */}
+      {activeView === 'studio' && (
+        <BatchDock
+          selectedCount={selectedIds.size}
+          totalSlides={selectedSlidesTotal}
+          undownloadedSelectedCount={Math.max(0, selectedItems.length - alreadyDownloadedSelectedCount)}
+          destination={settings.defaultDestination}
+          onQuickExport={handleQuickExportFromDock}
+          onOpenDrawer={() => setExportDrawerOpen(true)}
+          onSkipArchived={() => {
+            const keep = selectedItems
+              .filter((it) => !downloadedMap.has(getDownloadedKey(it)))
+              .map((it) => it.id);
+            setSelectedIds(new Set(keep));
+          }}
+          onClear={() => setSelectedIds(new Set())}
+        />
+      )}
+
+      {/* Media Inspector Modal (replaces CarouselLightbox & SinglePostView) */}
+      <InspectorModal
+        item={inspectedItem}
+        selectedSlides={inspectedItem ? slideSelections[inspectedItem.id] : undefined}
+        defaultYtQuality={settings.ytQuality}
+        defaultYtFormat={settings.ytFormat}
+        onClose={() => setInspectedItem(null)}
+        onSlideSelectionsChange={(itemId, indices) => {
+          setSlideSelections((prev) => {
+            const next = { ...prev };
+            if (!indices || indices.length === 0) delete next[itemId];
+            else next[itemId] = indices;
+            return next;
+          });
+        }}
+        onResolvedStream={applyResolvedStreamUrl}
+        onMarkDownloaded={(it) => {
+          void recordDownloadedItems([it], 'single').then(setDownloaded);
+        }}
+        onSaveMediaFile={async (it, mediaUrl, fname, mediaExt) => {
+          try {
+            await saveResolvedMediaWithMastering(it, mediaUrl, fname, mediaExt);
+          } catch (err) {
+            addToast(err instanceof Error ? err.message : 'Download failed.', 'error');
+          }
+        }}
+        onCopyText={(txt, lbl) => void handleCopyText(txt, lbl)}
+        onToast={addToast}
+      />
+
+      {/* Slide-over Export Configuration Drawer */}
+      <ExportDrawer
+        open={exportDrawerOpen}
+        onClose={() => setExportDrawerOpen(false)}
+        platform={platform}
+        selectedItems={selectedItems}
+        slideSelections={slideSelections}
+        settings={settings}
+        folderName={dirHandle?.name || null}
+        fsSupported={fsSupported}
+        alreadyDownloadedCount={alreadyDownloadedSelectedCount}
+        defaultZipName={defaultZipName}
+        onPickFolder={handlePickFolder}
+        onSavePreset={(partial) => {
+          updateSettings({ ...settings, ...partial });
+          addToast('Saved as default export preset', 'success');
+        }}
+        onStartExport={(opts, skipDups) => void startExport(selectedItems, opts, skipDups)}
+      />
+
+      {/* Toast Stack */}
+      <div className="fixed bottom-16 right-4 z-50 flex flex-col gap-2" aria-live="polite">
+        {toasts.map((toast) => (
+          <div
+            key={toast.id}
+            className={`surface-card flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-medium shadow-lg ${
+              toast.tone === 'error'
+                ? 'border-red-400 text-red-700 dark:border-red-800 dark:text-red-300'
+                : toast.tone === 'success'
+                  ? 'border-emerald-400 text-emerald-700 dark:border-emerald-800 dark:text-emerald-300'
+                  : 'text-[var(--text-primary)]'
+            }`}
+          >
+            <span>{toast.text}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}

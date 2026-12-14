@@ -1,0 +1,1008 @@
+import 'dotenv/config';
+import express from 'express';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { ZipArchive } from 'archiver';
+import { createServer as createViteServer } from 'vite';
+import { apifyPool } from './server/apifyPool';
+import {
+  abortInspectJob,
+  fetchMediaByTab,
+  fetchProfileWithApify,
+  fetchSinglePostByUrl,
+  getInspectJob,
+  isAllowedInstagramMediaUrl,
+  parseInstagramInput,
+  resolveInstagramItemsMedia,
+  startInspectJob,
+  subscribeInspectJob,
+} from './server/instagramService';
+import { getFfmpegStatus, masterMediaFile, STEALTH_REMASTER_DEFAULTS } from './server/mediaMaster';
+import {
+  abortDownloadJob,
+  getDownloadJob,
+  getDownloadJobFile,
+  startDownloadJob,
+  subscribeDownloadJob,
+} from './server/zipWorker';
+import { resolveTikTokNoWatermarkUrls } from './server/tiktokService';
+import { resolveYouTubeMediaUrls } from './server/youtubeService';
+import {
+  clearPlatformSessionCookies,
+  downloadWithYtdlpToFile,
+  getYtdlpStatus,
+  setPlatformSessionCookies,
+  validateExternalMediaTargetUrl,
+} from './server/ytdlpEngine';
+import type {
+  DownloadOptions,
+  InspectTab,
+  InstagramMediaItem,
+  MasteringOptions,
+  PlatformType,
+  YouTubeFormat,
+  YouTubeQuality,
+} from './src/types/instagram';
+
+async function startServer() {
+  await apifyPool.initVault();
+
+  const app = express();
+  const PORT = Number(process.env.PORT || 3000);
+
+  app.use(express.json({ limit: '25mb' }));
+
+  // Allow Companion Browser Extension & supported social origins to talk to /api/v1/*
+  app.use('/api/v1', (req, res, next) => {
+    const origin = req.headers.origin || '';
+    if (
+      origin.startsWith('chrome-extension://') ||
+      origin.startsWith('moz-extension://') ||
+      origin.startsWith('edge-extension://') ||
+      /^https:\/\/(?:www\.)?(youtube\.com|tiktok\.com|instagram\.com)$/i.test(origin) ||
+      /^http:\/\/localhost:\d+$/i.test(origin)
+    ) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    }
+    if (req.method === 'OPTIONS') {
+      return res.status(204).end();
+    }
+    next();
+  });
+
+  // Health & Direct Engine + Apify token pool summary (never returns raw secrets)
+  app.get('/api/v1/system/status', async (_req, res) => {
+    await apifyPool.initVault();
+    const [summary, ffmpeg, ytdlp] = await Promise.all([
+      Promise.resolve(apifyPool.getSummary()),
+      getFfmpegStatus(),
+      getYtdlpStatus(),
+    ]);
+    res.json({
+      ok: true,
+      unlimited: true,
+      ffmpeg,
+      ytdlp,
+      apify: summary,
+    });
+  });
+
+  // Direct yt-dlp + FFmpeg copy-mux streaming endpoint for 4K/1080p/MP3/WebM (with optional &remaster=1)
+  app.get('/api/v1/ytdlp/stream', async (req, res) => {
+    const controller = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    const tempDir = os.tmpdir();
+    const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    let rawPath = '';
+    let outPath = '';
+    const cleanup = () => {
+      if (rawPath && fs.existsSync(rawPath)) fs.unlink(rawPath, () => {});
+      if (outPath && outPath !== rawPath && fs.existsSync(outPath)) fs.unlink(outPath, () => {});
+    };
+
+    try {
+      const rawUrl = String(req.query.url || '');
+      const safeUrl = validateExternalMediaTargetUrl(rawUrl);
+      const platform = (String(req.query.platform || 'youtube') as PlatformType);
+      const quality = (String(req.query.quality || '1080p') as YouTubeQuality);
+      const format = (String(req.query.format || 'mp4') as YouTubeFormat);
+      const safeFormat: YouTubeFormat = ['mp4', 'webm', 'mp3', 'm4a'].includes(format) ? format : 'mp4';
+      const shouldRemaster = req.query.remaster === '1' || req.query.remaster === 'true';
+
+      const targetPath = path.join(tempDir, `mba_yt_${stamp}.${safeFormat}`);
+      rawPath = await downloadWithYtdlpToFile(safeUrl, targetPath, {
+        platform,
+        quality,
+        format: safeFormat,
+        signal: controller.signal,
+      });
+
+      if (controller.signal.aborted) {
+        cleanup();
+        return;
+      }
+
+      if (shouldRemaster) {
+        const masteredPath = path.join(tempDir, `mba_yt_rem_${stamp}.${safeFormat}`);
+        await masterMediaFile(
+          rawPath,
+          masteredPath,
+          {
+            ext: safeFormat,
+            mastering: STEALTH_REMASTER_DEFAULTS,
+            seedIndex: Math.floor(Math.random() * 10_000),
+          },
+          controller.signal
+        );
+        outPath = masteredPath;
+        if (fs.existsSync(rawPath)) fs.unlink(rawPath, () => {});
+      } else {
+        outPath = rawPath;
+      }
+
+      if (controller.signal.aborted) {
+        cleanup();
+        return;
+      }
+
+      const stat = await fs.promises.stat(outPath);
+      const mimeMap: Record<string, string> = {
+        mp4: 'video/mp4',
+        webm: 'video/webm',
+        mp3: 'audio/mpeg',
+        m4a: 'audio/mp4',
+      };
+      res.setHeader('Content-Type', mimeMap[safeFormat] || 'application/octet-stream');
+      res.setHeader('Content-Length', String(stat.size));
+      res.setHeader('Cache-Control', 'no-store');
+      if (req.query.download === '1') {
+        const fname = String(req.query.filename || `media.${safeFormat}`)
+          .replace(/[^a-zA-Z0-9._-]+/g, '_')
+          .slice(0, 96);
+        res.setHeader('Content-Disposition', `attachment; filename="${fname}"`);
+      }
+
+      const stream = fs.createReadStream(outPath);
+      stream.on('close', cleanup);
+      stream.on('error', () => {
+        cleanup();
+        if (!res.writableEnded) res.end();
+      });
+      stream.pipe(res);
+    } catch (err) {
+      cleanup();
+      if (controller.signal.aborted || res.headersSent) return;
+      const msg = err instanceof Error ? err.message : 'Failed to stream media';
+      return res.status(502).json({ error: msg });
+    }
+  });
+
+  app.post('/api/v1/system/tokens', async (req, res) => {
+    try {
+      const { token, tokens } = (req.body || {}) as { token?: string; tokens?: string[] };
+      const list = tokens || (token ? [token] : []);
+      if (list.length === 0) {
+        return res.status(400).json({ error: 'No token provided' });
+      }
+      for (const t of list) {
+        if (typeof t === 'string' && t.trim()) {
+          apifyPool.addRuntimeToken(t.trim());
+        }
+      }
+      const summary = apifyPool.getSummary();
+      return res.json({ ok: true, apify: summary });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to add token' });
+    }
+  });
+
+  app.post('/api/v1/system/pool/reset', (_req, res) => {
+    apifyPool.resetPoolStatuses();
+    res.json({ ok: true, apify: apifyPool.getSummary() });
+  });
+
+  app.post('/api/v1/system/pool/reload', async (_req, res) => {
+    await apifyPool.initVault(true);
+    apifyPool.reloadFromEnv();
+    res.json({ ok: true, apify: apifyPool.getSummary() });
+  });
+
+  // Non-blocking async inspect start (auto-detects Instagram vs YouTube vs TikTok)
+  const handleInspectStart = (req: express.Request, res: express.Response) => {
+    try {
+      const {
+        query,
+        limit = 50,
+        tab = 'posts',
+        existingProfile = null,
+        platform,
+        prefetchMedia = false,
+        includeSubtitles = false,
+      } = req.body || {};
+
+      const validTabs: InspectTab[] = [
+        'posts',
+        'reels',
+        'stories',
+        'highlights',
+        'videos',
+        'shorts',
+        'playlists',
+        'tiktoks',
+        'reposts',
+      ];
+      const validTab: InspectTab = validTabs.includes(tab) ? tab : 'posts';
+      const reqPlatform: PlatformType | undefined =
+        platform === 'tiktok'
+          ? 'tiktok'
+          : platform === 'youtube'
+            ? 'youtube'
+            : platform === 'instagram'
+              ? 'instagram'
+              : undefined;
+
+      const job = startInspectJob(
+        String(query || ''),
+        validTab,
+        Number(limit) || 50,
+        existingProfile || null,
+        reqPlatform,
+        {
+          prefetchMedia: Boolean(prefetchMedia),
+          includeSubtitles: Boolean(includeSubtitles),
+        }
+      );
+      return res.json(job);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Invalid Instagram, YouTube, or TikTok URL.';
+      return res.status(400).json({ error: message });
+    }
+  };
+
+  app.post('/api/v1/inspect/start', handleInspectStart);
+  app.post('/api/v1/instagram/inspect/start', handleInspectStart);
+
+  app.get(['/api/v1/inspect/:jobId', '/api/v1/instagram/inspect/:jobId'], (req, res) => {
+    const job = getInspectJob(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: 'Inspect job not found or expired.' });
+    }
+    return res.json(job);
+  });
+
+  // SSE stream for real-time inspect progress & streamed items
+  app.get('/api/v1/inspect/:jobId/events', (req, res) => {
+    const initial = getInspectJob(req.params.jobId);
+    if (!initial) {
+      return res.status(404).json({ error: 'Inspect job not found or expired.' });
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+
+    const send = (payload: unknown) => {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    send(initial);
+    if (initial.status !== 'running') {
+      res.end();
+      return;
+    }
+
+    const unsubscribe = subscribeInspectJob(req.params.jobId, (job) => {
+      send(job);
+      if (job.status !== 'running') {
+        unsubscribe();
+        res.end();
+      }
+    });
+
+    const heartbeat = setInterval(() => {
+      res.write(': keep-alive\n\n');
+    }, 15000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+    });
+  });
+
+  // True server-side cancellation (aborts fetches + Apify actor run)
+  app.post('/api/v1/inspect/:jobId/cancel', async (req, res) => {
+    const job = await abortInspectJob(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: 'Inspect job not found.' });
+    }
+    return res.json(job);
+  });
+
+  // Resolve a single TikTok video into a clean no-watermark MP4 stream URL
+  app.post('/api/v1/tiktok/resolve', async (req, res) => {
+    try {
+      const { item, url: directUrl } = req.body || {};
+      const targetItem: InstagramMediaItem | null = item?.url
+        ? (item as InstagramMediaItem)
+        : typeof directUrl === 'string' && directUrl.trim()
+          ? {
+              id: directUrl.trim(),
+              shortcode: directUrl.trim().slice(-12),
+              url: directUrl.trim(),
+              type: 'video',
+              source: 'tiktok',
+              isReel: true,
+              caption: '',
+              likes: 0,
+              comments: 0,
+              timestamp: new Date().toISOString(),
+              takenAt: Math.floor(Date.now() / 1000),
+              displayUrl: '',
+              slides: [],
+              platform: 'tiktok',
+            }
+          : null;
+
+      if (!targetItem) {
+        return res.status(400).json({ error: 'Missing TikTok item URL.' });
+      }
+      const resolved = await resolveTikTokNoWatermarkUrls([targetItem]);
+      const resolvedUrl =
+        resolved.get(targetItem.id) ||
+        resolved.get(targetItem.shortcode) ||
+        Array.from(resolved.values())[0];
+      if (!resolvedUrl) {
+        return res.status(502).json({ error: 'Could not extract watermark-free TikTok stream. Try again shortly.' });
+      }
+      return res.json({ downloadUrl: resolvedUrl });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to resolve TikTok stream.';
+      return res.status(500).json({ error: message });
+    }
+  });
+
+  // Resolve a single YouTube video/short into a direct muxed MP4/MP3 stream URL
+  app.post('/api/v1/youtube/resolve', async (req, res) => {
+    try {
+      const { item, quality = '1080p', format = 'mp4' } = req.body || {};
+      if (!item?.url) {
+        return res.status(400).json({ error: 'Missing YouTube item URL.' });
+      }
+      const resolved = await resolveYouTubeMediaUrls([item as InstagramMediaItem], quality, format);
+      const url = resolved.get(item.id) || resolved.get(item.shortcode);
+      if (!url) {
+        return res.status(502).json({ error: 'Could not resolve downloadable YouTube stream. Try 720p or another format.' });
+      }
+      return res.json({ downloadUrl: url });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to resolve YouTube stream.';
+      return res.status(500).json({ error: message });
+    }
+  });
+
+  // Batch stream resolution endpoint for Direct-to-Folder saving
+  app.post('/api/v1/media/resolve-batch', async (req, res) => {
+    const controller = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    try {
+      const {
+        items = [],
+        ytQuality = '1080p',
+        ytFormat = 'mp4',
+        tiktokAudioOnly = false,
+      } = req.body as {
+        items?: InstagramMediaItem[];
+        ytQuality?: YouTubeQuality;
+        ytFormat?: YouTubeFormat;
+        tiktokAudioOnly?: boolean;
+      };
+
+      if (!Array.isArray(items) || items.length === 0) {
+        return res.json({ resolved: {}, errors: {} });
+      }
+
+      const resolvedOut: Record<string, string> = {};
+      const errorsOut: Record<string, string> = {};
+
+      const ytItems = items.filter((i) => i.platform === 'youtube' && !i.downloadUrl);
+      const ttItems = tiktokAudioOnly
+        ? []
+        : items.filter((i) => i.platform === 'tiktok' && i.slides.length === 0 && !i.downloadUrl && !i.videoUrl);
+
+      if (ytItems.length > 0) {
+        const ytMap = await resolveYouTubeMediaUrls(ytItems, ytQuality, ytFormat, undefined, {
+          signal: controller.signal,
+        });
+        for (const it of ytItems) {
+          const url = ytMap.get(it.id) || ytMap.get(it.shortcode);
+          if (url) resolvedOut[it.id] = url;
+          else errorsOut[it.id] = 'Could not resolve YouTube stream';
+        }
+      }
+
+      if (ttItems.length > 0 && !controller.signal.aborted) {
+        const ttMap = await resolveTikTokNoWatermarkUrls(ttItems, undefined, {
+          signal: controller.signal,
+        });
+        for (const it of ttItems) {
+          const url = ttMap.get(it.id) || ttMap.get(it.shortcode);
+          if (url) resolvedOut[it.id] = url;
+          else errorsOut[it.id] = 'Could not resolve watermark-free TikTok stream';
+        }
+      }
+
+      const igItems = items.filter(
+        (i) =>
+          (i.platform === 'instagram' || !i.platform) &&
+          i.slides.length === 0 &&
+          !i.videoUrl &&
+          /(?:instagram\.com|instagr\.am)\/(?:[A-Za-z0-9._]+\/)?(?:p|reel|reels|tv)\//i.test(i.url)
+      );
+      if (igItems.length > 0 && !controller.signal.aborted) {
+        const igMap = await resolveInstagramItemsMedia(igItems, undefined, {
+          signal: controller.signal,
+        });
+        for (const it of igItems) {
+          const resolvedItem = igMap.get(it.id);
+          const url = resolvedItem?.videoUrl || resolvedItem?.slides?.[0]?.videoUrl;
+          if (url) resolvedOut[it.id] = url;
+        }
+      }
+
+      return res.json({ resolved: resolvedOut, errors: errorsOut });
+    } catch (err) {
+      if (controller.signal.aborted) {
+        return res.status(499).json({ error: 'Resolution aborted' });
+      }
+      const message = err instanceof Error ? err.message : 'Batch resolution failed.';
+      return res.status(500).json({ error: message });
+    }
+  });
+
+  // Legacy synchronous lookup kept for direct API callers
+  app.post('/api/v1/instagram/inspect', async (req, res) => {
+    try {
+      const { query, limit = 50, tab = 'posts' } = req.body || {};
+      const parsed = parseInstagramInput(String(query || ''));
+
+      if (parsed.kind === 'post') {
+        const { profile, item } = await fetchSinglePostByUrl(parsed.url);
+        return res.json({
+          kind: 'post',
+          profile,
+          items: [item],
+          hasMore: false,
+        });
+      }
+
+      const username = parsed.username!;
+      const requestedTab = parsed.kind === 'story' ? 'stories' : tab;
+
+      const { profile, initialPosts } = await fetchProfileWithApify(username);
+
+      if (requestedTab === 'stories' || requestedTab === 'highlights' || requestedTab === 'reels') {
+        const mediaRes = await fetchMediaByTab(username, requestedTab, Number(limit) || 50);
+        return res.json({
+          kind: 'profile',
+          profile,
+          items: mediaRes.items,
+          tab: requestedTab,
+          hasMore: mediaRes.hasMore,
+        });
+      }
+
+      const desiredLimit = Math.max(1, Math.min(Number(limit) || 50, 1000));
+      if (initialPosts.length >= desiredLimit || (profile.postsCount > 0 && initialPosts.length >= profile.postsCount)) {
+        return res.json({
+          kind: 'profile',
+          profile,
+          items: initialPosts.slice(0, desiredLimit),
+          tab: 'posts',
+          hasMore: profile.postsCount > initialPosts.length,
+        });
+      }
+
+      const mediaRes = await fetchMediaByTab(username, 'posts', desiredLimit);
+      const items = mediaRes.items.length > 0 ? mediaRes.items : initialPosts;
+      return res.json({
+        kind: 'profile',
+        profile,
+        items,
+        tab: 'posts',
+        hasMore: profile.postsCount > items.length || mediaRes.hasMore,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to inspect Instagram target.';
+      const status = message.includes('APIFY_NOT_CONFIGURED') ? 503 : 400;
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/v1/instagram/profile', async (req, res) => {
+    try {
+      const { username: rawInput } = req.body || {};
+      const parsed = parseInstagramInput(String(rawInput || ''));
+      if (!parsed.username) {
+        return res.status(400).json({ error: 'Please enter a valid Instagram @username or profile URL.' });
+      }
+      const result = await fetchProfileWithApify(parsed.username);
+      return res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to load profile.';
+      const status = message.includes('APIFY_NOT_CONFIGURED') ? 503 : 400;
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/v1/instagram/media', async (req, res) => {
+    try {
+      const { username: rawInput, tab = 'posts', limit = 100 } = req.body || {};
+      const parsed = parseInstagramInput(String(rawInput || ''));
+      if (!parsed.username) {
+        return res.status(400).json({ error: 'Invalid Instagram username.' });
+      }
+      const validTab = ['posts', 'reels', 'stories', 'highlights'].includes(tab)
+        ? (tab as 'posts' | 'reels' | 'stories' | 'highlights')
+        : 'posts';
+      const result = await fetchMediaByTab(parsed.username, validTab, Number(limit) || 100);
+      return res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to load media.';
+      const status = message.includes('APIFY_NOT_CONFIGURED') ? 503 : 400;
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  // SSRF-safe proxy for Instagram, YouTube, TikTok, and Apify CDN media with abort cleanup
+  app.get('/api/v1/image_proxy', async (req, res) => {
+    const controller = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    try {
+      const rawUrl = String(req.query.url || '');
+      const parsed = isAllowedInstagramMediaUrl(rawUrl);
+
+      const headers: Record<string, string> = {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+      };
+      if (
+        /(?:tiktokcdn|tiktokcdn-us|tiktokcdn-eu|tiktokv|tiktok|byteoversea|ibytedtos|ibyteimg|muscdn|musical\.ly)/i.test(
+          parsed.hostname
+        )
+      ) {
+        headers.Referer = 'https://www.tiktok.com/';
+      }
+      if (req.headers.range) {
+        headers.Range = String(req.headers.range);
+      }
+
+      const upstream = await fetch(parsed.toString(), { headers, signal: controller.signal });
+      if (!upstream.ok && upstream.status !== 206) {
+        return res.status(upstream.status).end();
+      }
+
+      const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
+      res.status(upstream.status);
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      if (req.query.download === '1') {
+        const filename = String(req.query.filename || 'media_file')
+          .replace(/[^a-zA-Z0-9._-]+/g, '_')
+          .slice(0, 96);
+        res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      }
+
+      const contentLength = upstream.headers.get('content-length');
+      if (contentLength) res.setHeader('Content-Length', contentLength);
+      const acceptRanges = upstream.headers.get('accept-ranges');
+      if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
+      const contentRange = upstream.headers.get('content-range');
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+
+      if (!upstream.body) {
+        return res.status(502).end();
+      }
+      const nodeStream = Readable.fromWeb(upstream.body as never);
+      nodeStream.on('error', () => {
+        if (!res.writableEnded) res.end();
+      });
+      nodeStream.pipe(res);
+    } catch {
+      if (controller.signal.aborted || res.headersSent) return;
+      return res.status(400).json({ error: 'Invalid or disallowed media URL' });
+    }
+  });
+
+  // Server-side FFmpeg single-file mastering endpoint (used by Direct Folder Save & 1-click mastered downloads)
+  app.post('/api/v1/media/master', async (req, res) => {
+    const controller = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    const tempDir = os.tmpdir();
+    const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    let inPath = '';
+    let outPath = '';
+    const cleanup = () => {
+      if (inPath && fs.existsSync(inPath)) fs.unlink(inPath, () => {});
+      if (outPath && fs.existsSync(outPath)) fs.unlink(outPath, () => {});
+    };
+
+    try {
+      const {
+        url,
+        ext = 'mp4',
+        filename,
+        subtitlesText,
+        mastering,
+        seedIndex,
+      } = req.body as {
+        url?: string;
+        ext?: string;
+        filename?: string;
+        subtitlesText?: string;
+        mastering?: MasteringOptions;
+        seedIndex?: number;
+      };
+
+      const rawTarget = String(url || '');
+      const safeExt = String(ext || 'mp4').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'mp4';
+      inPath = path.join(tempDir, `mba_in_${stamp}.${safeExt}`);
+      outPath = path.join(tempDir, `mba_out_${stamp}.${safeExt}`);
+
+      if (rawTarget.startsWith('/api/v1/ytdlp/stream?')) {
+        const q = new URLSearchParams(rawTarget.split('?')[1] || '');
+        const downloaded = await downloadWithYtdlpToFile(q.get('url') || '', inPath, {
+          platform: (q.get('platform') || 'youtube') as PlatformType,
+          quality: (q.get('quality') || '1080p') as YouTubeQuality,
+          format: (q.get('format') || safeExt) as YouTubeFormat,
+          signal: controller.signal,
+        });
+        if (downloaded !== inPath && fs.existsSync(downloaded)) {
+          await fs.promises.rename(downloaded, inPath);
+        }
+      } else {
+        const parsed = isAllowedInstagramMediaUrl(rawTarget);
+        const headers: Record<string, string> = {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        };
+        if (
+          /(?:tiktokcdn|tiktokcdn-us|tiktokcdn-eu|tiktokv|tiktok|byteoversea|ibytedtos|ibyteimg|muscdn|musical\.ly)/i.test(
+            parsed.hostname
+          )
+        ) {
+          headers.Referer = 'https://www.tiktok.com/';
+        }
+
+        const upstreamSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(60_000)]);
+        const upstream = await fetch(parsed.toString(), { headers, signal: upstreamSignal });
+        if (!upstream.ok || !upstream.body) {
+          cleanup();
+          return res.status(upstream.status || 502).json({ error: `Upstream HTTP ${upstream.status}` });
+        }
+        const upstreamType = (upstream.headers.get('content-type') || '').toLowerCase();
+        if (upstreamType.includes('text/html') || upstreamType.includes('application/xhtml')) {
+          cleanup();
+          return res.status(502).json({ error: 'Upstream returned HTML instead of media' });
+        }
+
+        await pipeline(Readable.fromWeb(upstream.body as never), fs.createWriteStream(inPath), {
+          signal: upstreamSignal,
+        });
+      }
+
+      const activeMastering: MasteringOptions = mastering || {
+        profile: 'sanitize',
+        aspectRatio: 'original',
+        framingMode: 'blur-pad',
+        colorGrade: 'none',
+        normalizeLoudness: true,
+        stabilize: false,
+        trimEdgesSec: 0,
+        audioMode: 'original',
+        burnSubtitles: false,
+        overlayText: '',
+        crf: 18,
+      };
+
+      await masterMediaFile(
+        inPath,
+        outPath,
+        { ext: safeExt, subtitlesText, mastering: activeMastering, seedIndex },
+        controller.signal
+      );
+
+      if (controller.signal.aborted) {
+        cleanup();
+        return;
+      }
+
+      const stat = await fs.promises.stat(outPath);
+      const mimeMap: Record<string, string> = {
+        mp4: 'video/mp4',
+        webm: 'video/webm',
+        mp3: 'audio/mpeg',
+        m4a: 'audio/mp4',
+        jpg: 'image/jpeg',
+        jpeg: 'image/jpeg',
+        png: 'image/png',
+        webp: 'image/webp',
+      };
+      res.setHeader('Content-Type', mimeMap[safeExt] || 'application/octet-stream');
+      res.setHeader('Content-Length', String(stat.size));
+      if (filename) {
+        const safeName = String(filename).replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 96);
+        res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+      }
+
+      const stream = fs.createReadStream(outPath);
+      stream.on('close', cleanup);
+      stream.on('error', () => {
+        cleanup();
+        if (!res.writableEnded) res.end();
+      });
+      stream.pipe(res);
+    } catch (err) {
+      cleanup();
+      if (controller.signal.aborted || res.headersSent) return;
+      const msg = err instanceof Error ? err.message : 'Mastering failed';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Direct GET Stealth Remaster download endpoint (used by Chrome Extension 1-click Auto-Remaster downloads)
+  app.get('/api/v1/media/master-download', async (req, res) => {
+    const controller = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    const tempDir = os.tmpdir();
+    const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    let inPath = '';
+    let outPath = '';
+    const cleanup = () => {
+      if (inPath && fs.existsSync(inPath)) fs.unlink(inPath, () => {});
+      if (outPath && fs.existsSync(outPath)) fs.unlink(outPath, () => {});
+    };
+
+    try {
+      const rawTarget = String(req.query.url || '');
+      const safeExt =
+        String(req.query.ext || 'mp4')
+          .replace(/[^a-z0-9]/gi, '')
+          .toLowerCase() || 'mp4';
+      const parsed = isAllowedInstagramMediaUrl(rawTarget);
+
+      inPath = path.join(tempDir, `mba_get_in_${stamp}.${safeExt}`);
+      outPath = path.join(tempDir, `mba_get_out_${stamp}.${safeExt}`);
+
+      const headers: Record<string, string> = {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+      };
+      if (
+        /(?:tiktokcdn|tiktokcdn-us|tiktokcdn-eu|tiktokv|tiktok|byteoversea|ibytedtos|ibyteimg|muscdn|musical\.ly)/i.test(
+          parsed.hostname
+        )
+      ) {
+        headers.Referer = 'https://www.tiktok.com/';
+      }
+
+      const upstreamSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(60_000)]);
+      const upstream = await fetch(parsed.toString(), { headers, signal: upstreamSignal });
+      if (!upstream.ok || !upstream.body) {
+        cleanup();
+        return res.status(upstream.status || 502).json({ error: `Upstream HTTP ${upstream.status}` });
+      }
+      const upstreamType = (upstream.headers.get('content-type') || '').toLowerCase();
+      if (upstreamType.includes('text/html') || upstreamType.includes('application/xhtml')) {
+        cleanup();
+        return res.status(502).json({ error: 'Upstream returned HTML instead of media' });
+      }
+
+      await pipeline(Readable.fromWeb(upstream.body as never), fs.createWriteStream(inPath), {
+        signal: upstreamSignal,
+      });
+
+      await masterMediaFile(
+        inPath,
+        outPath,
+        {
+          ext: safeExt,
+          mastering: STEALTH_REMASTER_DEFAULTS,
+          seedIndex: Math.floor(Math.random() * 10_000),
+        },
+        controller.signal
+      );
+
+      if (controller.signal.aborted) {
+        cleanup();
+        return;
+      }
+
+      const stat = await fs.promises.stat(outPath);
+      const mimeMap: Record<string, string> = {
+        mp4: 'video/mp4',
+        webm: 'video/webm',
+        mp3: 'audio/mpeg',
+        m4a: 'audio/mp4',
+        jpg: 'image/jpeg',
+        jpeg: 'image/jpeg',
+        png: 'image/png',
+        webp: 'image/webp',
+      };
+      res.setHeader('Content-Type', mimeMap[safeExt] || 'application/octet-stream');
+      res.setHeader('Content-Length', String(stat.size));
+      res.setHeader('Cache-Control', 'no-store');
+      const safeName = String(req.query.filename || `remastered.${safeExt}`)
+        .replace(/[^a-zA-Z0-9._-]+/g, '_')
+        .slice(0, 96);
+      res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+
+      const stream = fs.createReadStream(outPath);
+      stream.on('close', cleanup);
+      stream.on('error', () => {
+        cleanup();
+        if (!res.writableEnded) res.end();
+      });
+      stream.pipe(res);
+    } catch (err) {
+      cleanup();
+      if (controller.signal.aborted || res.headersSent) return;
+      const msg = err instanceof Error ? err.message : 'Stealth remaster download failed';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  // Start unlimited bulk ZIP / CSV / JSON download job
+  const handleDownloadStart = (req: express.Request, res: express.Response) => {
+    try {
+      const { items, options } = req.body as {
+        items?: InstagramMediaItem[];
+        options?: Partial<DownloadOptions>;
+      };
+
+      if (!Array.isArray(items) || items.length === 0) {
+        return res.status(400).json({ error: 'Select at least one media item to download.' });
+      }
+
+      const normalizedOptions: DownloadOptions = {
+        platform: options?.platform,
+        destination: options?.destination || 'zip',
+        quality: options?.quality === 'hd' ? 'hd' : 'original',
+        organizeFolders: options?.organizeFolders !== false,
+        pathTemplate: options?.pathTemplate,
+        slideSelections: options?.slideSelections,
+        includeCaptions: Boolean(options?.includeCaptions),
+        includeMetadata: Boolean(options?.includeMetadata),
+        includeCsv: Boolean(options?.includeCsv),
+        metadataOnly: Boolean(options?.metadataOnly),
+        zipName: String(options?.zipName || 'media_archive'),
+        ytQuality: options?.ytQuality || '1080p',
+        ytFormat: options?.ytFormat || 'mp4',
+        includeThumbnails: Boolean(options?.includeThumbnails),
+        includeSubtitles: Boolean(options?.includeSubtitles),
+        tiktokAudioOnly: Boolean(options?.tiktokAudioOnly),
+        includeSounds: Boolean(options?.includeSounds),
+        mastering: options?.mastering,
+      };
+
+      const job = startDownloadJob(items, normalizedOptions);
+      return res.json(job);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to start download job.';
+      return res.status(500).json({ error: message });
+    }
+  };
+
+  app.post('/api/v1/download/start', handleDownloadStart);
+  app.post('/api/v1/instagram/download', handleDownloadStart);
+
+  app.get(['/api/v1/download/:jobId', '/api/v1/instagram/download/:jobId'], (req, res) => {
+    const job = getDownloadJob(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: 'Download job not found or expired.' });
+    }
+    return res.json(job);
+  });
+
+  // SSE live updates for ZIP packaging progress
+  app.get('/api/v1/download/:jobId/events', (req, res) => {
+    const initial = getDownloadJob(req.params.jobId);
+    if (!initial) {
+      return res.status(404).json({ error: 'Download job not found or expired.' });
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+
+    const send = (payload: unknown) => {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    send(initial);
+    if (initial.status === 'ready' || initial.status === 'error' || initial.status === 'cancelled') {
+      res.end();
+      return;
+    }
+
+    const unsubscribe = subscribeDownloadJob(req.params.jobId, (job) => {
+      send(job);
+      if (job.status === 'ready' || job.status === 'error' || job.status === 'cancelled') {
+        unsubscribe();
+        res.end();
+      }
+    });
+
+    const heartbeat = setInterval(() => {
+      res.write(': keep-alive\n\n');
+    }, 15000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+    });
+  });
+
+  app.post('/api/v1/download/:jobId/cancel', async (req, res) => {
+    const job = await abortDownloadJob(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: 'Download job not found.' });
+    }
+    return res.json(job);
+  });
+
+  app.get(['/api/v1/download/:jobId/file', '/api/v1/instagram/download/:jobId/file'], (req, res) => {
+    const fileInfo = getDownloadJobFile(req.params.jobId);
+    if (!fileInfo) {
+      return res.status(404).json({ error: 'Archive file not ready or expired.' });
+    }
+    return res.download(fileInfo.filePath, fileInfo.fileName);
+  });
+
+  // Vite dev middleware vs production static dist
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`MediaBulkArchiver Studio server listening on http://0.0.0.0:${PORT}`);
+  });
+  server.timeout = 10 * 60 * 1000;
+  server.keepAliveTimeout = 65 * 1000;
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

@@ -822,24 +822,8 @@ export default function App() {
   }, [addToast]);
 
   const downloadArchiveSafely = useCallback(
-    async (downloadUrl: string, fileName: string) => {
-      try {
-        // Stream natively through the browser download manager instead of buffering 200-400MB into JS RAM
-        const a = document.createElement('a');
-        a.href = downloadUrl;
-        a.download = fileName;
-        a.rel = 'noopener';
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-      } catch (err) {
-        addToast(
-          err instanceof Error
-            ? `${fileName}: ${err.message}`
-            : `Could not download ${fileName}. Tap Download ZIP in Queue to retry.`,
-          'error'
-        );
-      }
+    async (_downloadUrl: string, fileName: string) => {
+      addToast(`${fileName} is ready — tap Download ZIP or Save Individually in Queue.`, 'success');
     },
     [addToast]
   );
@@ -873,13 +857,10 @@ export default function App() {
           }
           addToast(
             finalJob.failedFiles > 0
-              ? `${finalJob.fileName} ready (${finalJob.failedFiles} failed)`
-              : `${finalJob.fileName} ready — saving ZIP!`,
+              ? `${finalJob.fileName} ready (${finalJob.failedFiles} failed) — tap Download ZIP or Save Individually.`
+              : `${finalJob.fileName} ready — tap Download ZIP or Save Individually.`,
             finalJob.failedFiles > 0 ? 'info' : 'success'
           );
-          if (finalJob.downloadUrl) {
-            void downloadArchiveSafely(finalJob.downloadUrl, finalJob.fileName);
-          }
         } else if (finalJob.status === 'error') {
           addToast(finalJob.error || 'Archive failed.', 'error');
         } else if (finalJob.status === 'cancelled') {

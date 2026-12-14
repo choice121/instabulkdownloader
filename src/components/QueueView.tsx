@@ -1,7 +1,16 @@
-import { AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, Download, Loader2, RefreshCw, Trash2, X, XCircle } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, Download, FolderOpen, Loader2, RefreshCw, Trash2, X, XCircle } from 'lucide-react';
 import { useState } from 'react';
+import { downloadFileChunked } from '../lib/folderSaver';
 import { formatBytes, formatSpeed } from '../lib/format';
 import type { BatchIntakeItem, DownloadJobStatus } from '../types/instagram';
+
+interface ArchiveEntry {
+  index: number;
+  name: string;
+  fileName: string;
+  size: number;
+  url: string;
+}
 
 interface QueueViewProps {
   downloadJobs: DownloadJobStatus[];
@@ -27,7 +36,63 @@ export function QueueView({
   onOpenStudio,
 }: QueueViewProps) {
   const [expandedFailures, setExpandedFailures] = useState<Record<string, boolean>>({});
+  const [expandedEntries, setExpandedEntries] = useState<Record<string, boolean>>({});
+  const [entriesByJob, setEntriesByJob] = useState<Record<string, ArchiveEntry[]>>({});
+  const [loadingEntries, setLoadingEntries] = useState<Record<string, boolean>>({});
+  const [dlProgress, setDlProgress] = useState<Record<string, { loaded: number; total: number }>>({});
+  const [dlErrors, setDlErrors] = useState<Record<string, string>>({});
   const batchRunning = batchQueue.some((b) => b.status === 'running' || b.status === 'queued');
+
+  const toggleEntries = async (jobId: string) => {
+    const nextOpen = !expandedEntries[jobId];
+    setExpandedEntries((prev) => ({ ...prev, [jobId]: nextOpen }));
+    if (nextOpen && !entriesByJob[jobId] && !loadingEntries[jobId]) {
+      setLoadingEntries((prev) => ({ ...prev, [jobId]: true }));
+      try {
+        const res = await fetch(`/api/v1/download/${jobId}/entries`, { credentials: 'include' });
+        const data = (await res.json()) as { entries?: ArchiveEntry[]; error?: string };
+        if (!res.ok) throw new Error(data.error || 'Could not inspect archive files.');
+        setEntriesByJob((prev) => ({ ...prev, [jobId]: data.entries || [] }));
+      } catch (err) {
+        setDlErrors((prev) => ({
+          ...prev,
+          [jobId]: err instanceof Error ? err.message : 'Failed to list files inside archive.',
+        }));
+      } finally {
+        setLoadingEntries((prev) => ({ ...prev, [jobId]: false }));
+      }
+    }
+  };
+
+  const runChunkedSave = async (key: string, url: string, fileName: string, expectedSize?: number) => {
+    if (dlProgress[key]) return;
+    setDlErrors((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    setDlProgress((prev) => ({ ...prev, [key]: { loaded: 0, total: expectedSize || 0 } }));
+    try {
+      await downloadFileChunked(url, fileName, {
+        expectedSize,
+        onProgress: (loaded, total) => {
+          setDlProgress((prev) => ({ ...prev, [key]: { loaded, total } }));
+        },
+      });
+      onDownloadFile?.(url, fileName);
+    } catch (err) {
+      setDlErrors((prev) => ({
+        ...prev,
+        [key]: err instanceof Error ? err.message : 'Download failed. Please retry.',
+      }));
+    } finally {
+      setDlProgress((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -37,7 +102,7 @@ export function QueueView({
             Export &amp; Batch Queue
           </h1>
           <p className="text-xs text-[var(--text-muted)]">
-            Live streaming ZIP builds, direct-to-folder writes, failed item manifests, and multi-URL intake queue.
+            Live streaming ZIP builds, verified chunked downloads for mobile, and individual video saving.
           </p>
         </div>
         <button
@@ -65,6 +130,13 @@ export function QueueView({
               const isRunning = job.status === 'queued' || job.status === 'processing';
               const failures = job.failures || [];
               const showFailures = Boolean(expandedFailures[job.jobId]);
+              const showEntries = Boolean(expandedEntries[job.jobId]);
+              const entries = entriesByJob[job.jobId] || [];
+              const zipProg = dlProgress[job.jobId];
+              const zipPct =
+                zipProg && zipProg.total > 0
+                  ? Math.round((zipProg.loaded / zipProg.total) * 100)
+                  : 0;
 
               return (
                 <div key={job.jobId} className="surface-card space-y-3 rounded-xl p-4">
@@ -112,15 +184,43 @@ export function QueueView({
                       ) : (
                         <>
                           {job.status === 'ready' && job.downloadUrl && (
-                            <a
-                              href={job.downloadUrl}
-                              download={job.fileName}
-                              onClick={() => onDownloadFile?.(job.downloadUrl!, job.fileName)}
-                              className="accent-btn inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold"
-                            >
-                              <Download className="h-3.5 w-3.5" />
-                              Download ZIP
-                            </a>
+                            <>
+                              <button
+                                type="button"
+                                disabled={Boolean(zipProg)}
+                                onClick={() =>
+                                  void runChunkedSave(
+                                    job.jobId,
+                                    job.downloadUrl!,
+                                    job.fileName,
+                                    job.bytesDownloaded || undefined
+                                  )
+                                }
+                                className="accent-btn inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold disabled:opacity-70"
+                              >
+                                {zipProg ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <Download className="h-3.5 w-3.5" />
+                                )}
+                                <span>
+                                  {zipProg
+                                    ? `Downloading ${zipPct}% (${formatBytes(zipProg.loaded)})`
+                                    : 'Download ZIP'}
+                                </span>
+                              </button>
+
+                              {job.fileName.toLowerCase().endsWith('.zip') && (
+                                <button
+                                  type="button"
+                                  onClick={() => void toggleEntries(job.jobId)}
+                                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent)]"
+                                >
+                                  <FolderOpen className="h-3.5 w-3.5" />
+                                  <span>{showEntries ? 'Hide Videos' : 'Save Individually'}</span>
+                                </button>
+                              )}
+                            </>
                           )}
                           {failures.length > 0 && (
                             <button
@@ -144,6 +244,61 @@ export function QueueView({
                       )}
                     </div>
                   </div>
+
+                  {dlErrors[job.jobId] && (
+                    <p className="text-xs font-medium text-red-600 dark:text-red-400">{dlErrors[job.jobId]}</p>
+                  )}
+
+                  {showEntries && (
+                    <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 p-2.5">
+                      {loadingEntries[job.jobId] ? (
+                        <p className="flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          Loading files inside archive…
+                        </p>
+                      ) : entries.length === 0 ? (
+                        <p className="text-xs text-[var(--text-muted)]">No individual files found in this archive.</p>
+                      ) : (
+                        <ul className="max-h-72 space-y-1.5 overflow-y-auto">
+                          {entries.map((entry) => {
+                            const eKey = `${job.jobId}:${entry.index}`;
+                            const eProg = dlProgress[eKey];
+                            const ePct =
+                              eProg && eProg.total > 0 ? Math.round((eProg.loaded / eProg.total) * 100) : 0;
+                            return (
+                              <li
+                                key={eKey}
+                                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-2 text-xs"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <p className="truncate font-medium text-[var(--text-primary)]">{entry.fileName}</p>
+                                  <p className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                                    {formatBytes(entry.size)}
+                                    {dlErrors[eKey] ? ` · ${dlErrors[eKey]}` : ''}
+                                  </p>
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={Boolean(eProg)}
+                                  onClick={() =>
+                                    void runChunkedSave(eKey, entry.url, entry.fileName, entry.size)
+                                  }
+                                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)] disabled:opacity-60"
+                                >
+                                  {eProg ? (
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                  ) : (
+                                    <Download className="h-3 w-3" />
+                                  )}
+                                  <span>{eProg ? `${ePct}%` : 'Save'}</span>
+                                </button>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
+                  )}
 
                   {/* Progress Track */}
                   <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">

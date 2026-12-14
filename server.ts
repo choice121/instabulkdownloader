@@ -43,7 +43,9 @@ import {
   abortDownloadJob,
   deleteDownloadJob,
   getDownloadJob,
+  getDownloadJobEntryLocation,
   getDownloadJobFile,
+  listDownloadJobEntries,
   listDownloadJobs,
   startDownloadJob,
   subscribeDownloadJob,
@@ -1185,6 +1187,80 @@ async function startServer() {
       return res.status(404).json({ error: 'Download job not found.' });
     }
     return res.json(job);
+  });
+
+  app.get('/api/v1/download/:jobId/entries', (req, res) => {
+    const entries = listDownloadJobEntries(req.params.jobId);
+    if (!entries) {
+      return res.status(404).json({ error: 'Archive not found or unreadable.' });
+    }
+    return res.json({
+      entries: entries.map((e) => ({
+        index: e.index,
+        name: e.name,
+        fileName: e.fileName,
+        size: e.size,
+        url: `/api/v1/download/${req.params.jobId}/entry/${e.index}`,
+      })),
+    });
+  });
+
+  app.get('/api/v1/download/:jobId/entry/:index', (req, res) => {
+    const idx = Number.parseInt(req.params.index, 10);
+    if (!Number.isFinite(idx) || idx < 0) {
+      return res.status(400).json({ error: 'Invalid entry index.' });
+    }
+    const loc = getDownloadJobEntryLocation(req.params.jobId, idx);
+    if (!loc) {
+      return res.status(404).json({ error: 'Archive entry not found.' });
+    }
+    const { zipPath, entry, dataOffset } = loc;
+    const ext = path.extname(entry.fileName).toLowerCase();
+    const mimeMap: Record<string, string> = {
+      '.mp4': 'video/mp4',
+      '.mov': 'video/quicktime',
+      '.webm': 'video/webm',
+      '.mp3': 'audio/mpeg',
+      '.m4a': 'audio/mp4',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.png': 'image/png',
+      '.webp': 'image/webp',
+      '.json': 'application/json',
+      '.csv': 'text/csv',
+      '.srt': 'text/plain; charset=utf-8',
+      '.txt': 'text/plain; charset=utf-8',
+    };
+    const safeName = entry.fileName.replace(/["\\\r\n]/g, '_');
+    res.setHeader('Content-Type', mimeMap[ext] || 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    res.setHeader('Cache-Control', 'no-store');
+
+    if (entry.compressMethod !== 0) {
+      return res.status(415).json({ error: 'Compressed entry streaming unsupported; download the ZIP.' });
+    }
+
+    const total = entry.size;
+    res.setHeader('Accept-Ranges', 'bytes');
+    const rangeHeader = req.headers.range;
+    if (rangeHeader) {
+      const m = rangeHeader.match(/bytes=(\d*)-(\d*)/);
+      if (m) {
+        const start = m[1] ? Number.parseInt(m[1], 10) : 0;
+        const end = m[2] ? Math.min(total - 1, Number.parseInt(m[2], 10)) : total - 1;
+        if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end >= start && start < total) {
+          res.status(206);
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+          res.setHeader('Content-Length', String(end - start + 1));
+          return fs.createReadStream(zipPath, { start: dataOffset + start, end: dataOffset + end }).pipe(res);
+        }
+      }
+      res.setHeader('Content-Range', `bytes */${total}`);
+      return res.status(416).end();
+    }
+
+    res.setHeader('Content-Length', String(total));
+    return fs.createReadStream(zipPath, { start: dataOffset, end: dataOffset + total - 1 }).pipe(res);
   });
 
   app.get(['/api/v1/download/:jobId/file', '/api/v1/instagram/download/:jobId/file'], (req, res) => {

@@ -1051,3 +1051,110 @@ export function getDownloadJobFile(jobId: string): { filePath: string; fileName:
   }
   return { filePath: resolved, fileName: entry.job.fileName };
 }
+
+export interface ZipEntryMeta {
+  index: number;
+  name: string;
+  fileName: string;
+  size: number;
+  compressMethod: number;
+  localHeaderOffset: number;
+}
+
+function makeAsciiDownloadName(rawPath: string, fallbackIdx: number): string {
+  const base = path.posix.basename(rawPath) || `file_${fallbackIdx + 1}`;
+  const rawExt = path.posix.extname(base);
+  const ext = rawExt.replace(/[^a-zA-Z0-9.]/g, '').toLowerCase() || '';
+  const stem = rawExt ? base.slice(0, base.length - rawExt.length) : base;
+  const ascii = stem
+    .normalize('NFKD')
+    .replace(/[^\x20-\x7E]/g, '')
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 80);
+  return `${ascii || `video_${fallbackIdx + 1}`}${ext}`;
+}
+
+export function listDownloadJobEntries(jobId: string): ZipEntryMeta[] | null {
+  const fileInfo = getDownloadJobFile(jobId);
+  if (!fileInfo || !fileInfo.fileName.toLowerCase().endsWith('.zip')) return null;
+
+  const fd = fs.openSync(fileInfo.filePath, 'r');
+  try {
+    const stat = fs.fstatSync(fd);
+    const fileSize = stat.size;
+    if (fileSize < 22) return [];
+
+    // Locate EOCD signature 0x06054b50 in the last 66KB
+    const tailLen = Math.min(fileSize, 65557);
+    const tail = Buffer.alloc(tailLen);
+    fs.readSync(fd, tail, 0, tailLen, fileSize - tailLen);
+    let eocdPos = -1;
+    for (let i = tailLen - 22; i >= 0; i--) {
+      if (tail.readUInt32LE(i) === 0x06054b50) {
+        eocdPos = i;
+        break;
+      }
+    }
+    if (eocdPos === -1) return null;
+
+    const totalEntries = tail.readUInt16LE(eocdPos + 10);
+    const cdSize = tail.readUInt32LE(eocdPos + 12);
+    const cdOffset = tail.readUInt32LE(eocdPos + 16);
+    if (cdOffset + cdSize > fileSize) return null;
+
+    const cdBuf = Buffer.alloc(cdSize);
+    fs.readSync(fd, cdBuf, 0, cdSize, cdOffset);
+
+    const entries: ZipEntryMeta[] = [];
+    let offset = 0;
+    for (let i = 0; i < totalEntries && offset + 46 <= cdBuf.length; i++) {
+      if (cdBuf.readUInt32LE(offset) !== 0x02014b50) break;
+      const compressMethod = cdBuf.readUInt16LE(offset + 10);
+      const compressedSize = cdBuf.readUInt32LE(offset + 20);
+      const uncompressedSize = cdBuf.readUInt32LE(offset + 24);
+      const nameLen = cdBuf.readUInt16LE(offset + 28);
+      const extraLen = cdBuf.readUInt16LE(offset + 30);
+      const commentLen = cdBuf.readUInt16LE(offset + 32);
+      const localHeaderOffset = cdBuf.readUInt32LE(offset + 42);
+      const name = cdBuf.toString('utf8', offset + 46, offset + 46 + nameLen);
+      offset += 46 + nameLen + extraLen + commentLen;
+      if (!name || name.endsWith('/')) continue;
+      entries.push({
+        index: entries.length,
+        name,
+        fileName: makeAsciiDownloadName(name, entries.length),
+        size: uncompressedSize || compressedSize,
+        compressMethod,
+        localHeaderOffset,
+      });
+    }
+    return entries;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function getDownloadJobEntryLocation(
+  jobId: string,
+  index: number
+): { zipPath: string; entry: ZipEntryMeta; dataOffset: number } | null {
+  const fileInfo = getDownloadJobFile(jobId);
+  if (!fileInfo) return null;
+  const entries = listDownloadJobEntries(jobId);
+  if (!entries || index < 0 || index >= entries.length) return null;
+  const entry = entries[index];
+  const fd = fs.openSync(fileInfo.filePath, 'r');
+  try {
+    const lh = Buffer.alloc(30);
+    fs.readSync(fd, lh, 0, 30, entry.localHeaderOffset);
+    if (lh.readUInt32LE(0) !== 0x04034b50) return null;
+    const nameLen = lh.readUInt16LE(26);
+    const extraLen = lh.readUInt16LE(28);
+    const dataOffset = entry.localHeaderOffset + 30 + nameLen + extraLen;
+    return { zipPath: fileInfo.filePath, entry, dataOffset };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+

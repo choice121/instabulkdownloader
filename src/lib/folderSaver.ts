@@ -671,6 +671,112 @@ export async function fetchVerifiedNonHtmlResponse(
   throw new Error('Server returned an unexpected response.');
 }
 
+/**
+ * Downloads a file via cookie-authenticated 8 MB HTTP Range chunks so large ZIPs/MP4s
+ * never hit the 32 MB proxy cap, request timeouts, or iOS Chrome external-download cookie drops.
+ * Verifies non-HTML response, ZIP magic bytes (PK\x03\x04), and exact total byte length before saving.
+ */
+export async function downloadFileChunked(
+  url: string,
+  fileName: string,
+  opts?: {
+    expectedSize?: number;
+    chunkSize?: number;
+    signal?: AbortSignal;
+    onProgress?: (loaded: number, total: number) => void;
+  }
+): Promise<void> {
+  const chunkSize = opts?.chunkSize ?? 8 * 1024 * 1024;
+  const isZip = fileName.toLowerCase().endsWith('.zip');
+  const maxRetries = 3;
+
+  const fetchRange = async (start: number, end: number): Promise<Response> => {
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        const res = await fetch(url, {
+          cache: 'no-store',
+          credentials: 'include',
+          headers: { Range: `bytes=${start}-${end}` },
+          signal: opts?.signal,
+        });
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (ct.includes('text/html') || ct.includes('application/xhtml')) {
+          throw new Error('Session check interrupted the download. Please refresh and tap again.');
+        }
+        if (res.status === 206 || res.status === 200) return res;
+        throw new Error(`Download failed (HTTP ${res.status})`);
+      } catch (err) {
+        if (opts?.signal?.aborted) throw err;
+        lastErr = err;
+        if (attempt < maxRetries) {
+          await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+        }
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('Download failed after retries.');
+  };
+
+  // Probe first chunk (discovers exact total size and checks real ZIP magic bytes immediately)
+  const firstRes = await fetchRange(0, chunkSize - 1);
+  const firstBuf = new Uint8Array(await firstRes.arrayBuffer());
+  if (firstBuf.byteLength === 0) {
+    throw new Error('Server returned an empty file (0 bytes).');
+  }
+  if (isZip && firstBuf.byteLength >= 4) {
+    const isPk =
+      firstBuf[0] === 0x50 && firstBuf[1] === 0x4b && firstBuf[2] === 0x03 && firstBuf[3] === 0x04;
+    if (!isPk) {
+      throw new Error('Downloaded data was not a valid ZIP archive. Please refresh and retry.');
+    }
+  }
+
+  let total = opts?.expectedSize || 0;
+  const contentRange = firstRes.headers.get('content-range');
+  if (contentRange) {
+    const m = contentRange.match(/\/(\d+)$/);
+    if (m) total = Number.parseInt(m[1], 10);
+  }
+  if (!total && firstRes.status === 200) {
+    total = firstBuf.byteLength;
+  }
+
+  const parts: ArrayBuffer[] = [firstBuf.slice().buffer];
+  let loaded = firstBuf.byteLength;
+  opts?.onProgress?.(loaded, total || loaded);
+
+  if (firstRes.status === 206 && total > loaded) {
+    while (loaded < total) {
+      const start = loaded;
+      const end = Math.min(total - 1, start + chunkSize - 1);
+      const res = await fetchRange(start, end);
+      const buf = new Uint8Array(await res.arrayBuffer());
+      if (buf.byteLength === 0) {
+        throw new Error('Connection dropped mid-download. Please tap again to retry.');
+      }
+      parts.push(buf.slice().buffer);
+      loaded += buf.byteLength;
+      opts?.onProgress?.(loaded, total);
+      if (res.status === 200) break;
+    }
+  }
+
+  if (total > 0 && loaded < total) {
+    throw new Error(`Incomplete download (${loaded}/${total} bytes). Please retry.`);
+  }
+
+  const mime = isZip
+    ? 'application/zip'
+    : fileName.toLowerCase().endsWith('.mp4')
+      ? 'video/mp4'
+      : 'application/octet-stream';
+  const blob = new Blob(parts, { type: mime });
+  if (blob.size === 0) {
+    throw new Error('Archive was empty (0 bytes).');
+  }
+  triggerBrowserBlobDownload(blob, fileName);
+}
+
 export async function runDirectBrowserDownloads(
   items: InstagramMediaItem[],
   options: DownloadOptions,

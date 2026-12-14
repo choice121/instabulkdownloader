@@ -212,34 +212,34 @@ export function QueueView({
                         <>
                           {job.status === 'ready' && job.downloadUrl && (
                             <>
-                              <button
-                                type="button"
-                                disabled={Boolean(zipProg)}
-                                onClick={() =>
-                                  onStartChunkedSave(
-                                    job.jobId,
-                                    job.downloadUrl!,
-                                    job.fileName,
-                                    job.bytesDownloaded || undefined
-                                  )
-                                }
-                                className="accent-btn inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold disabled:opacity-70"
-                              >
-                                {zipProg ? (
-                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                ) : (
-                                  <Download className="h-3.5 w-3.5" />
-                                )}
-                                <span>
-                                  {zipProg
-                                    ? `${zipProg.resumed ? 'Resuming' : 'Saving'} ${zipPct}% (${formatBytes(zipProg.loaded)})`
-                                    : zipCached
-                                      ? `Resume ZIP (${cachedPct}%)`
-                                      : isSaved
-                                        ? 'Save Again'
-                                        : 'Download ZIP'}
-                                </span>
-                              </button>
+                                <button
+                                  type="button"
+                                  disabled={Boolean(zipProg)}
+                                  onClick={() =>
+                                    onStartChunkedSave(
+                                      job.jobId,
+                                      job.downloadUrl!,
+                                      job.fileName,
+                                      zipCached?.total || job.bytesDownloaded || undefined
+                                    )
+                                  }
+                                  className="accent-btn inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold disabled:opacity-70"
+                                >
+                                  {zipProg ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <Download className="h-3.5 w-3.5" />
+                                  )}
+                                  <span>
+                                    {zipProg
+                                      ? `${zipProg.resumed ? 'Resuming' : 'Saving'} ${zipPct}% (${formatBytes(zipProg.loaded)})`
+                                      : zipCached
+                                        ? `Resume ZIP (${cachedPct}% - ${formatBytes(zipCached.loaded)})`
+                                        : isSaved
+                                          ? 'Save Again'
+                                          : 'Download ZIP'}
+                                  </span>
+                                </button>
 
                               {zipProg && (
                                 <button

@@ -640,6 +640,15 @@ export function triggerBrowserBlobDownload(blob: Blob, filename: string): void {
   }, 15_000);
 }
 
+export function triggerBrowserDirectDownload(url: string, filename: string): void {
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
 export async function fetchVerifiedNonHtmlResponse(
   input: RequestInfo | URL,
   init?: RequestInit,
@@ -942,6 +951,12 @@ export async function downloadFileChunked(
     }
     if (!total && firstRes.status === 200) {
       total = firstBuf.byteLength;
+    }
+
+    if (total > 80 * 1024 * 1024 && !resumed) {
+      triggerBrowserDirectDownload(url, fileName);
+      opts?.onProgress?.(total, total, false);
+      return;
     }
 
     const firstArrayBuf = firstBuf.slice().buffer;

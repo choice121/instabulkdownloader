@@ -212,6 +212,7 @@ export function QueueView({
                         <>
                           {job.status === 'ready' && job.downloadUrl && (
                             <>
+                              {zipCached ? (
                                 <button
                                   type="button"
                                   disabled={Boolean(zipProg)}
@@ -233,13 +234,19 @@ export function QueueView({
                                   <span>
                                     {zipProg
                                       ? `${zipProg.resumed ? 'Resuming' : 'Saving'} ${zipPct}% (${formatBytes(zipProg.loaded)})`
-                                      : zipCached
-                                        ? `Resume ZIP (${cachedPct}% - ${formatBytes(zipCached.loaded)})`
-                                        : isSaved
-                                          ? 'Save Again'
-                                          : 'Download ZIP'}
+                                      : `Resume ZIP (${cachedPct}% - ${formatBytes(zipCached.loaded)})`}
                                   </span>
                                 </button>
+                              ) : (
+                                <a
+                                  href={job.downloadUrl}
+                                  download={job.fileName}
+                                  className="accent-btn inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold"
+                                >
+                                  <Download className="h-3.5 w-3.5" />
+                                  <span>Download Full ZIP ({formatBytes(job.bytesDownloaded)})</span>
+                                </a>
+                              )}
 
                               {zipProg && (
                                 <button
@@ -253,13 +260,23 @@ export function QueueView({
                               )}
 
                               {!zipProg && zipCached && (
-                                <button
-                                  type="button"
-                                  onClick={() => onClearCachedDownload(job.jobId, job.downloadUrl!)}
-                                  className="rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
-                                >
-                                  Restart
-                                </button>
+                                <>
+                                  <a
+                                    href={job.downloadUrl}
+                                    download={job.fileName}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent)]"
+                                  >
+                                    <Download className="h-3.5 w-3.5" />
+                                    Direct Stream
+                                  </a>
+                                  <button
+                                    type="button"
+                                    onClick={() => onClearCachedDownload(job.jobId, job.downloadUrl!)}
+                                    className="rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                                  >
+                                    Restart
+                                  </button>
+                                </>
                               )}
 
                               {job.fileName.toLowerCase().endsWith('.zip') && (
@@ -269,7 +286,7 @@ export function QueueView({
                                   className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent)]"
                                 >
                                   <FolderOpen className="h-3.5 w-3.5" />
-                                  <span>{showEntries ? 'Hide Videos' : 'Save Individually'}</span>
+                                  <span>{showEntries ? 'Hide Videos' : `Save Individually (${job.totalFiles} Videos)`}</span>
                                 </button>
                               )}
                             </>
@@ -303,6 +320,22 @@ export function QueueView({
                     <p className="text-xs font-medium text-amber-700 dark:text-amber-400">{jobErrorMsg}</p>
                   )}
 
+                  {job.status === 'ready' && job.bytesDownloaded > 50 * 1024 * 1024 && (
+                    <div className="rounded-lg border border-sky-200 bg-sky-50/80 p-3 text-xs text-sky-950 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-200">
+                      <div className="flex items-start gap-2">
+                        <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                        <div className="space-y-1">
+                          <p className="font-semibold text-emerald-800 dark:text-emerald-300">
+                            Export archive ({formatBytes(job.bytesDownloaded)}) is 100% ready on server!
+                          </p>
+                          <p className="text-[11px] leading-relaxed text-sky-800 dark:text-sky-300">
+                            <strong>Mobile Data Tip:</strong> To avoid consuming {formatBytes(job.bytesDownloaded)} of your mobile data, connect to <strong>Wi-Fi</strong> to download the full ZIP, or tap <strong>Save Individually</strong> below to download only the specific properties you need (5–25 MB each).
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                   {showEntries && (
                     <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 p-2.5">
                       {loadingEntries[job.jobId] ? (
@@ -331,21 +364,19 @@ export function QueueView({
                                     {dlErrors[eKey] ? ` · ${dlErrors[eKey]}` : ''}
                                   </p>
                                 </div>
-                                <button
-                                  type="button"
-                                  disabled={Boolean(eProg)}
-                                  onClick={() =>
-                                    onStartChunkedSave(eKey, entry.url, entry.fileName, entry.size)
-                                  }
-                                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)] disabled:opacity-60"
-                                >
-                                  {eProg ? (
-                                    <Loader2 className="h-3 w-3 animate-spin" />
-                                  ) : (
+                                <div className="flex items-center gap-1.5">
+                                  <a
+                                    href={entry.url}
+                                    download={entry.fileName}
+                                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)]"
+                                  >
                                     <Download className="h-3 w-3" />
+                                    <span>Save Video</span>
+                                  </a>
+                                  {eProg && (
+                                    <span className="font-mono text-[11px] text-[var(--accent)]">{ePct}%</span>
                                   )}
-                                  <span>{eProg ? `${ePct}%` : 'Save'}</span>
-                                </button>
+                                </div>
                               </li>
                             );
                           })}

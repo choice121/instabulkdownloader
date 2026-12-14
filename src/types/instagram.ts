@@ -89,11 +89,26 @@ export interface FetchResult {
 
 export type ExportDestination = 'zip' | 'folder' | 'metadata';
 
-export type MasteringProfile = 'passthrough' | 'sanitize' | 'remaster' | 'remix' | 'property-tour';
+export type MasteringProfile =
+  | 'passthrough'
+  | 'sanitize'
+  | 'remaster'
+  | 'creative'
+  | 'social'
+  // Legacy aliases retained for backwards compatibility with saved settings
+  | 'remix'
+  | 'property-tour';
 export type MasteringAspectRatio = 'original' | '9:16' | '16:9' | '1:1' | '4:5';
 export type MasteringFramingMode = 'crop' | 'blur-pad';
 export type MasteringColorGrade = 'none' | 'vivid' | 'warm' | 'cool' | 'noir';
 export type MasteringAudioMode = 'original' | 'mute' | 'tempo-up' | 'tempo-down';
+export type MasteringCodec = 'h264' | 'h265' | 'vp9';
+export type MasteringPreset = 'veryfast' | 'faster' | 'fast' | 'medium' | 'slow';
+export type MasteringDenoiseMode = 'off' | 'auto' | 'light' | 'moderate';
+export type MasteringSharpenMode = 'off' | 'auto' | 'cas-light' | 'cas-crisp';
+export type MasteringTransitionMode = 'none' | 'fade' | 'dissolve' | 'smoothleft' | 'smoothright';
+export type MasteringAudioNormMode = 'off' | 'auto' | 'ebu-r128' | 'dynaudnorm';
+export type MasteringAudioDenoiseMode = 'off' | 'auto' | 'light';
 export type CtaPosition = 'auto' | 'top-safe' | 'lower-safe';
 export type CtaStyle = 'auto' | 'frosted-dark' | 'crisp-light' | 'midnight-accent' | 'shadow-clean';
 
@@ -119,6 +134,157 @@ export interface MasteringOptions {
   ctaStyle?: CtaStyle;
   ctaDelaySec?: number;
   autoVaryPerVideo?: boolean;
+  // Professional adaptive processing controls
+  adaptiveAnalysis?: boolean;
+  allowPassthroughWhenClean?: boolean;
+  codec?: MasteringCodec;
+  preset?: MasteringPreset;
+  denoise?: MasteringDenoiseMode;
+  sharpen?: MasteringSharpenMode;
+  audioNormMode?: MasteringAudioNormMode;
+  audioDenoise?: MasteringAudioDenoiseMode;
+  preserveChronology?: boolean;
+  transitionStyle?: MasteringTransitionMode;
+  targetFps?: number | null;
+  maxResolutionHeight?: number | null;
+  runQa?: boolean;
+}
+
+export interface MediaStreamProbe {
+  hasVideo: boolean;
+  hasAudio: boolean;
+  formatName: string;
+  fileSizeBytes: number;
+  durationSec: number;
+  bitRate: number;
+  videoCodec: string;
+  pixFmt: string;
+  colorSpace: string;
+  colorPrimaries: string;
+  colorTransfer: string;
+  width: number;
+  height: number;
+  fps: number;
+  fpsNum: number;
+  fpsDen: number;
+  frameCount: number;
+  rotation: number;
+  audioCodec: string;
+  sampleRate: number;
+  channels: number;
+}
+
+export interface MediaAnalysisReport {
+  probe: MediaStreamProbe;
+  meanLuma: number | null;
+  lumaMin: number | null;
+  lumaMax: number | null;
+  satAvg: number | null;
+  estimatedNoise: number | null;
+  isWellExposed: boolean;
+  needsExposureCorrection: 'none' | 'lift' | 'pullback';
+  needsDenoise: boolean;
+  needsSharpen: boolean;
+  blackBarCrop: string | null;
+  integratedLufs: number | null;
+  lra: number | null;
+  truePeakDb: number | null;
+  loudnessThresh: number | null;
+  meanVolumeDb: number | null;
+  maxVolumeDb: number | null;
+  clippingDetected: boolean;
+  needsLoudnessNorm: boolean;
+  sceneBoundariesSec: number[];
+  recommendations: string[];
+  analyzedMs: number;
+}
+
+export interface MediaQaReport {
+  passed: boolean;
+  warnings: string[];
+  errors: string[];
+  source: MediaStreamProbe;
+  output: MediaStreamProbe;
+  durationDeltaSec: number;
+  frameCountDelta: number | null;
+  resolutionMatch: boolean;
+  fpsDelta: number;
+  ssim: number | null;
+  psnrDb: number | null;
+  vmafAvailable: boolean;
+  blackFramesCount: number;
+  frozenFramesCount: number;
+  outputIntegratedLufs: number | null;
+  outputTruePeakDb: number | null;
+  audioClippingDetected: boolean;
+  audioSyncOk: boolean;
+  audioVideoDriftSec: number | null;
+  fileSizeBytes: number;
+  sizeDeltaPct: number;
+  effectiveProfile: string;
+  codecUsed: string;
+  operationsApplied: string[];
+  operationsSkipped: string[];
+  processingMs: number;
+}
+
+export interface ProcessingCapabilities {
+  ffmpegAvailable: boolean;
+  ffmpegVersion: string;
+  ffprobeAvailable: boolean;
+  encoders: {
+    libx264: boolean;
+    libx265: boolean;
+    libvpxVp9: boolean;
+    aac: boolean;
+    libmp3lame: boolean;
+    libopus: boolean;
+  };
+  filters: {
+    cas: boolean;
+    hqdn3d: boolean;
+    nlmeans: boolean;
+    deshake: boolean;
+    loudnorm: boolean;
+    dynaudnorm: boolean;
+    alimiter: boolean;
+    anlmdn: boolean;
+    xfade: boolean;
+    acrossfade: boolean;
+    drawtext: boolean;
+    subtitles: boolean;
+    ssim: boolean;
+    psnr: boolean;
+    ebur128: boolean;
+    blackdetect: boolean;
+    freezedetect: boolean;
+    signalstats: boolean;
+  };
+  hwAccelAvailable: boolean;
+  vmafAvailable: boolean;
+  openCvAvailable: boolean;
+  pool: {
+    activeWorkers: number;
+    queuedJobs: number;
+    maxConcurrent: number;
+    maxQueueDepth: number;
+  };
+}
+
+export interface ProcessingJobStatus {
+  jobId: string;
+  status: 'queued' | 'analyzing' | 'processing' | 'validating' | 'ready' | 'error' | 'cancelled';
+  stageLabel: string;
+  percent: number;
+  filename: string;
+  ext: string;
+  profile: MasteringProfile;
+  outputUrl?: string;
+  analysis?: MediaAnalysisReport | null;
+  qa?: MediaQaReport | null;
+  error?: string;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface DownloadOptions {

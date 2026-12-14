@@ -1,43 +1,54 @@
-# MediaBulkArchiver (Instagram + YouTube + TikTok Bulk Downloader)
+# MediaBulkArchiver (Instagram + YouTube + TikTok Bulk Downloader & Video Processing Studio)
 
-Full-stack **Instagram, YouTube & TikTok** bulk downloader built with **React 19 + Vite + Tailwind CSS v4** and an **Express (`server.ts`)** backend using multi-token **Apify** failover and concurrent server-side ZIP packaging:
+Full-stack **Instagram, YouTube & TikTok** bulk downloader and adaptive post-download video processing engine built with **React 19 + Vite + Tailwind CSS v4** and an **Express (`server.ts`)** backend:
 
 - **TikTok (No-Watermark):** Clean watermark-free MP4 videos, photo-mode slideshows, profile archives, reposts, `#hashtags`, topic search, original MP3 sounds, cover JPGs, and subtitles.
 - **YouTube:** Single Videos, Shorts, Full Channels, Playlists, and Search Queries — with muxed **MP4/WebM (360p–2160p 4K)**, **MP3/M4A** audio extraction, **HD thumbnails**, and **`.srt` subtitles**.
 - **Instagram:** Bulk Profiles, Posts, Reels, Stories, Highlights, Carousels, HD Profile Pictures, and CSV/JSON metadata scraping.
+- **Adaptive Post-Download Video Processing Engine:**
+  - **Pro Remaster (`remaster`):** Adaptive exposure/noise/loudness analysis, lossless H.264 video stream-copy when source is already clean, two-pass EBU R128 (`-14 LUFS`, `-1.5 dBTP`) loudness normalization with peak limiting, Contrast Adaptive Sharpening (`cas`), and exact fractional FPS preservation.
+  - **Creative Edit (`creative`):** Genuine scene boundary detection (preserving original chronology by default), optional `xfade`/`acrossfade` transitions, color looks (`vivid`, `warm`, `cool`, `noir`), SRT subtitle burning, and injection-safe `textfile=` brand watermarks/CTAs.
+  - **Social Ready (`social`):** `9:16`, `16:9`, `1:1`, and `4:5` ambient blur-pad or center-crop reframing, **H.264 / H.265 (`hvc1`) / VP9** encoding, BT.709 color tags, and automated QA validation (`SSIM`, `PSNR`, black/freeze detection, A/V sync drift, loudness & clipping checks).
 
 ---
 
-## Automated Setup Instructions (For Google AI Studio / Coding Agents)
+## Automated Setup Instructions (For Google AI Studio / Fresh Environments)
 
-When this repository is imported into a new Google AI Studio project or environment, follow these exact steps automatically without asking unnecessary setup questions:
+When this repository is imported into a new Google AI Studio project or Node.js environment, run these steps automatically:
 
-1. **Install Dependencies:**
-   Run `npm install` (ensure devDependencies such as `tsx`, `typescript`, `vite`, and `@types/*` are installed).
-2. **Environment & Secrets (`APIFY_API_TOKENS` or Encrypted Vault Mode):**
-   - Check `process.env.APIFY_API_TOKENS` (or `APIFY_API_TOKEN` / `APIFY_API_TOKEN_1..20`) **or** Encrypted Vault env vars (`VAULT_PASSPHRASE` + `APIFY_VAULT_GIST_ID` + `GITHUB_GIST_TOKEN`, or `VAULT_PASSPHRASE` + `APIFY_VAULT_DATA`).
-   - **Never** hardcode or commit API keys or passphrases into source files or `.env`.
-   - If no tokens or vault credentials are configured in `process.env`, ask the user once to add **`APIFY_API_TOKENS`** (or their **`VAULT_PASSPHRASE`** + vault settings) in **Settings → Secrets**, then restart the server.
-   - To create an encrypted private Gist vault from the terminal, run `npm run vault:create` (`scripts/vault-cli.ts`).
-3. **Verify Build & Type Check:**
-   Run `npm run lint` (`tsc --noEmit`) and `npm run build` (`vite build`).
+1. **Install Dependencies & Auto-Bootstrap Media Binaries:**
+   Run `npm install`.
+   - This installs runtime/dev dependencies (`tsx`, `typescript`, `vite`, `express`, `archiver`, etc.) **plus** bundled fallback binaries (`ffmpeg-static` and `ffprobe-static`).
+   - `postinstall` automatically runs `node scripts/bootstrap.mjs --quiet` to verify Node.js, FFmpeg/FFprobe (prefers full system binaries when installed, otherwise falls back to `ffmpeg-static`/`ffprobe-static`), overlay fonts, and env configuration.
+   - To also pre-download `yt-dlp` into `os.tmpdir()/mba-bin/`, run `npm run setup`.
+2. **Environment & Secrets (Optional for YouTube/TikTok; Required for Apify-backed Instagram lookups):**
+   - Set `APIFY_API_TOKENS` (or `APIFY_API_TOKEN` / encrypted Vault env vars: `VAULT_PASSPHRASE` + `APIFY_VAULT_GIST_ID` + `GITHUB_GIST_TOKEN`, or `VAULT_PASSPHRASE` + `APIFY_VAULT_DATA`) in **Settings → Secrets**.
+   - Optional overrides: `FFMPEG_PATH`, `FFPROBE_PATH`, `OVERLAY_FONT_PATH`.
+   - **Never** hardcode or commit API keys, GitHub tokens, or passphrases into source files or `.env`.
+   - To create an encrypted private Gist vault from the terminal, run `npm run vault:create`.
+3. **Verify Types, Build & Processing Engine:**
+   - Run `npm run lint` (`tsc --noEmit`).
+   - Run `npm run build` (`vite build`).
+   - Optionally run `npm run test:processing` to execute the 10-case automated FFmpeg & QA test suite.
 4. **Run Full-Stack Server on Port `3000`:**
-   Start/restart the dev server (`npm run dev` → `tsx server.ts` on `0.0.0.0:3000`).
-5. **Smoke-Test Health & Live Links:**
-   - Verify `GET /api/v1/system/status` returns `{"ok":true,"unlimited":true,...}` and confirms active Apify tokens (`apify.activeTokens > 0`).
-   - Provide the user with both their internal **Development App URL** and external **Shared App URL** once ready.
+   - Start/restart with `npm run dev` (`tsx server.ts` listening on `0.0.0.0:3000`).
+   - `vite.config.ts` includes `allowedHosts: true` so cloud preview proxy hostnames work out of the box.
+5. **Smoke-Test Health:**
+   - Verify `GET /api/v1/system/status` returns `{"ok":true,"unlimited":true,...}` including `ffmpeg.available: true`, `ytdlp.available: true`, and `processing.ffmpegAvailable: true`.
+   - Verify `GET /api/v1/processing/capabilities` returns live compiled encoder/filter availability and worker pool limits.
 
 ---
 
 ## Architecture Overview
 
-- **`server.ts`** — Express entry point running on port `3000` with Vite dev middleware in development and `dist/` static serving in production.
-- **`server/apifyPool.ts`** — Multi-account Apify token rotation pool. Reads `APIFY_API_TOKENS` and/or encrypted Vault tokens, starts runs non-blocking (`waitForFinish=3`), streams live dataset updates, and automatically fails over when an account hits quota or rate limits.
-- **`server/tiktokService.ts`** — TikTok profile, video, short-link (`vm.tiktok`/`vt.tiktok`), slideshow, hashtag, and search scraper (`clockworks~tiktok-scraper`, `clockworks~free-tiktok-scraper`) plus watermark-free stream resolution (`epctex~tiktok-video-downloader`, `api-ninja~tiktok-video-downloader`).
-- **`server/youtubeService.ts`** — YouTube URL/handle/playlist/Shorts/search parser, channel & playlist scraper (`streamers~youtube-scraper`, `streamers~youtube-shorts-scraper`), and muxed stream resolver (`dami_studio~youtube-video-downloader`, `epctex~youtube-video-downloader`, `marielise.dev~youtube-video-downloader`).
-- **`server/instagramService.ts`** — Tri-platform inspect orchestrator (`/api/v1/instagram/inspect/start` & `/:jobId`), Instagram scraper routing, and SSRF-safe CDN allowlist covering Instagram, YouTube, TikTok, and Apify/R2 CDNs.
-- **`server/zipWorker.ts`** — Concurrent media downloader & `archiver` ZIP/JSON/CSV generator stored in `os.tmpdir()/ibd-zip-jobs/`, organizing Instagram (`photos/`, `videos/`, `reels/`, `carousels/`, `stories/`), YouTube (`videos/`, `shorts/`, `audio/`, `thumbnails/`, `subtitles/`), and TikTok (`videos/`, `slideshows/`, `sounds/`, `thumbnails/`).
-- **`src/`** — React + Tailwind CSS v4 SPA with Instagram, YouTube & TikTok routes, auto-detecting platform switcher, single-video stream previewer, carousel/slideshow lightbox, 6 color themes, Light/Dark mode, and real-time download progress tracking.
+- **`server.ts`** — Express entry point on port `3000` with Vite middleware in development and `dist/` static serving in production.
+- **`server/mediaAnalyzer.ts`** — Dynamic FFmpeg/FFprobe/font resolver, exact FPS probing, adaptive exposure/noise/loudness/crop/scene analysis, capability detection, and automated QA validator (`SSIM`, `PSNR`, `ebur128`, `blackdetect`, `freezedetect`, A/V drift).
+- **`server/mediaMaster.ts`** — Post-download processing engine supporting `passthrough`, `sanitize`, `remaster`, `creative`, and `social` profiles, lossless stream copy when clean, two-pass EBU R128 loudness, bounded worker queue, private `0o700` temp workspaces, and safe `textfile=` overlays.
+- **`server/processingJobs.ts`** — Async background processing job manager with cancellation, TTL cleanup, and Range-enabled output streaming.
+- **`server/apifyPool.ts`**, **`server/instagramService.ts`**, **`server/tiktokService.ts`**, **`server/youtubeService.ts`**, **`server/ytdlpEngine.ts`**, **`server/zipWorker.ts`** — Multi-platform downloader, failover token pool, and streaming ZIP archive builder.
+- **`scripts/bootstrap.mjs`** — Self-bootstrapping environment check & setup helper.
+- **`scripts/test-processing.ts`** — Automated 10-test verification suite for the processing and QA engine.
+- **`src/`** — React 19 + Tailwind CSS v4 SPA with responsive mobile/desktop controls (`MasteringControls.tsx`, `ExportDrawer.tsx`, `SettingsView.tsx`, `QueueView.tsx`).
 
 ---
 
@@ -45,14 +56,18 @@ When this repository is imported into a new Google AI Studio project or environm
 
 | Endpoint | Method | Purpose |
 | :--- | :--- | :--- |
-| `/api/v1/system/status` | `GET` | Health & active Apify token pool count (no raw secrets exposed) |
-| `/api/v1/instagram/inspect/start` | `POST` | Starts non-blocking streaming inspect job (auto-detects Instagram, YouTube, or TikTok) |
-| `/api/v1/instagram/inspect/:jobId` | `GET` | Polls live profile/channel, streamed items, and progress `%` |
-| `/api/v1/tiktok/resolve` | `POST` | Resolves a TikTok video into a clean watermark-free MP4 stream |
-| `/api/v1/youtube/resolve` | `POST` | Resolves a YouTube video/Short into a direct muxed MP4/WebM/MP3/M4A stream |
-| `/api/v1/instagram/profile` | `POST` | Fetches Instagram profile details & HD avatar |
-| `/api/v1/instagram/media` | `POST` | Fetches Instagram Posts, Reels, Stories, or Highlights by username |
-| `/api/v1/image_proxy` | `GET` | Allowlisted proxy for Instagram, YouTube, TikTok, and Apify CDN media streams |
-| `/api/v1/instagram/download` | `POST` | Starts background ZIP / JSON / CSV archive job (supports IG + YT + TikTok options) |
-| `/api/v1/instagram/download/:jobId` | `GET` | Polls archive creation progress & download URL |
-| `/api/v1/instagram/download/:jobId/file` | `GET` | Streams the finished `.zip`, `.json`, or `.csv` file |
+| `/api/v1/system/status` | `GET` | Health, FFmpeg/yt-dlp/processing capabilities & Apify pool count |
+| `/api/v1/processing/capabilities` | `GET` | Live encoder, filter, hardware acceleration & worker pool summary |
+| `/api/v1/media/analyze` | `POST` | Adaptive pre-processing analysis (exposure, noise, loudness, scenes) |
+| `/api/v1/media/master` | `POST` | Processes & streams a single media file with QA response headers |
+| `/api/v1/media/master-download` | `GET` | 1-click professional remaster download endpoint |
+| `/api/v1/processing/jobs` | `GET` / `POST` | List or enqueue background processing jobs with full QA reports |
+| `/api/v1/processing/jobs/:jobId` | `GET` | Poll job stage, progress, analysis & QA report |
+| `/api/v1/processing/jobs/:jobId/output` | `GET` | Stream/download completed output (supports HTTP `Range` preview) |
+| `/api/v1/processing/jobs/:jobId/cancel` | `POST` | Cancel an active/queued job and clean up workspace files |
+| `/api/v1/instagram/inspect/start` | `POST` | Starts non-blocking streaming inspect job (IG/YT/TikTok) |
+| `/api/v1/instagram/inspect/:jobId` | `GET` | Polls live inspect progress & streamed items |
+| `/api/v1/tiktok/resolve` | `POST` | Resolves a watermark-free TikTok MP4 stream |
+| `/api/v1/youtube/resolve` | `POST` | Resolves a YouTube video/Short MP4/WebM/MP3/M4A stream |
+| `/api/v1/instagram/download` | `POST` | Starts background ZIP / JSON / CSV archive job |
+| `/api/v1/image_proxy` | `GET` | Allowlisted CDN media proxy |

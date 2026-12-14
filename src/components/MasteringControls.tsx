@@ -1,14 +1,21 @@
-import { ChevronDown, ChevronUp, RotateCcw, Sparkles } from 'lucide-react';
+import { ChevronDown, ChevronUp, RotateCcw, ShieldCheck, SlidersHorizontal, Sparkles } from 'lucide-react';
 import { useState } from 'react';
 import type {
   CtaPosition,
   CtaStyle,
   MasteringAspectRatio,
+  MasteringAudioDenoiseMode,
   MasteringAudioMode,
+  MasteringAudioNormMode,
+  MasteringCodec,
   MasteringColorGrade,
+  MasteringDenoiseMode,
   MasteringFramingMode,
   MasteringOptions,
+  MasteringPreset,
   MasteringProfile,
+  MasteringSharpenMode,
+  MasteringTransitionMode,
 } from '../types/instagram';
 
 interface MasteringControlsProps {
@@ -18,21 +25,59 @@ interface MasteringControlsProps {
 }
 
 const PROFILES: Array<{ id: MasteringProfile; title: string; subtitle: string }> = [
-  { id: 'passthrough', title: 'Original', subtitle: 'Raw source stream' },
-  { id: 'sanitize', title: 'Clean Metadata', subtitle: 'Instant strip · 0 re-encode' },
-  { id: 'remaster', title: 'Remaster', subtitle: 'CFR · -14 LUFS loudness' },
-  { id: 'remix', title: 'Stealth Remaster', subtitle: 'Lossless look · fresh DNA' },
-  { id: 'property-tour', title: 'Property Tour Pro', subtitle: 'Scene hook · Gimbal · HDR' },
+  { id: 'passthrough', title: 'Original', subtitle: 'Untouched source' },
+  { id: 'sanitize', title: 'Clean Metadata', subtitle: 'Lossless strip · fast' },
+  { id: 'remaster', title: 'Pro Remaster', subtitle: 'Adaptive · EBU R128' },
+  { id: 'creative', title: 'Creative Edit', subtitle: 'Scenes · looks · overlays' },
+  { id: 'social', title: 'Social Ready', subtitle: 'Reframe · QA verified' },
 ];
 
+function normalizeDisplayProfile(profile: MasteringProfile): MasteringProfile {
+  if (profile === 'property-tour') return 'remaster';
+  if (profile === 'remix') return 'creative';
+  return profile;
+}
+
 export function MasteringControls({ value, onChange, compact = false }: MasteringControlsProps) {
-  const [showTechnical, setShowTechnical] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
 
   const patch = (partial: Partial<MasteringOptions>) => onChange({ ...value, ...partial });
-  const watermarkOpacityPct = Math.round((value.brandWatermarkOpacity ?? 0.14) * 100);
+  const activeProfile = normalizeDisplayProfile(value.profile);
+  const watermarkOpacityPct = Math.round((value.brandWatermarkOpacity ?? 0.16) * 100);
   const hasOverlayTexts = Boolean(
-    value.brandWatermarkText?.trim() || value.ctaLine1?.trim() || value.ctaLine2?.trim()
+    value.brandWatermarkText?.trim() || value.ctaLine1?.trim() || value.ctaLine2?.trim() || value.overlayText?.trim()
   );
+
+  const handleSelectProfile = (profile: MasteringProfile) => {
+    if (profile === 'social') {
+      patch({
+        profile,
+        aspectRatio: value.aspectRatio === 'original' ? '9:16' : value.aspectRatio,
+        adaptiveAnalysis: true,
+        runQa: true,
+      });
+      return;
+    }
+    if (profile === 'creative') {
+      patch({
+        profile,
+        preserveChronology: true,
+        adaptiveAnalysis: true,
+        runQa: true,
+      });
+      return;
+    }
+    if (profile === 'remaster') {
+      patch({
+        profile,
+        adaptiveAnalysis: true,
+        allowPassthroughWhenClean: true,
+        runQa: true,
+      });
+      return;
+    }
+    patch({ profile });
+  };
 
   const handleClearTexts = () => {
     patch({
@@ -41,8 +86,12 @@ export function MasteringControls({ value, onChange, compact = false }: Masterin
       ctaEnabled: false,
       ctaLine1: '',
       ctaLine2: '',
+      overlayText: '',
     });
   };
+
+  const isProcessingProfile =
+    activeProfile === 'remaster' || activeProfile === 'creative' || activeProfile === 'social';
 
   return (
     <div className="space-y-3 rounded-xl border border-[var(--border-hairline)] p-3.5 text-xs">
@@ -50,10 +99,10 @@ export function MasteringControls({ value, onChange, compact = false }: Masterin
         <div>
           <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
             <Sparkles className="h-3.5 w-3.5 accent-text" />
-            Property Tour Pro &amp; Automatic Stealth Remaster
+            Post-Download Video Processing
           </span>
           <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-            Auto-runs on every download: scene hook reorder · gimbal push-in · HDR pop · un-mirrored crisp detail · independent pitch/tempo · -14 LUFS audio.
+            Adaptive analysis, natural visual restoration, two-pass EBU R128 loudness, and automated QA verification.
           </p>
         </div>
 
@@ -69,278 +118,386 @@ export function MasteringControls({ value, onChange, compact = false }: Masterin
         )}
       </div>
 
-      {/* Optional Editable Overlay Texts (Blank = Pure Stealth Remaster) */}
-      <div className="space-y-2.5 pt-1">
-        <label className="block space-y-1">
-          <span className="text-[11px] font-medium text-[var(--text-secondary)]">
-            Optional Timed Brand Watermark ({watermarkOpacityPct}% fade · leave blank for pure clean video)
-          </span>
-          <input
-            type="text"
-            maxLength={60}
-            value={value.brandWatermarkText ?? ''}
-            onChange={(e) => patch({ brandWatermarkText: e.target.value, brandWatermarkEnabled: e.target.value.trim().length > 0 })}
-            placeholder="Optional @yourhandle watermark (blank = none)"
-            className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-          />
-        </label>
+      {/* Processing Profile Selector */}
+      <div className={`grid gap-2 ${compact ? 'grid-cols-2 sm:grid-cols-5' : 'grid-cols-2 sm:grid-cols-3'}`}>
+        {PROFILES.map((p) => (
+          <button
+            key={p.id}
+            type="button"
+            onClick={() => handleSelectProfile(p.id)}
+            className={`rounded-lg border px-2.5 py-2 text-left transition ${
+              activeProfile === p.id
+                ? 'border-[var(--accent)] accent-soft-bg'
+                : 'border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)]'
+            }`}
+          >
+            <p className="font-semibold text-[var(--text-primary)]">{p.title}</p>
+            <p className="text-[10px] text-[var(--text-muted)]">{p.subtitle}</p>
+          </button>
+        ))}
+      </div>
 
-        <div className="grid gap-2.5 sm:grid-cols-2">
-          <label className="block space-y-1">
-            <span className="text-[11px] font-medium text-[var(--text-secondary)]">
-              Optional Viewer CTA Main Line (after {value.ctaDelaySec ?? 1.2}s)
-            </span>
+      {/* Core Automatic Modes */}
+      {isProcessingProfile && (
+        <div className="flex flex-wrap gap-x-4 gap-y-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 px-3 py-2">
+          <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
             <input
-              type="text"
-              maxLength={90}
-              value={value.ctaLine1 ?? ''}
-              onChange={(e) =>
-                patch({
-                  ctaLine1: e.target.value,
-                  ctaEnabled: e.target.value.trim().length > 0 || Boolean(value.ctaLine2?.trim()),
-                })
-              }
-              placeholder="Optional hook / CTA line (blank = none)"
-              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+              type="checkbox"
+              checked={value.adaptiveAnalysis !== false}
+              onChange={(e) => patch({ adaptiveAnalysis: e.target.checked })}
+              className="accent-[var(--accent)]"
             />
+            <span>Adaptive auto-analysis</span>
           </label>
+          <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+            <input
+              type="checkbox"
+              checked={value.allowPassthroughWhenClean !== false}
+              onChange={(e) => patch({ allowPassthroughWhenClean: e.target.checked })}
+              className="accent-[var(--accent)]"
+            />
+            <span>Lossless copy when clean</span>
+          </label>
+          <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+            <input
+              type="checkbox"
+              checked={value.runQa !== false}
+              onChange={(e) => patch({ runQa: e.target.checked })}
+              className="accent-[var(--accent)]"
+            />
+            <span className="inline-flex items-center gap-1">
+              <ShieldCheck className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+              Automated QA check
+            </span>
+          </label>
+        </div>
+      )}
 
+      {/* Optional Editable Overlay Texts */}
+      {activeProfile !== 'passthrough' && (
+        <div className="space-y-2.5 pt-1">
           <label className="block space-y-1">
             <span className="text-[11px] font-medium text-[var(--text-secondary)]">
-              Optional Viewer CTA Subtext Line
+              Optional Brand Watermark ({watermarkOpacityPct}% opacity · leave blank for none)
             </span>
             <input
               type="text"
               maxLength={60}
-              value={value.ctaLine2 ?? ''}
+              value={value.brandWatermarkText ?? ''}
               onChange={(e) =>
                 patch({
-                  ctaLine2: e.target.value,
-                  ctaEnabled: e.target.value.trim().length > 0 || Boolean(value.ctaLine1?.trim()),
+                  brandWatermarkText: e.target.value,
+                  brandWatermarkEnabled: e.target.value.trim().length > 0,
                 })
               }
-              placeholder="Optional subtext (blank = none)"
+              placeholder="Optional @yourhandle watermark (blank = none)"
               className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
             />
           </label>
+
+          <div className="grid gap-2.5 sm:grid-cols-2">
+            <label className="block space-y-1">
+              <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                Optional Title / CTA Line (after {value.ctaDelaySec ?? 1.0}s)
+              </span>
+              <input
+                type="text"
+                maxLength={90}
+                value={value.ctaLine1 ?? ''}
+                onChange={(e) =>
+                  patch({
+                    ctaLine1: e.target.value,
+                    ctaEnabled: e.target.value.trim().length > 0 || Boolean(value.ctaLine2?.trim()),
+                  })
+                }
+                placeholder="Optional main overlay line"
+                className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+              />
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                Optional Subtitle / Subtext Line
+              </span>
+              <input
+                type="text"
+                maxLength={60}
+                value={value.ctaLine2 ?? ''}
+                onChange={(e) =>
+                  patch({
+                    ctaLine2: e.target.value,
+                    ctaEnabled: e.target.value.trim().length > 0 || Boolean(value.ctaLine1?.trim()),
+                  })
+                }
+                placeholder="Optional subtext line"
+                className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+              />
+            </label>
+          </div>
         </div>
-      </div>
+      )}
 
-      {/* Optional Collapsed Technical Overrides */}
-      <div className="border-t border-[var(--border-hairline)] pt-2">
-        <button
-          type="button"
-          onClick={() => setShowTechnical((v) => !v)}
-          className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
-        >
-          {showTechnical ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-          <span>{showTechnical ? 'Hide automatic pipeline settings' : 'View automatic pipeline settings'}</span>
-        </button>
+      {/* Advanced Encoding, Visual, Creative & Audio Settings */}
+      {isProcessingProfile && (
+        <div className="border-t border-[var(--border-hairline)] pt-2">
+          <button
+            type="button"
+            onClick={() => setShowAdvanced((v) => !v)}
+            className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
+          >
+            <SlidersHorizontal className="h-3 w-3" />
+            <span>{showAdvanced ? 'Hide advanced processing settings' : 'Advanced processing settings'}</span>
+            {showAdvanced ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+          </button>
 
-        {showTechnical && (
-          <div className="mt-3 space-y-3 border-t border-[var(--border-hairline)] pt-3">
-            <div className={`grid gap-2 ${compact ? 'grid-cols-2 sm:grid-cols-5' : 'grid-cols-2'}`}>
-              {PROFILES.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() => patch({ profile: p.id })}
-                  className={`rounded-lg border px-2.5 py-2 text-left transition ${
-                    value.profile === p.id
-                      ? 'border-[var(--accent)] accent-soft-bg'
-                      : 'border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)]'
-                  }`}
-                >
-                  <p className="font-semibold text-[var(--text-primary)]">{p.title}</p>
-                  <p className="text-[10px] text-[var(--text-muted)]">{p.subtitle}</p>
-                </button>
-              ))}
-            </div>
-
-            <div className="grid gap-2 sm:grid-cols-2">
-              <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] px-2.5 py-2">
-                <span>Timed Brand Watermark</span>
-                <input
-                  type="checkbox"
-                  checked={Boolean(value.brandWatermarkEnabled)}
-                  onChange={(e) => patch({ brandWatermarkEnabled: e.target.checked })}
-                  className="accent-[var(--accent)]"
-                />
-              </label>
-              <label className="space-y-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5">
-                <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
-                  <span>Watermark Opacity</span>
-                  <span className="font-mono font-semibold tabular-nums">{watermarkOpacityPct}%</span>
-                </div>
-                <input
-                  type="range"
-                  min={5}
-                  max={35}
-                  step={1}
-                  value={watermarkOpacityPct}
-                  onChange={(e) => patch({ brandWatermarkOpacity: Number(e.target.value) / 100 })}
-                  className="w-full accent-[var(--accent)]"
-                />
-              </label>
-            </div>
-
-            <div className="grid gap-2 sm:grid-cols-3">
-              <label className="space-y-1">
-                <span className="text-[11px] text-[var(--text-secondary)]">CTA Safe Zone</span>
-                <select
-                  value={value.ctaPosition || 'auto'}
-                  onChange={(e) => patch({ ctaPosition: e.target.value as CtaPosition })}
-                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
-                >
-                  <option value="auto">Auto Rotate Top/Lower</option>
-                  <option value="top-safe">Top Safe Zone</option>
-                  <option value="lower-safe">Lower Safe Zone</option>
-                </select>
-              </label>
-              <label className="space-y-1">
-                <span className="text-[11px] text-[var(--text-secondary)]">CTA Card Style</span>
-                <select
-                  value={value.ctaStyle || 'auto'}
-                  onChange={(e) => patch({ ctaStyle: e.target.value as CtaStyle })}
-                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
-                >
-                  <option value="auto">Auto Vary Styles</option>
-                  <option value="frosted-dark">Frosted Dark</option>
-                  <option value="crisp-light">Crisp White Card</option>
-                  <option value="midnight-accent">Midnight Accent</option>
-                  <option value="shadow-clean">Clean Shadow Text</option>
-                </select>
-              </label>
-              <label className="space-y-1">
-                <span className="text-[11px] text-[var(--text-secondary)]">CTA Delay</span>
-                <select
-                  value={value.ctaDelaySec ?? 1.2}
-                  onChange={(e) => patch({ ctaDelaySec: Number(e.target.value) })}
-                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
-                >
-                  <option value={0}>Immediate (0s)</option>
-                  <option value={1.2}>After 1.2s</option>
-                  <option value={2.5}>After 2.5s</option>
-                </select>
-              </label>
-            </div>
-
-            <div className="grid gap-2 sm:grid-cols-2">
-              <label className="space-y-1">
-                <span className="text-[11px] text-[var(--text-secondary)]">Aspect Ratio</span>
-                <select
-                  value={value.aspectRatio}
-                  onChange={(e) => patch({ aspectRatio: e.target.value as MasteringAspectRatio })}
-                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
-                >
-                  <option value="original">Keep Original + Micro-Crop</option>
-                  <option value="9:16">9:16 Vertical (1080x1920)</option>
-                  <option value="16:9">16:9 Widescreen (1920x1080)</option>
-                  <option value="1:1">1:1 Square (1080x1080)</option>
-                  <option value="4:5">4:5 Portrait (1080x1350)</option>
-                </select>
-              </label>
-
-              {value.aspectRatio !== 'original' && (
+          {showAdvanced && (
+            <div className="mt-3 space-y-3 border-t border-[var(--border-hairline)] pt-3">
+              {/* Format & Framing */}
+              <div className="grid gap-2 sm:grid-cols-2">
                 <label className="space-y-1">
-                  <span className="text-[11px] text-[var(--text-secondary)]">Reframing Fit</span>
+                  <span className="text-[11px] text-[var(--text-secondary)]">Aspect Ratio</span>
                   <select
-                    value={value.framingMode}
-                    onChange={(e) => patch({ framingMode: e.target.value as MasteringFramingMode })}
+                    value={value.aspectRatio}
+                    onChange={(e) => patch({ aspectRatio: e.target.value as MasteringAspectRatio })}
                     className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
                   >
-                    <option value="blur-pad">Blurred Ambient Backdrop</option>
-                    <option value="crop">Smart Center Crop</option>
+                    <option value="original">Preserve Original Aspect</option>
+                    <option value="9:16">9:16 Vertical (1080×1920)</option>
+                    <option value="16:9">16:9 Widescreen (1920×1080)</option>
+                    <option value="1:1">1:1 Square (1080×1080)</option>
+                    <option value="4:5">4:5 Portrait (1080×1350)</option>
                   </select>
                 </label>
-              )}
 
-              <label className="space-y-1">
-                <span className="text-[11px] text-[var(--text-secondary)]">Color Look</span>
-                <select
-                  value={value.colorGrade}
-                  onChange={(e) => patch({ colorGrade: e.target.value as MasteringColorGrade })}
-                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
-                >
-                  <option value="none">Auto Vary Color Look</option>
-                  <option value="vivid">Vivid &amp; Crisp</option>
-                  <option value="warm">Warm Film</option>
-                  <option value="cool">Cool Studio</option>
-                  <option value="noir">Noir B&amp;W</option>
-                </select>
-              </label>
+                {value.aspectRatio !== 'original' && (
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-[var(--text-secondary)]">Reframing Fit</span>
+                    <select
+                      value={value.framingMode}
+                      onChange={(e) => patch({ framingMode: e.target.value as MasteringFramingMode })}
+                      className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                    >
+                      <option value="blur-pad">Ambient Blur Pad</option>
+                      <option value="crop">Center Fill Crop</option>
+                    </select>
+                  </label>
+                )}
 
-              <label className="space-y-1">
-                <span className="text-[11px] text-[var(--text-secondary)]">Audio Track</span>
-                <select
-                  value={value.audioMode}
-                  onChange={(e) => patch({ audioMode: e.target.value as MasteringAudioMode })}
-                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
-                >
-                  <option value="original">Auto Micro-Tempo (-1.5% to +2%)</option>
-                  <option value="mute">Mute Audio</option>
-                  <option value="tempo-up">Tempo +5%</option>
-                  <option value="tempo-down">Tempo -5%</option>
-                </select>
-              </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--text-secondary)]">Video Codec</span>
+                  <select
+                    value={value.codec || 'h264'}
+                    onChange={(e) => patch({ codec: e.target.value as MasteringCodec })}
+                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                  >
+                    <option value="h264">H.264 / AVC (Universal)</option>
+                    <option value="h265">H.265 / HEVC (hvc1 · Compact)</option>
+                    <option value="vp9">VP9 (WebM)</option>
+                  </select>
+                </label>
 
-              <label className="space-y-1">
-                <span className="text-[11px] text-[var(--text-secondary)]">Video Quality (CRF)</span>
-                <select
-                  value={value.crf}
-                  onChange={(e) => patch({ crf: Number(e.target.value) })}
-                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
-                >
-                  <option value={16}>16 — Property Tour Lossless (Default)</option>
-                  <option value={17}>17 — Stealth Ultra-Crisp</option>
-                  <option value={18}>18 — Broadcast Master</option>
-                  <option value={21}>21 — Balanced HD</option>
-                  <option value={23}>23 — Compact Size</option>
-                </select>
-              </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--text-secondary)]">Encoding Preset</span>
+                  <select
+                    value={value.preset || 'fast'}
+                    onChange={(e) => patch({ preset: e.target.value as MasteringPreset })}
+                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                  >
+                    <option value="veryfast">Very Fast</option>
+                    <option value="faster">Faster</option>
+                    <option value="fast">Fast (Balanced)</option>
+                    <option value="medium">Medium (Higher Efficiency)</option>
+                    <option value="slow">Slow (Best Compression)</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--text-secondary)]">Quality (CRF)</span>
+                  <select
+                    value={value.crf}
+                    onChange={(e) => patch({ crf: Number(e.target.value) })}
+                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                  >
+                    <option value={16}>16 — Visually Lossless</option>
+                    <option value={18}>18 — High Master (Default)</option>
+                    <option value={20}>20 — Crisp Web HD</option>
+                    <option value={23}>23 — Balanced Size</option>
+                    <option value={26}>26 — Compact Archive</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--text-secondary)]">Color Look</span>
+                  <select
+                    value={value.colorGrade}
+                    onChange={(e) => patch({ colorGrade: e.target.value as MasteringColorGrade })}
+                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                  >
+                    <option value="none">Natural (Adaptive Only)</option>
+                    <option value="vivid">Vivid &amp; Crisp</option>
+                    <option value="warm">Warm Film</option>
+                    <option value="cool">Cool Studio</option>
+                    <option value="noir">Noir B&amp;W</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--text-secondary)]">Noise Reduction</span>
+                  <select
+                    value={value.denoise || 'auto'}
+                    onChange={(e) => patch({ denoise: e.target.value as MasteringDenoiseMode })}
+                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                  >
+                    <option value="auto">Auto (Only When Noisy)</option>
+                    <option value="off">Off</option>
+                    <option value="light">Light (hqdn3d)</option>
+                    <option value="moderate">Moderate (hqdn3d)</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--text-secondary)]">Sharpening (CAS)</span>
+                  <select
+                    value={value.sharpen || 'auto'}
+                    onChange={(e) => patch({ sharpen: e.target.value as MasteringSharpenMode })}
+                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                  >
+                    <option value="auto">Auto (Adaptive CAS)</option>
+                    <option value="off">Off</option>
+                    <option value="cas-light">CAS Light</option>
+                    <option value="cas-crisp">CAS Crisp</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--text-secondary)]">Audio Loudness</span>
+                  <select
+                    value={value.audioNormMode || (value.normalizeLoudness ? 'auto' : 'off')}
+                    onChange={(e) =>
+                      patch({
+                        audioNormMode: e.target.value as MasteringAudioNormMode,
+                        normalizeLoudness: e.target.value !== 'off',
+                      })
+                    }
+                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                  >
+                    <option value="auto">Auto Two-Pass EBU R128</option>
+                    <option value="ebu-r128">Always Two-Pass (-14 LUFS)</option>
+                    <option value="dynaudnorm">Dynamic Normalizer</option>
+                    <option value="off">Off (Preserve Original)</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--text-secondary)]">Audio Track</span>
+                  <select
+                    value={value.audioMode}
+                    onChange={(e) => patch({ audioMode: e.target.value as MasteringAudioMode })}
+                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                  >
+                    <option value="original">Original Audio</option>
+                    <option value="mute">Mute Audio</option>
+                    <option value="tempo-up">Tempo +5%</option>
+                    <option value="tempo-down">Tempo -5%</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--text-secondary)]">Audio Denoise</span>
+                  <select
+                    value={value.audioDenoise || 'off'}
+                    onChange={(e) => patch({ audioDenoise: e.target.value as MasteringAudioDenoiseMode })}
+                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                  >
+                    <option value="off">Off</option>
+                    <option value="light">Light Broadband (anlmdn)</option>
+                  </select>
+                </label>
+
+                {activeProfile === 'creative' && (
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-[var(--text-secondary)]">Scene Transitions</span>
+                    <select
+                      value={value.transitionStyle || 'none'}
+                      onChange={(e) => patch({ transitionStyle: e.target.value as MasteringTransitionMode })}
+                      className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                    >
+                      <option value="none">None (Hard Cuts Preserved)</option>
+                      <option value="dissolve">Dissolve</option>
+                      <option value="fade">Fade</option>
+                      <option value="smoothleft">Smooth Left</option>
+                      <option value="smoothright">Smooth Right</option>
+                    </select>
+                  </label>
+                )}
+
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--text-secondary)]">CTA Position</span>
+                  <select
+                    value={value.ctaPosition || 'top-safe'}
+                    onChange={(e) => patch({ ctaPosition: e.target.value as CtaPosition })}
+                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                  >
+                    <option value="top-safe">Top Safe Zone</option>
+                    <option value="lower-safe">Lower Safe Zone</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--text-secondary)]">CTA Card Style</span>
+                  <select
+                    value={value.ctaStyle || 'frosted-dark'}
+                    onChange={(e) => patch({ ctaStyle: e.target.value as CtaStyle })}
+                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                  >
+                    <option value="frosted-dark">Frosted Dark</option>
+                    <option value="crisp-light">Crisp White Card</option>
+                    <option value="midnight-accent">Midnight Accent</option>
+                    <option value="shadow-clean">Clean Shadow Text</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--text-secondary)]">Watermark Opacity</span>
+                  <div className="flex items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1">
+                    <input
+                      type="range"
+                      min={5}
+                      max={60}
+                      step={1}
+                      value={watermarkOpacityPct}
+                      onChange={(e) => patch({ brandWatermarkOpacity: Number(e.target.value) / 100 })}
+                      className="w-full accent-[var(--accent)]"
+                    />
+                    <span className="font-mono text-[11px] tabular-nums">{watermarkOpacityPct}%</span>
+                  </div>
+                </label>
+              </div>
+
+              <div className="flex flex-wrap gap-x-4 gap-y-2 pt-1">
+                <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+                  <input
+                    type="checkbox"
+                    checked={value.stabilize}
+                    onChange={(e) => patch({ stabilize: e.target.checked })}
+                    className="accent-[var(--accent)]"
+                  />
+                  <span>Stabilization (deshake)</span>
+                </label>
+                <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+                  <input
+                    type="checkbox"
+                    checked={value.burnSubtitles}
+                    onChange={(e) => patch({ burnSubtitles: e.target.checked })}
+                    className="accent-[var(--accent)]"
+                  />
+                  <span>Burn SRT captions</span>
+                </label>
+              </div>
             </div>
-
-            <div className="flex flex-wrap gap-3">
-              <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
-                <input
-                  type="checkbox"
-                  checked={value.autoVaryPerVideo !== false}
-                  onChange={(e) => patch({ autoVaryPerVideo: e.target.checked })}
-                  className="accent-[var(--accent)]"
-                />
-                <span>Auto-vary look per video</span>
-              </label>
-              <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
-                <input
-                  type="checkbox"
-                  checked={value.normalizeLoudness}
-                  onChange={(e) => patch({ normalizeLoudness: e.target.checked })}
-                  className="accent-[var(--accent)]"
-                />
-                <span>-14 LUFS loudness</span>
-              </label>
-              <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
-                <input
-                  type="checkbox"
-                  checked={value.stabilize}
-                  onChange={(e) => patch({ stabilize: e.target.checked })}
-                  className="accent-[var(--accent)]"
-                />
-                <span>Stabilization</span>
-              </label>
-              <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
-                <input
-                  type="checkbox"
-                  checked={value.burnSubtitles}
-                  onChange={(e) => patch({ burnSubtitles: e.target.checked })}
-                  className="accent-[var(--accent)]"
-                />
-                <span>Burn SRT captions</span>
-              </label>
-            </div>
-          </div>
-        )}
-      </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

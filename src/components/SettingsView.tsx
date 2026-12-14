@@ -241,10 +241,10 @@ export function SettingsView({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="font-display text-sm font-bold text-[var(--text-primary)]">
-              Default Overlay Texts
+              Video Processing Engine
             </h2>
             <p className="text-[var(--text-muted)]">
-              Edit the brand watermark or viewer CTA lines anytime; everything else runs automatically on every download.
+              Choose a processing profile, adaptive analysis, audio loudness, and optional overlays applied after each download.
             </p>
           </div>
           {systemStatus?.ffmpeg && (

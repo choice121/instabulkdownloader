@@ -20,7 +20,25 @@ import {
   startInspectJob,
   subscribeInspectJob,
 } from './server/instagramService';
-import { getFfmpegStatus, masterMediaFile, STEALTH_REMASTER_DEFAULTS } from './server/mediaMaster';
+import {
+  analyzeMedia,
+  getProcessingCapabilities,
+  sanitizeProcessingError,
+} from './server/mediaAnalyzer';
+import {
+  getFfmpegStatus,
+  getWorkerPoolStats,
+  masterMediaFile,
+  normalizeMasteringOptions,
+  PROFESSIONAL_REMASTER_DEFAULTS,
+} from './server/mediaMaster';
+import {
+  cancelProcessingJob,
+  getProcessingJob,
+  getProcessingJobOutput,
+  listProcessingJobs,
+  startProcessingJob,
+} from './server/processingJobs';
 import {
   abortDownloadJob,
   getDownloadJob,
@@ -78,18 +96,26 @@ async function startServer() {
   // Health & Direct Engine + Apify token pool summary (never returns raw secrets)
   app.get('/api/v1/system/status', async (_req, res) => {
     await apifyPool.initVault();
-    const [summary, ffmpeg, ytdlp] = await Promise.all([
+    const [summary, ffmpeg, ytdlp, processing] = await Promise.all([
       Promise.resolve(apifyPool.getSummary()),
       getFfmpegStatus(),
       getYtdlpStatus(),
+      getProcessingCapabilities(getWorkerPoolStats()),
     ]);
     res.json({
       ok: true,
       unlimited: true,
       ffmpeg,
       ytdlp,
+      processing,
       apify: summary,
     });
+  });
+
+  // Live video-processing engine capabilities & worker pool state
+  app.get('/api/v1/processing/capabilities', async (_req, res) => {
+    const capabilities = await getProcessingCapabilities(getWorkerPoolStats());
+    res.json(capabilities);
   });
 
   // Direct yt-dlp + FFmpeg copy-mux streaming endpoint for 4K/1080p/MP3/WebM (with optional &remaster=1)
@@ -137,7 +163,7 @@ async function startServer() {
           masteredPath,
           {
             ext: safeFormat,
-            mastering: STEALTH_REMASTER_DEFAULTS,
+            mastering: PROFESSIONAL_REMASTER_DEFAULTS,
             seedIndex: Math.floor(Math.random() * 10_000),
           },
           controller.signal
@@ -628,6 +654,177 @@ async function startServer() {
     }
   });
 
+  // Server-side FFmpeg adaptive media analysis endpoint
+  app.post('/api/v1/media/analyze', async (req, res) => {
+    const controller = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    let workDir = '';
+    const cleanup = () => {
+      if (workDir) {
+        fs.promises.rm(workDir, { recursive: true, force: true }).catch(() => {});
+      }
+    };
+
+    try {
+      const { url, ext = 'mp4', detectScenes = true } = (req.body || {}) as {
+        url?: string;
+        ext?: string;
+        detectScenes?: boolean;
+      };
+      const parsed = isAllowedInstagramMediaUrl(String(url || ''));
+      const safeExt =
+        String(ext || 'mp4')
+          .replace(/[^a-z0-9]/gi, '')
+          .toLowerCase()
+          .slice(0, 8) || 'mp4';
+
+      workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'mba-anl-'));
+      await fs.promises.chmod(workDir, 0o700).catch(() => {});
+      const inPath = path.join(workDir, `source.${safeExt}`);
+
+      const headers: Record<string, string> = {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+      };
+      if (
+        /(?:tiktokcdn|tiktokcdn-us|tiktokcdn-eu|tiktokv|tiktok|byteoversea|ibytedtos|ibyteimg|muscdn|musical\.ly)/i.test(
+          parsed.hostname
+        )
+      ) {
+        headers.Referer = 'https://www.tiktok.com/';
+      }
+
+      const dlSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(45_000)]);
+      const upstream = await fetch(parsed.toString(), { headers, signal: dlSignal });
+      if (!upstream.ok || !upstream.body) {
+        cleanup();
+        return res.status(upstream.status || 502).json({ error: `Upstream HTTP ${upstream.status}` });
+      }
+      const ctype = (upstream.headers.get('content-type') || '').toLowerCase();
+      if (ctype.includes('text/html') || ctype.includes('application/xhtml')) {
+        cleanup();
+        return res.status(502).json({ error: 'Upstream returned HTML instead of media' });
+      }
+      await pipeline(Readable.fromWeb(upstream.body as never), fs.createWriteStream(inPath), {
+        signal: dlSignal,
+      });
+
+      const report = await analyzeMedia(inPath, controller.signal, {
+        detectScenes: Boolean(detectScenes),
+        sampleSeconds: 15,
+      });
+      cleanup();
+      return res.json(report);
+    } catch (err) {
+      cleanup();
+      if (controller.signal.aborted || res.headersSent) return;
+      const msg = sanitizeProcessingError(err instanceof Error ? err.message : 'Analysis failed');
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  // Async background processing job endpoints (progress, analysis, QA reports, Range-enabled output preview)
+  app.get('/api/v1/processing/jobs', (_req, res) => {
+    res.json({ jobs: listProcessingJobs(), pool: getWorkerPoolStats() });
+  });
+
+  app.post('/api/v1/processing/jobs', (req, res) => {
+    try {
+      const { url, ext = 'mp4', filename = 'processed.mp4', subtitlesText, mastering } = (req.body || {}) as {
+        url?: string;
+        ext?: string;
+        filename?: string;
+        subtitlesText?: string;
+        mastering?: Partial<MasteringOptions>;
+      };
+      const parsed = isAllowedInstagramMediaUrl(String(url || ''));
+      const referer = /(?:tiktokcdn|tiktokcdn-us|tiktokcdn-eu|tiktokv|tiktok|byteoversea|ibytedtos|ibyteimg|muscdn|musical\.ly)/i.test(
+        parsed.hostname
+      )
+        ? 'https://www.tiktok.com/'
+        : undefined;
+
+      const job = startProcessingJob({
+        sourceUrl: parsed,
+        referer,
+        ext: String(ext || 'mp4'),
+        filename: String(filename || 'processed.mp4'),
+        subtitlesText: typeof subtitlesText === 'string' ? subtitlesText.slice(0, 512 * 1024) : undefined,
+        mastering,
+      });
+      return res.status(202).json(job);
+    } catch (err) {
+      const msg = sanitizeProcessingError(err instanceof Error ? err.message : 'Invalid processing job request');
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  app.get('/api/v1/processing/jobs/:jobId', (req, res) => {
+    const job = getProcessingJob(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: 'Processing job not found or expired.' });
+    }
+    return res.json(job);
+  });
+
+  app.post('/api/v1/processing/jobs/:jobId/cancel', (req, res) => {
+    const job = cancelProcessingJob(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: 'Processing job not found.' });
+    }
+    return res.json(job);
+  });
+
+  app.get('/api/v1/processing/jobs/:jobId/output', async (req, res) => {
+    const info = getProcessingJobOutput(req.params.jobId);
+    if (!info) {
+      return res.status(404).json({ error: 'Processed output not ready or expired.' });
+    }
+    const stat = await fs.promises.stat(info.filePath);
+    const mimeMap: Record<string, string> = {
+      mp4: 'video/mp4',
+      webm: 'video/webm',
+      mp3: 'audio/mpeg',
+      m4a: 'audio/mp4',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      png: 'image/png',
+      webp: 'image/webp',
+    };
+    const contentType = mimeMap[info.ext] || 'application/octet-stream';
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.query.download === '1') {
+      const safeName = info.fileName.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 96);
+      res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    }
+
+    const range = req.headers.range;
+    if (range) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(String(range));
+      if (!match) {
+        return res.status(416).setHeader('Content-Range', `bytes */${stat.size}`).end();
+      }
+      const start = match[1] ? Number(match[1]) : 0;
+      const end = match[2] ? Math.min(stat.size - 1, Number(match[2])) : stat.size - 1;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= stat.size) {
+        return res.status(416).setHeader('Content-Range', `bytes */${stat.size}`).end();
+      }
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
+      res.setHeader('Content-Length', String(end - start + 1));
+      fs.createReadStream(info.filePath, { start, end }).pipe(res);
+      return;
+    }
+
+    res.setHeader('Content-Length', String(stat.size));
+    fs.createReadStream(info.filePath).pipe(res);
+  });
+
   // Server-side FFmpeg single-file mastering endpoint (used by Direct Folder Save & 1-click mastered downloads)
   app.post('/api/v1/media/master', async (req, res) => {
     const controller = new AbortController();
@@ -635,13 +832,11 @@ async function startServer() {
       if (!res.writableEnded) controller.abort();
     });
 
-    const tempDir = os.tmpdir();
-    const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    let inPath = '';
-    let outPath = '';
+    let workDir = '';
     const cleanup = () => {
-      if (inPath && fs.existsSync(inPath)) fs.unlink(inPath, () => {});
-      if (outPath && fs.existsSync(outPath)) fs.unlink(outPath, () => {});
+      if (workDir) {
+        fs.promises.rm(workDir, { recursive: true, force: true }).catch(() => {});
+      }
     };
 
     try {
@@ -657,14 +852,21 @@ async function startServer() {
         ext?: string;
         filename?: string;
         subtitlesText?: string;
-        mastering?: MasteringOptions;
+        mastering?: Partial<MasteringOptions>;
         seedIndex?: number;
       };
 
       const rawTarget = String(url || '');
-      const safeExt = String(ext || 'mp4').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'mp4';
-      inPath = path.join(tempDir, `mba_in_${stamp}.${safeExt}`);
-      outPath = path.join(tempDir, `mba_out_${stamp}.${safeExt}`);
+      const safeExt =
+        String(ext || 'mp4')
+          .replace(/[^a-z0-9]/gi, '')
+          .toLowerCase()
+          .slice(0, 8) || 'mp4';
+
+      workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'mba-req-'));
+      await fs.promises.chmod(workDir, 0o700).catch(() => {});
+      const inPath = path.join(workDir, `in.${safeExt}`);
+      const outPath = path.join(workDir, `out.${safeExt}`);
 
       if (rawTarget.startsWith('/api/v1/ytdlp/stream?')) {
         const q = new URLSearchParams(rawTarget.split('?')[1] || '');
@@ -708,24 +910,13 @@ async function startServer() {
         });
       }
 
-      const activeMastering: MasteringOptions = mastering || {
-        profile: 'sanitize',
-        aspectRatio: 'original',
-        framingMode: 'blur-pad',
-        colorGrade: 'none',
-        normalizeLoudness: true,
-        stabilize: false,
-        trimEdgesSec: 0,
-        audioMode: 'original',
-        burnSubtitles: false,
-        overlayText: '',
-        crf: 18,
-      };
+      const activeMastering = normalizeMasteringOptions(mastering);
+      const safeSubtitles = typeof subtitlesText === 'string' ? subtitlesText.slice(0, 512 * 1024) : undefined;
 
-      await masterMediaFile(
+      const result = await masterMediaFile(
         inPath,
         outPath,
-        { ext: safeExt, subtitlesText, mastering: activeMastering, seedIndex },
+        { ext: safeExt, subtitlesText: safeSubtitles, mastering: activeMastering, seedIndex },
         controller.signal
       );
 
@@ -747,6 +938,14 @@ async function startServer() {
       };
       res.setHeader('Content-Type', mimeMap[safeExt] || 'application/octet-stream');
       res.setHeader('Content-Length', String(stat.size));
+      res.setHeader('X-Processing-Profile', result.effectiveProfile);
+      res.setHeader('X-Processing-Codec', result.codecUsed);
+      res.setHeader('X-Processing-Video-Copied', result.videoStreamCopied ? '1' : '0');
+      if (result.qa) {
+        res.setHeader('X-Media-QA-Passed', result.qa.passed ? '1' : '0');
+        if (result.qa.ssim !== null) res.setHeader('X-Media-QA-SSIM', String(result.qa.ssim));
+        if (result.qa.psnrDb !== null) res.setHeader('X-Media-QA-PSNR', String(result.qa.psnrDb));
+      }
       if (filename) {
         const safeName = String(filename).replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 96);
         res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
@@ -762,25 +961,24 @@ async function startServer() {
     } catch (err) {
       cleanup();
       if (controller.signal.aborted || res.headersSent) return;
-      const msg = err instanceof Error ? err.message : 'Mastering failed';
-      res.status(500).json({ error: msg });
+      const status = (err as { code?: string })?.code === 'QUEUE_FULL' ? 503 : 500;
+      const msg = sanitizeProcessingError(err instanceof Error ? err.message : 'Mastering failed');
+      res.status(status).json({ error: msg });
     }
   });
 
-  // Direct GET Stealth Remaster download endpoint (used by Chrome Extension 1-click Auto-Remaster downloads)
+  // Direct GET professional remaster download endpoint (used by Chrome Extension 1-click downloads)
   app.get('/api/v1/media/master-download', async (req, res) => {
     const controller = new AbortController();
     req.on('close', () => {
       if (!res.writableEnded) controller.abort();
     });
 
-    const tempDir = os.tmpdir();
-    const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    let inPath = '';
-    let outPath = '';
+    let workDir = '';
     const cleanup = () => {
-      if (inPath && fs.existsSync(inPath)) fs.unlink(inPath, () => {});
-      if (outPath && fs.existsSync(outPath)) fs.unlink(outPath, () => {});
+      if (workDir) {
+        fs.promises.rm(workDir, { recursive: true, force: true }).catch(() => {});
+      }
     };
 
     try {
@@ -788,11 +986,14 @@ async function startServer() {
       const safeExt =
         String(req.query.ext || 'mp4')
           .replace(/[^a-z0-9]/gi, '')
-          .toLowerCase() || 'mp4';
+          .toLowerCase()
+          .slice(0, 8) || 'mp4';
       const parsed = isAllowedInstagramMediaUrl(rawTarget);
 
-      inPath = path.join(tempDir, `mba_get_in_${stamp}.${safeExt}`);
-      outPath = path.join(tempDir, `mba_get_out_${stamp}.${safeExt}`);
+      workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'mba-get-'));
+      await fs.promises.chmod(workDir, 0o700).catch(() => {});
+      const inPath = path.join(workDir, `in.${safeExt}`);
+      const outPath = path.join(workDir, `out.${safeExt}`);
 
       const headers: Record<string, string> = {
         'User-Agent':
@@ -827,7 +1028,7 @@ async function startServer() {
         outPath,
         {
           ext: safeExt,
-          mastering: STEALTH_REMASTER_DEFAULTS,
+          mastering: PROFESSIONAL_REMASTER_DEFAULTS,
           seedIndex: Math.floor(Math.random() * 10_000),
         },
         controller.signal
@@ -867,8 +1068,11 @@ async function startServer() {
     } catch (err) {
       cleanup();
       if (controller.signal.aborted || res.headersSent) return;
-      const msg = err instanceof Error ? err.message : 'Stealth remaster download failed';
-      return res.status(500).json({ error: msg });
+      const status = (err as { code?: string })?.code === 'QUEUE_FULL' ? 503 : 500;
+      const msg = sanitizeProcessingError(
+        err instanceof Error ? err.message : 'Professional remaster download failed'
+      );
+      return res.status(status).json({ error: msg });
     }
   });
 

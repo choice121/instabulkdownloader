@@ -33,6 +33,8 @@ interface InternalDownloadControl {
   listeners: Set<(job: DownloadJobStatus) => void>;
   archive?: ZipArchive;
   tempFiles: string[];
+  explicitCancel?: boolean;
+  running?: boolean;
 }
 
 interface PersistedJobRecord {
@@ -40,8 +42,125 @@ interface PersistedJobRecord {
   filePath: string;
 }
 
+interface PersistedJobManifest {
+  jobId: string;
+  items: InstagramMediaItem[];
+  workingItems: InstagramMediaItem[];
+  options: DownloadOptions;
+  resolvedDone: boolean;
+  tasks: MediaDownloadTask[];
+  completedTaskIndices: number[];
+  failedTasks: Record<string, FailedFileEntry>;
+  bytesDownloaded: number;
+  createdAt: number;
+}
+
 const jobRegistry = new Map<string, InternalDownloadControl>();
 let persistTimer: NodeJS.Timeout | null = null;
+const pendingAutoResumeIds: string[] = [];
+
+function isSafeJobId(jobId: string): boolean {
+  return /^[a-f0-9-]+$/i.test(jobId);
+}
+
+function getJobStageDir(jobId: string): string {
+  const dir = path.resolve(JOBS_DIR, jobId);
+  if (!dir.startsWith(JOBS_DIR + path.sep)) {
+    throw new Error('Invalid stage directory');
+  }
+  return dir;
+}
+
+function getJobManifestPath(jobId: string): string {
+  return path.join(getJobStageDir(jobId), 'manifest.json');
+}
+
+function getTaskStagePath(jobId: string, taskIndex: number, ext: string): string {
+  const safeExt = ext.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'bin';
+  return path.join(getJobStageDir(jobId), `stage_${taskIndex}.${safeExt}`);
+}
+
+function ensureStageDir(jobId: string): string {
+  const dir = getJobStageDir(jobId);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  return dir;
+}
+
+function saveManifestSync(manifest: PersistedJobManifest): void {
+  try {
+    ensureStageDir(manifest.jobId);
+    const target = getJobManifestPath(manifest.jobId);
+    const tmp = `${target}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(manifest), 'utf8');
+    fs.renameSync(tmp, target);
+  } catch {
+    // ignore disk persistence errors
+  }
+}
+
+function readManifest(jobId: string): PersistedJobManifest | null {
+  if (!isSafeJobId(jobId)) return null;
+  try {
+    const target = getJobManifestPath(jobId);
+    if (!fs.existsSync(target)) return null;
+    const parsed = JSON.parse(fs.readFileSync(target, 'utf8')) as PersistedJobManifest;
+    if (!parsed || parsed.jobId !== jobId || !Array.isArray(parsed.items) || !parsed.options) {
+      return null;
+    }
+    return {
+      ...parsed,
+      workingItems: Array.isArray(parsed.workingItems) ? parsed.workingItems : parsed.items,
+      tasks: Array.isArray(parsed.tasks) ? parsed.tasks : [],
+      completedTaskIndices: Array.isArray(parsed.completedTaskIndices)
+        ? parsed.completedTaskIndices
+        : [],
+      failedTasks: parsed.failedTasks && typeof parsed.failedTasks === 'object' ? parsed.failedTasks : {},
+      bytesDownloaded: Number.isFinite(parsed.bytesDownloaded) ? parsed.bytesDownloaded : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function removeJobStageDir(jobId: string): void {
+  if (!isSafeJobId(jobId)) return;
+  try {
+    const dir = getJobStageDir(jobId);
+    if (fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+function countVerifiedStagedTasks(manifest: PersistedJobManifest): {
+  completedSet: Set<number>;
+  completedItemIndices: Set<number>;
+} {
+  const completedSet = new Set<number>();
+  const completedItemIndices = new Set<number>();
+  if (!manifest.tasks.length) {
+    return { completedSet, completedItemIndices };
+  }
+  for (const idx of manifest.completedTaskIndices) {
+    const task = manifest.tasks[idx];
+    if (!task) continue;
+    const stagePath = getTaskStagePath(manifest.jobId, idx, task.ext);
+    try {
+      const stat = fs.statSync(stagePath);
+      if (stat.size > 0) {
+        completedSet.add(idx);
+        completedItemIndices.add(task.itemIndex);
+      }
+    } catch {
+      // missing or unreadable stage file; will re-fetch
+    }
+  }
+  return { completedSet, completedItemIndices };
+}
 
 function flushJobsIndexSync() {
   try {
@@ -82,18 +201,49 @@ function restorePersistedJobs() {
       if (Array.isArray(parsed)) {
         for (const rec of parsed) {
           const j = rec?.job;
-          if (!j?.jobId || !/^[a-f0-9-]+$/i.test(j.jobId)) continue;
+          if (!j?.jobId || !isSafeJobId(j.jobId)) continue;
           const filePath = rec.filePath || path.join(JOBS_DIR, `${j.jobId}.zip`);
+          const manifest = readManifest(j.jobId);
           if (j.status === 'ready') {
             if (!fs.existsSync(filePath)) {
-              dirty = true;
-              continue;
+              if (manifest) {
+                j.status = 'error';
+                j.error = 'Archive file missing. Tap Resume to rebuild from saved progress.';
+                j.currentLabel = 'Ready to resume';
+                j.canResume = true;
+                dirty = true;
+              } else {
+                dirty = true;
+                continue;
+              }
+            } else {
+              j.canResume = Boolean(manifest && (j.failedFiles > 0 || (j.failures?.length || 0) > 0));
             }
           } else if (j.status === 'processing' || j.status === 'queued') {
-            j.status = 'error';
-            j.error = 'Server restarted before export finished. Please retry.';
-            j.currentLabel = 'Interrupted by restart';
-            dirty = true;
+            if (manifest) {
+              const { completedSet } = countVerifiedStagedTasks(manifest);
+              j.status = 'processing';
+              j.error = undefined;
+              j.canResume = true;
+              j.resumedFromFiles = completedSet.size;
+              j.processedFiles = completedSet.size;
+              j.currentLabel =
+                completedSet.size > 0
+                  ? `Resuming from ${completedSet.size}/${manifest.tasks.length || j.totalFiles} saved files…`
+                  : 'Resuming after restart…';
+              pendingAutoResumeIds.push(j.jobId);
+              dirty = true;
+            } else {
+              j.status = 'error';
+              j.error = 'Server restarted before export finished. Please retry.';
+              j.currentLabel = 'Interrupted by restart';
+              j.canResume = false;
+              dirty = true;
+            }
+          } else if (j.status === 'error') {
+            j.canResume = Boolean(manifest);
+          } else {
+            j.canResume = false;
           }
           jobRegistry.set(j.jobId, {
             job: j,
@@ -114,6 +264,10 @@ function restorePersistedJobs() {
   try {
     const files = fs.readdirSync(JOBS_DIR);
     for (const f of files) {
+      if (f.endsWith('.zip.tmp')) {
+        fs.unlink(path.join(JOBS_DIR, f), () => {});
+        continue;
+      }
       const match = f.match(/^([a-f0-9-]{36})\.zip$/i);
       if (!match) continue;
       const jobId = match[1];
@@ -137,6 +291,7 @@ function restorePersistedJobs() {
         fileName: `archive_${jobId.slice(0, 8)}.zip`,
         downloadUrl: `/api/v1/download/${jobId}/file`,
         createdAt: Math.round(stat.mtimeMs || Date.now()),
+        canResume: false,
       };
       jobRegistry.set(jobId, {
         job,
@@ -170,11 +325,15 @@ setInterval(() => {
   const cutoff = Date.now() - 6 * 60 * 60 * 1000;
   let removed = false;
   for (const [jobId, entry] of jobRegistry.entries()) {
+    if (entry.running) continue;
     if (entry.job.createdAt < cutoff) {
       if (entry.filePath && fs.existsSync(entry.filePath)) {
         fs.unlink(entry.filePath, () => {});
       }
+      const tmpZip = `${entry.filePath}.tmp`;
+      if (fs.existsSync(tmpZip)) fs.unlink(tmpZip, () => {});
       cleanupTempFiles(entry.tempFiles);
+      removeJobStageDir(jobId);
       jobRegistry.delete(jobId);
       removed = true;
     }
@@ -653,6 +812,7 @@ export function startDownloadJob(items: InstagramMediaItem[], options: DownloadO
           : 'Initializing zero-compression streaming ZIP…',
     fileName,
     createdAt: Date.now(),
+    canResume: true,
   };
 
   const entry: InternalDownloadControl = {
@@ -662,25 +822,96 @@ export function startDownloadJob(items: InstagramMediaItem[], options: DownloadO
     runs,
     listeners,
     tempFiles: [],
+    running: true,
   };
+
+  const manifest: PersistedJobManifest = {
+    jobId,
+    items,
+    workingItems: items,
+    options,
+    resolvedDone: !(hasYouTube || hasTikTokMissing || hasInstagramMissing),
+    tasks: [],
+    completedTaskIndices: [],
+    failedTasks: {},
+    bytesDownloaded: 0,
+    createdAt: status.createdAt,
+  };
+  saveManifestSync(manifest);
+
   jobRegistry.set(jobId, entry);
   schedulePersistJobs(true);
 
-  void processZipJob(entry, items, options, hasYouTube, hasTikTokMissing, hasInstagramMissing);
+  void processZipJob(entry, manifest, false);
 
   return status;
 }
 
+export function resumeDownloadJob(jobId: string): DownloadJobStatus | null {
+  if (!isSafeJobId(jobId)) return null;
+  const entry = jobRegistry.get(jobId);
+  if (!entry) return null;
+  if (entry.running) return entry.job;
+
+  const manifest = readManifest(jobId);
+  if (!manifest) return null;
+
+  const { completedSet, completedItemIndices } = countVerifiedStagedTasks(manifest);
+  manifest.completedTaskIndices = Array.from(completedSet).sort((a, b) => a - b);
+  manifest.failedTasks = {};
+  saveManifestSync(manifest);
+
+  entry.controller = new AbortController();
+  entry.explicitCancel = false;
+  entry.running = true;
+  entry.tempFiles = [];
+
+  const totalTasks = manifest.tasks.length || manifest.items.length || entry.job.totalFiles;
+  const alreadyDone = completedSet.size;
+  entry.job.status = 'processing';
+  entry.job.error = undefined;
+  entry.job.canResume = true;
+  entry.job.resumedFromFiles = alreadyDone;
+  entry.job.totalFiles = totalTasks;
+  entry.job.processedFiles = alreadyDone;
+  entry.job.processedItems = completedItemIndices.size;
+  entry.job.failedFiles = 0;
+  entry.job.failures = [];
+  entry.job.bytesDownloaded = manifest.bytesDownloaded || entry.job.bytesDownloaded || 0;
+  entry.job.speedBps = 0;
+  entry.job.percent =
+    totalTasks > 0 ? Math.min(95, Math.max(2, Math.round((alreadyDone / totalTasks) * 95))) : 2;
+  entry.job.currentLabel =
+    alreadyDone > 0
+      ? `Resuming from ${alreadyDone}/${totalTasks} saved files…`
+      : 'Resuming export…';
+
+  emitJobUpdate(entry);
+  schedulePersistJobs(true);
+
+  void processZipJob(entry, manifest, true);
+  return entry.job;
+}
+
+// Kick off automatic resume for any jobs that were mid-flight when the server restarted
+if (pendingAutoResumeIds.length > 0) {
+  setImmediate(() => {
+    for (const id of pendingAutoResumeIds.splice(0, pendingAutoResumeIds.length)) {
+      resumeDownloadJob(id);
+    }
+  });
+}
+
 async function processZipJob(
   entry: InternalDownloadControl,
-  items: InstagramMediaItem[],
-  options: DownloadOptions,
-  hasYouTube: boolean,
-  hasTikTokMissing: boolean,
-  hasInstagramMissing: boolean
+  manifest: PersistedJobManifest,
+  isResume: boolean
 ): Promise<void> {
   const { job, filePath: zipPath, controller, runs, tempFiles } = entry;
+  const options = manifest.options;
   const startedAt = Date.now();
+  const baseBytesAtStart = manifest.bytesDownloaded || 0;
+  let sessionBytes = 0;
   const onRunStart = (info: RunStartInfo) => runs.push(info);
   let lastEmitAt = 0;
   const throttledEmit = (force = false) => {
@@ -690,24 +921,34 @@ async function processZipJob(
       emitJobUpdate(entry);
     }
   };
+  const tmpZipPath = `${zipPath}.tmp`;
+  entry.running = true;
 
   try {
-    const output = fs.createWriteStream(zipPath);
-    // STORE mode (level 0): already-compressed MP4/JPG/MP3 stream instantly with ~0 CPU
-    const archive = new ZipArchive({ store: true });
-    entry.archive = archive;
+    let workingItems = manifest.workingItems.length > 0 ? manifest.workingItems : manifest.items;
 
-    const finishPromise = new Promise<void>((resolve, reject) => {
-      output.on('close', () => resolve());
-      output.on('error', (err: Error) => reject(err));
-      archive.on('error', (err: Error) => reject(err));
-    });
-    finishPromise.catch(() => {});
+    const hasYouTube =
+      !manifest.resolvedDone &&
+      (workingItems.some((i) => i.platform === 'youtube' && !i.downloadUrl) ||
+        options.platform === 'youtube');
+    const hasTikTokMissing =
+      !manifest.resolvedDone &&
+      !options.tiktokAudioOnly &&
+      workingItems.some(
+        (i) => i.platform === 'tiktok' && i.slides.length === 0 && !i.downloadUrl && !i.videoUrl
+      );
+    const hasInstagramMissing =
+      !manifest.resolvedDone &&
+      workingItems.some(
+        (i) =>
+          (i.platform === 'instagram' || !i.platform) &&
+          i.slides.length === 0 &&
+          !i.videoUrl &&
+          /(?:instagram\.com|instagr\.am)\/(?:[A-Za-z0-9._]+\/)?(?:p|reel|reels|tv)\//i.test(i.url)
+      );
 
-    archive.pipe(output);
-
-    let workingItems = items;
     const progressBase = hasYouTube || hasTikTokMissing || hasInstagramMissing ? 35 : 0;
+    const resolutionFailures: FailedFileEntry[] = [];
 
     if (hasYouTube && !controller.signal.aborted) {
       const ytItems = workingItems.filter((i) => i.platform === 'youtube' && !i.downloadUrl);
@@ -728,17 +969,13 @@ async function processZipJob(
           if (item.platform !== 'youtube' || item.downloadUrl) return item;
           const match = resolvedMap.get(item.id) || resolvedMap.get(item.shortcode);
           if (!match) {
-            job.failures = [
-              ...(job.failures || []),
-              {
-                itemId: item.id,
-                label: item.title || item.shortcode,
-                url: item.url,
-                reason: 'Could not resolve downloadable YouTube stream',
-                archivePath: '',
-              },
-            ];
-            job.failedFiles += 1;
+            resolutionFailures.push({
+              itemId: item.id,
+              label: item.title || item.shortcode,
+              url: item.url,
+              reason: 'Could not resolve downloadable YouTube stream',
+              archivePath: '',
+            });
             return item;
           }
           return { ...item, downloadUrl: match };
@@ -765,17 +1002,13 @@ async function processZipJob(
           if (item.platform !== 'tiktok' || item.downloadUrl || item.videoUrl) return item;
           const match = resolvedMap.get(item.id) || resolvedMap.get(item.shortcode);
           if (!match) {
-            job.failures = [
-              ...(job.failures || []),
-              {
-                itemId: item.id,
-                label: item.title || item.shortcode,
-                url: item.url,
-                reason: 'Could not extract watermark-free TikTok stream',
-                archivePath: '',
-              },
-            ];
-            job.failedFiles += 1;
+            resolutionFailures.push({
+              itemId: item.id,
+              label: item.title || item.shortcode,
+              url: item.url,
+              reason: 'Could not extract watermark-free TikTok stream',
+              archivePath: '',
+            });
             return item;
           }
           return { ...item, downloadUrl: match, videoUrl: match, isWatermarkFree: true };
@@ -809,37 +1042,77 @@ async function processZipJob(
       throw Object.assign(new Error('Download cancelled'), { name: 'AbortError' });
     }
 
-    const tasks = buildFileTasks(workingItems, options);
+    if (!manifest.resolvedDone || manifest.tasks.length === 0) {
+      manifest.workingItems = workingItems;
+      const freshTasks = buildFileTasks(workingItems, options);
+      if (manifest.tasks.length === 0) {
+        manifest.tasks = freshTasks;
+      } else {
+        const existingKeys = new Set(manifest.tasks.map((t) => `${t.itemId}:${t.archivePath}`));
+        for (const t of freshTasks) {
+          if (!existingKeys.has(`${t.itemId}:${t.archivePath}`)) {
+            manifest.tasks.push(t);
+          }
+        }
+      }
+      // Only lock resolvedDone when every target item resolved cleanly
+      manifest.resolvedDone = resolutionFailures.length === 0;
+      saveManifestSync(manifest);
+    }
+
+    const tasks = manifest.tasks;
+    const { completedSet, completedItemIndices } = countVerifiedStagedTasks(manifest);
+    manifest.completedTaskIndices = Array.from(completedSet).sort((a, b) => a - b);
+
+    const remainingIndices: number[] = [];
+    for (let i = 0; i < tasks.length; i++) {
+      if (!completedSet.has(i)) remainingIndices.push(i);
+    }
+
+    const failedList: FailedFileEntry[] = [...resolutionFailures];
+    let processedCount = completedSet.size;
+
     job.totalFiles = tasks.length;
+    job.processedFiles = processedCount;
+    job.processedItems = completedItemIndices.size;
+    job.failedFiles = failedList.length;
+    job.failures = [...failedList];
+    job.resumedFromFiles = isResume ? completedSet.size : 0;
+    if (isResume && completedSet.size > 0 && remainingIndices.length > 0) {
+      job.currentLabel = `Skipping ${completedSet.size} saved files — fetching ${remainingIndices.length} remaining…`;
+    } else if (isResume && remainingIndices.length === 0 && tasks.length > 0) {
+      job.currentLabel = 'Packaging saved files into ZIP…';
+    }
     throttledEmit(true);
 
-    const completedItemIndices = new Set<number>();
+    ensureStageDir(job.jobId);
     const masteringActive = isMasteringRequired(options.mastering);
     const concurrency = masteringActive ? 2 : 5;
     let cursor = 0;
 
     const worker = async () => {
-      while (cursor < tasks.length) {
+      while (cursor < remainingIndices.length) {
         if (controller.signal.aborted) return;
-        const myIndex = cursor++;
+        const myIndex = remainingIndices[cursor++];
         const task = tasks[myIndex];
         const safeExt = task.ext.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'bin';
-        const partPath = path.join(JOBS_DIR, `${job.jobId}_part_${myIndex}.${safeExt}`);
-        const masteredPath = path.join(JOBS_DIR, `${job.jobId}_master_${myIndex}.${safeExt}`);
+        const stagePath = getTaskStagePath(job.jobId, myIndex, safeExt);
+        const partPath = `${stagePath}.part`;
+        const masteredPath = `${stagePath}.master.${safeExt}`;
         tempFiles.push(partPath, masteredPath);
         job.currentLabel = `Streaming ${task.label}`;
         throttledEmit();
 
         try {
           await streamMediaToFile(task.remoteUrl, partPath, controller.signal, (bytes) => {
-            job.bytesDownloaded += bytes;
+            sessionBytes += bytes;
+            job.bytesDownloaded = baseBytesAtStart + sessionBytes;
             const elapsedSecs = Math.max(0.2, (Date.now() - startedAt) / 1000);
-            job.speedBps = Math.round(job.bytesDownloaded / elapsedSecs);
+            job.speedBps = Math.round(sessionBytes / elapsedSecs);
             throttledEmit();
           });
           if (controller.signal.aborted) return;
 
-          let finalArchiveFile = partPath;
           if (masteringActive && options.mastering) {
             job.currentLabel = `Mastering ${task.label}`;
             throttledEmit(true);
@@ -861,50 +1134,106 @@ async function processZipJob(
               throw new Error('Processed output file was empty.');
             }
             if (fs.existsSync(partPath)) fs.unlink(partPath, () => {});
-            finalArchiveFile = masteredPath;
+            await fs.promises.rename(masteredPath, stagePath);
+          } else {
+            const rawStat = await fs.promises.stat(partPath).catch(() => null);
+            if (!rawStat || rawStat.size === 0) {
+              throw new Error('Downloaded file was empty.');
+            }
+            await fs.promises.rename(partPath, stagePath);
           }
 
-          archive.append(fs.createReadStream(finalArchiveFile), { name: task.archivePath, store: true });
+          completedSet.add(myIndex);
           completedItemIndices.add(task.itemIndex);
+          delete manifest.failedTasks[String(myIndex)];
+          manifest.completedTaskIndices = Array.from(completedSet).sort((a, b) => a - b);
+          manifest.bytesDownloaded = baseBytesAtStart + sessionBytes;
+          saveManifestSync(manifest);
         } catch (err) {
           if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
             return;
           }
           const reason = err instanceof Error ? err.message : 'Download failed';
-          job.failedFiles += 1;
-          job.failures = [
-            ...(job.failures || []),
-            {
-              itemId: task.itemId,
-              label: task.label,
-              url: task.remoteUrl,
-              reason,
-              archivePath: task.archivePath,
-            },
-          ];
+          const failEntry: FailedFileEntry = {
+            itemId: task.itemId,
+            label: task.label,
+            url: task.remoteUrl,
+            reason,
+            archivePath: task.archivePath,
+          };
+          failedList.push(failEntry);
+          manifest.failedTasks[String(myIndex)] = failEntry;
+          manifest.bytesDownloaded = baseBytesAtStart + sessionBytes;
+          saveManifestSync(manifest);
         } finally {
           if (!controller.signal.aborted) {
-            job.processedFiles += 1;
+            processedCount += 1;
+            job.processedFiles = processedCount;
             job.processedItems = completedItemIndices.size;
+            job.failedFiles = failedList.length;
+            job.failures = [...failedList];
             const elapsedSecs = Math.max(0.2, (Date.now() - startedAt) / 1000);
-            job.speedBps = Math.round(job.bytesDownloaded / elapsedSecs);
-            const span = 97 - progressBase;
+            job.speedBps = Math.round(sessionBytes / elapsedSecs);
+            const span = 95 - progressBase;
             job.percent =
               tasks.length > 0
-                ? Math.min(97, progressBase + Math.round((job.processedFiles / tasks.length) * span))
-                : 97;
+                ? Math.min(95, progressBase + Math.round((processedCount / tasks.length) * span))
+                : 95;
             throttledEmit();
           }
         }
       }
     };
 
-    await Promise.all(
-      Array.from({ length: Math.min(concurrency, Math.max(1, tasks.length)) }, () => worker())
-    );
+    if (remainingIndices.length > 0) {
+      await Promise.all(
+        Array.from({ length: Math.min(concurrency, remainingIndices.length) }, () => worker())
+      );
+    }
 
     if (controller.signal.aborted) {
       throw Object.assign(new Error('Download cancelled'), { name: 'AbortError' });
+    }
+
+    const hasSidecarFiles = Boolean(
+      options.includeSubtitles || options.includeCaptions || options.includeMetadata || options.includeCsv
+    );
+    if (tasks.length > 0 && completedSet.size === 0 && failedList.length > 0 && !hasSidecarFiles) {
+      const sampleReason = failedList[0]?.reason || 'All media files failed to process.';
+      job.status = 'error';
+      job.error = `All ${failedList.length} files failed: ${sampleReason}`;
+      job.currentLabel = 'Export failed — tap Retry to continue';
+      job.downloadUrl = undefined;
+      job.canResume = true;
+      throttledEmit(true);
+      return;
+    }
+
+    job.currentLabel = 'Packaging ZIP archive…';
+    job.percent = 96;
+    throttledEmit(true);
+
+    const output = fs.createWriteStream(tmpZipPath);
+    // STORE mode (level 0): already-compressed MP4/JPG/MP3 stream instantly with ~0 CPU
+    const archive = new ZipArchive({ store: true });
+    entry.archive = archive;
+
+    const finishPromise = new Promise<void>((resolve, reject) => {
+      output.on('close', () => resolve());
+      output.on('error', (err: Error) => reject(err));
+      archive.on('error', (err: Error) => reject(err));
+    });
+    finishPromise.catch(() => {});
+    archive.pipe(output);
+
+    const orderedCompleted = Array.from(completedSet).sort((a, b) => a - b);
+    for (const idx of orderedCompleted) {
+      const task = tasks[idx];
+      if (!task) continue;
+      const stagePath = getTaskStagePath(job.jobId, idx, task.ext);
+      if (fs.existsSync(stagePath)) {
+        archive.append(fs.createReadStream(stagePath), { name: task.archivePath, store: true });
+      }
     }
 
     if (options.includeSubtitles) {
@@ -941,46 +1270,66 @@ async function processZipJob(
     await archive.finalize();
     await finishPromise;
 
-    const hasSidecarFiles = Boolean(
-      options.includeSubtitles || options.includeCaptions || options.includeMetadata || options.includeCsv
-    );
-    if (tasks.length > 0 && completedItemIndices.size === 0 && job.failedFiles > 0 && !hasSidecarFiles) {
-      if (fs.existsSync(zipPath)) fs.unlink(zipPath, () => {});
-      const sampleReason = job.failures?.[0]?.reason || 'All media files failed to process.';
-      job.status = 'error';
-      job.error = `All ${job.failedFiles} files failed: ${sampleReason}`;
-      job.currentLabel = 'Export failed';
-      job.downloadUrl = undefined;
-      throttledEmit(true);
-      return;
+    if (controller.signal.aborted) {
+      throw Object.assign(new Error('Download cancelled'), { name: 'AbortError' });
+    }
+
+    await fs.promises.rename(tmpZipPath, zipPath);
+
+    const zipStat = await fs.promises.stat(zipPath).catch(() => null);
+    if (zipStat && zipStat.size > 0) {
+      job.bytesDownloaded = zipStat.size;
     }
 
     job.status = 'ready';
     job.percent = 100;
-    job.processedItems = workingItems.length;
+    job.processedItems = completedItemIndices.size || workingItems.length;
+    job.processedFiles = orderedCompleted.length;
+    job.failedFiles = failedList.length;
+    job.failures = [...failedList];
     job.currentLabel =
-      job.failedFiles > 0 ? `Ready (${job.failedFiles} failed)` : 'Ready to save';
+      failedList.length > 0 ? `Ready (${failedList.length} failed — tap Retry)` : 'Ready to save';
     job.downloadUrl = `/api/v1/download/${job.jobId}/file`;
+    job.canResume = failedList.length > 0;
+    if (failedList.length === 0) {
+      // All files packaged cleanly into the verified ZIP — free staging space
+      removeJobStageDir(job.jobId);
+    }
     throttledEmit(true);
   } catch (err) {
+    if (fs.existsSync(tmpZipPath)) fs.unlink(tmpZipPath, () => {});
     if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
-      job.status = 'cancelled';
-      job.currentLabel = 'Download cancelled';
-      if (fs.existsSync(zipPath)) fs.unlink(zipPath, () => {});
+      if (entry.explicitCancel) {
+        job.status = 'cancelled';
+        job.currentLabel = 'Cancelled by user';
+        job.canResume = false;
+        if (fs.existsSync(zipPath)) fs.unlink(zipPath, () => {});
+        removeJobStageDir(job.jobId);
+      } else {
+        job.status = 'error';
+        job.currentLabel = 'Interrupted — tap Resume to continue';
+        job.error = 'Download was interrupted. Your completed files are saved — tap Resume to continue.';
+        job.canResume = true;
+      }
       throttledEmit(true);
       return;
     }
     job.status = 'error';
     job.error = err instanceof Error ? err.message : 'Failed to package ZIP archive.';
+    job.currentLabel = 'Paused — tap Resume to continue';
+    job.canResume = true;
     throttledEmit(true);
   } finally {
+    entry.running = false;
+    entry.archive = undefined;
     cleanupTempFiles(tempFiles);
     entry.tempFiles = [];
+    schedulePersistJobs(true);
   }
 }
 
 export function getDownloadJob(jobId: string): DownloadJobStatus | null {
-  if (!/^[a-f0-9-]+$/i.test(jobId)) return null;
+  if (!isSafeJobId(jobId)) return null;
   return jobRegistry.get(jobId)?.job || null;
 }
 
@@ -992,24 +1341,29 @@ export function listDownloadJobs(): DownloadJobStatus[] {
 }
 
 export function deleteDownloadJob(jobId: string): boolean {
-  if (!/^[a-f0-9-]+$/i.test(jobId)) return false;
+  if (!isSafeJobId(jobId)) return false;
   const entry = jobRegistry.get(jobId);
   if (!entry) return false;
+  entry.explicitCancel = true;
   entry.controller.abort();
   if (entry.filePath && fs.existsSync(entry.filePath)) {
     fs.unlink(entry.filePath, () => {});
   }
+  const tmpZip = `${entry.filePath}.tmp`;
+  if (fs.existsSync(tmpZip)) fs.unlink(tmpZip, () => {});
   cleanupTempFiles(entry.tempFiles);
+  removeJobStageDir(jobId);
   jobRegistry.delete(jobId);
   schedulePersistJobs(true);
   return true;
 }
 
 export async function abortDownloadJob(jobId: string): Promise<DownloadJobStatus | null> {
-  if (!/^[a-f0-9-]+$/i.test(jobId)) return null;
+  if (!isSafeJobId(jobId)) return null;
   const entry = jobRegistry.get(jobId);
   if (!entry) return null;
 
+  entry.explicitCancel = true;
   entry.controller.abort();
   if (entry.archive) {
     try {
@@ -1021,12 +1375,16 @@ export async function abortDownloadJob(jobId: string): Promise<DownloadJobStatus
   if (entry.job.status === 'processing' || entry.job.status === 'queued') {
     entry.job.status = 'cancelled';
     entry.job.currentLabel = 'Cancelled by user';
+    entry.job.canResume = false;
     emitJobUpdate(entry);
   }
   if (entry.filePath && fs.existsSync(entry.filePath)) {
     fs.unlink(entry.filePath, () => {});
   }
+  const tmpZip = `${entry.filePath}.tmp`;
+  if (fs.existsSync(tmpZip)) fs.unlink(tmpZip, () => {});
   cleanupTempFiles(entry.tempFiles);
+  removeJobStageDir(jobId);
   await Promise.all(entry.runs.map((r) => apifyPool.abortRun(r.runId, r.token)));
   return entry.job;
 }

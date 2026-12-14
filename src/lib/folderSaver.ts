@@ -671,9 +671,165 @@ export async function fetchVerifiedNonHtmlResponse(
   throw new Error('Server returned an unexpected response.');
 }
 
+const CHUNK_CACHE_DB = 'mba_chunk_cache_v1';
+const CHUNK_CACHE_VERSION = 1;
+const CHUNK_CACHE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+interface CachedChunkMeta {
+  url: string;
+  fileName: string;
+  totalSize: number;
+  chunkSize: number;
+  chunkCount: number;
+  completedBytes: number;
+  updatedAt: number;
+}
+
+interface CachedChunkRecord {
+  id: string;
+  url: string;
+  chunkIndex: number;
+  data: ArrayBuffer;
+}
+
+function openChunkCacheDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('IndexedDB unavailable'));
+      return;
+    }
+    const req = indexedDB.open(CHUNK_CACHE_DB, CHUNK_CACHE_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains('meta')) {
+        db.createObjectStore('meta', { keyPath: 'url' });
+      }
+      if (!db.objectStoreNames.contains('chunks')) {
+        const store = db.createObjectStore('chunks', { keyPath: 'id' });
+        store.createIndex('by_url', 'url', { unique: false });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('Failed to open chunk cache'));
+  });
+}
+
+async function getChunkMeta(url: string): Promise<CachedChunkMeta | null> {
+  try {
+    const db = await openChunkCacheDb();
+    return await new Promise<CachedChunkMeta | null>((resolve) => {
+      const tx = db.transaction('meta', 'readonly');
+      const req = tx.objectStore('meta').get(url);
+      req.onsuccess = () => {
+        const rec = req.result as CachedChunkMeta | undefined;
+        if (!rec || Date.now() - rec.updatedAt > CHUNK_CACHE_MAX_AGE_MS) {
+          resolve(null);
+          return;
+        }
+        resolve(rec);
+      };
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function saveChunkToCache(meta: CachedChunkMeta, chunkIndex: number, data: ArrayBuffer): Promise<boolean> {
+  try {
+    const db = await openChunkCacheDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(['meta', 'chunks'], 'readwrite');
+      tx.objectStore('meta').put(meta);
+      const rec: CachedChunkRecord = {
+        id: `${meta.url}::${chunkIndex}`,
+        url: meta.url,
+        chunkIndex,
+        data,
+      };
+      tx.objectStore('chunks').put(rec);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    return true;
+  } catch {
+    // Gracefully fall back to in-memory only if storage quota is full / restricted
+    return false;
+  }
+}
+
+async function loadContiguousCachedChunks(
+  url: string,
+  expectedChunkCount: number
+): Promise<{ parts: ArrayBuffer[]; loaded: number }> {
+  try {
+    const db = await openChunkCacheDb();
+    const records = await new Promise<CachedChunkRecord[]>((resolve) => {
+      const tx = db.transaction('chunks', 'readonly');
+      const idx = tx.objectStore('chunks').index('by_url');
+      const req = idx.getAll(url);
+      req.onsuccess = () => resolve((req.result as CachedChunkRecord[]) || []);
+      req.onerror = () => resolve([]);
+    });
+    const byIndex = new Map<number, ArrayBuffer>();
+    for (const r of records) {
+      if (r.data && r.data.byteLength > 0) {
+        byIndex.set(r.chunkIndex, r.data);
+      }
+    }
+    const parts: ArrayBuffer[] = [];
+    let loaded = 0;
+    for (let i = 0; i < expectedChunkCount; i++) {
+      const buf = byIndex.get(i);
+      if (!buf) break;
+      parts.push(buf);
+      loaded += buf.byteLength;
+    }
+    return { parts, loaded };
+  } catch {
+    return { parts: [], loaded: 0 };
+  }
+}
+
+export async function clearCachedDownload(url: string): Promise<void> {
+  if (!url) return;
+  try {
+    const db = await openChunkCacheDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(['meta', 'chunks'], 'readwrite');
+      tx.objectStore('meta').delete(url);
+      const idx = tx.objectStore('chunks').index('by_url');
+      const cursorReq = idx.openKeyCursor(url);
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (cursor) {
+          tx.objectStore('chunks').delete(cursor.primaryKey);
+          cursor.continue();
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+export async function getCachedDownloadProgress(
+  url: string
+): Promise<{ loaded: number; total: number; fileName: string } | null> {
+  if (!url) return null;
+  const meta = await getChunkMeta(url);
+  if (!meta || !meta.totalSize || meta.completedBytes <= 0) return null;
+  const { loaded } = await loadContiguousCachedChunks(url, meta.chunkCount);
+  if (loaded <= 0) return null;
+  return { loaded, total: meta.totalSize, fileName: meta.fileName };
+}
+
 /**
  * Downloads a file via cookie-authenticated 8 MB HTTP Range chunks so large ZIPs/MP4s
  * never hit the 32 MB proxy cap, request timeouts, or iOS Chrome external-download cookie drops.
+ * Completed chunks are persisted in IndexedDB so paused/interrupted downloads resume where they stopped.
  * Verifies non-HTML response, ZIP magic bytes (PK\x03\x04), and exact total byte length before saving.
  */
 export async function downloadFileChunked(
@@ -683,12 +839,17 @@ export async function downloadFileChunked(
     expectedSize?: number;
     chunkSize?: number;
     signal?: AbortSignal;
-    onProgress?: (loaded: number, total: number) => void;
+    freshStart?: boolean;
+    onProgress?: (loaded: number, total: number, resumed?: boolean) => void;
   }
 ): Promise<void> {
-  const chunkSize = opts?.chunkSize ?? 8 * 1024 * 1024;
+  const defaultChunkSize = opts?.chunkSize ?? 8 * 1024 * 1024;
   const isZip = fileName.toLowerCase().endsWith('.zip');
   const maxRetries = 3;
+
+  if (opts?.freshStart) {
+    await clearCachedDownload(url);
+  }
 
   const fetchRange = async (start: number, end: number): Promise<Response> => {
     let lastErr: unknown = null;
@@ -702,7 +863,7 @@ export async function downloadFileChunked(
         });
         const ct = (res.headers.get('content-type') || '').toLowerCase();
         if (ct.includes('text/html') || ct.includes('application/xhtml')) {
-          throw new Error('Session check interrupted the download. Please refresh and tap again.');
+          throw new Error('Session check interrupted the download. Please refresh and tap Resume.');
         }
         if (res.status === 206 || res.status === 200) return res;
         throw new Error(`Download failed (HTTP ${res.status})`);
@@ -717,52 +878,156 @@ export async function downloadFileChunked(
     throw lastErr instanceof Error ? lastErr : new Error('Download failed after retries.');
   };
 
-  // Probe first chunk (discovers exact total size and checks real ZIP magic bytes immediately)
-  const firstRes = await fetchRange(0, chunkSize - 1);
-  const firstBuf = new Uint8Array(await firstRes.arrayBuffer());
-  if (firstBuf.byteLength === 0) {
-    throw new Error('Server returned an empty file (0 bytes).');
-  }
-  if (isZip && firstBuf.byteLength >= 4) {
-    const isPk =
-      firstBuf[0] === 0x50 && firstBuf[1] === 0x4b && firstBuf[2] === 0x03 && firstBuf[3] === 0x04;
-    if (!isPk) {
-      throw new Error('Downloaded data was not a valid ZIP archive. Please refresh and retry.');
+  let chunkSize = defaultChunkSize;
+  let total = opts?.expectedSize || 0;
+  let parts: ArrayBuffer[] = [];
+  let loaded = 0;
+  let chunkIndex = 0;
+  let cacheEnabled = true;
+  let resumed = false;
+
+  // Attempt to resume from persisted IndexedDB chunks
+  if (!opts?.freshStart) {
+    const existingMeta = await getChunkMeta(url);
+    if (
+      existingMeta &&
+      existingMeta.chunkSize > 0 &&
+      existingMeta.totalSize > 0 &&
+      (!opts?.expectedSize || existingMeta.totalSize === opts.expectedSize)
+    ) {
+      const cached = await loadContiguousCachedChunks(url, existingMeta.chunkCount);
+      if (cached.parts.length > 0 && cached.loaded > 0) {
+        const firstView = new Uint8Array(cached.parts[0]);
+        const validZipHead =
+          !isZip ||
+          (firstView.byteLength >= 4 &&
+            firstView[0] === 0x50 &&
+            firstView[1] === 0x4b &&
+            firstView[2] === 0x03 &&
+            firstView[3] === 0x04);
+        if (validZipHead) {
+          chunkSize = existingMeta.chunkSize;
+          total = existingMeta.totalSize;
+          parts = cached.parts;
+          loaded = cached.loaded;
+          chunkIndex = cached.parts.length;
+          resumed = true;
+          opts?.onProgress?.(loaded, total, true);
+        } else {
+          await clearCachedDownload(url);
+        }
+      }
     }
   }
 
-  let total = opts?.expectedSize || 0;
-  const contentRange = firstRes.headers.get('content-range');
-  if (contentRange) {
-    const m = contentRange.match(/\/(\d+)$/);
-    if (m) total = Number.parseInt(m[1], 10);
-  }
-  if (!total && firstRes.status === 200) {
-    total = firstBuf.byteLength;
+  // If nothing cached yet, probe first chunk (discovers exact total size and checks real ZIP magic bytes immediately)
+  if (parts.length === 0) {
+    const firstRes = await fetchRange(0, chunkSize - 1);
+    const firstBuf = new Uint8Array(await firstRes.arrayBuffer());
+    if (firstBuf.byteLength === 0) {
+      throw new Error('Server returned an empty file (0 bytes).');
+    }
+    if (isZip && firstBuf.byteLength >= 4) {
+      const isPk =
+        firstBuf[0] === 0x50 && firstBuf[1] === 0x4b && firstBuf[2] === 0x03 && firstBuf[3] === 0x04;
+      if (!isPk) {
+        throw new Error('Downloaded data was not a valid ZIP archive. Please refresh and retry.');
+      }
+    }
+
+    const contentRange = firstRes.headers.get('content-range');
+    if (contentRange) {
+      const m = contentRange.match(/\/(\d+)$/);
+      if (m) total = Number.parseInt(m[1], 10);
+    }
+    if (!total && firstRes.status === 200) {
+      total = firstBuf.byteLength;
+    }
+
+    const firstArrayBuf = firstBuf.slice().buffer;
+    parts.push(firstArrayBuf);
+    loaded = firstBuf.byteLength;
+    chunkIndex = 1;
+    if (firstRes.status === 206 && total > loaded) {
+      cacheEnabled = await saveChunkToCache(
+        {
+          url,
+          fileName,
+          totalSize: total,
+          chunkSize,
+          chunkCount: chunkIndex,
+          completedBytes: loaded,
+          updatedAt: Date.now(),
+        },
+        0,
+        firstArrayBuf
+      );
+    }
+    opts?.onProgress?.(loaded, total || loaded, false);
+
+    // If server ignored Range and returned the full body in 200, we're already done!
+    if (firstRes.status === 200) {
+      total = loaded;
+    }
   }
 
-  const parts: ArrayBuffer[] = [firstBuf.slice().buffer];
-  let loaded = firstBuf.byteLength;
-  opts?.onProgress?.(loaded, total || loaded);
-
-  if (firstRes.status === 206 && total > loaded) {
+  // Fetch remaining byte ranges sequentially, checkpointing each completed chunk
+  if (total > loaded) {
     while (loaded < total) {
+      if (opts?.signal?.aborted) {
+        throw Object.assign(new Error('Download paused — progress saved.'), { name: 'AbortError' });
+      }
       const start = loaded;
       const end = Math.min(total - 1, start + chunkSize - 1);
       const res = await fetchRange(start, end);
+      const contentRange = res.headers.get('content-range');
+      if (contentRange) {
+        const m = contentRange.match(/\/(\d+)$/);
+        const serverTotal = m ? Number.parseInt(m[1], 10) : total;
+        if (serverTotal !== total) {
+          // Server archive changed size; reset cache and fail cleanly for fresh retry
+          await clearCachedDownload(url);
+          throw new Error('Archive updated on server. Please tap Download again.');
+        }
+      }
+      if (res.status === 200) {
+        // Server ignored Range and sent full file from byte 0
+        const fullBuf = new Uint8Array(await res.arrayBuffer());
+        parts = [fullBuf.slice().buffer];
+        loaded = fullBuf.byteLength;
+        total = loaded;
+        opts?.onProgress?.(loaded, total, false);
+        break;
+      }
       const buf = new Uint8Array(await res.arrayBuffer());
       if (buf.byteLength === 0) {
-        throw new Error('Connection dropped mid-download. Please tap again to retry.');
+        throw new Error('Connection dropped mid-download. Tap Resume to continue where it stopped.');
       }
-      parts.push(buf.slice().buffer);
+      const chunkBuf = buf.slice().buffer;
+      parts.push(chunkBuf);
       loaded += buf.byteLength;
-      opts?.onProgress?.(loaded, total);
-      if (res.status === 200) break;
+      const myChunkIdx = chunkIndex++;
+      if (cacheEnabled) {
+        cacheEnabled = await saveChunkToCache(
+          {
+            url,
+            fileName,
+            totalSize: total,
+            chunkSize,
+            chunkCount: chunkIndex,
+            completedBytes: loaded,
+            updatedAt: Date.now(),
+          },
+          myChunkIdx,
+          chunkBuf
+        );
+      }
+      opts?.onProgress?.(loaded, total, resumed);
     }
   }
 
   if (total > 0 && loaded < total) {
-    throw new Error(`Incomplete download (${loaded}/${total} bytes). Please retry.`);
+    throw new Error(`Incomplete download (${loaded}/${total} bytes). Tap Resume to continue.`);
   }
 
   const mime = isZip
@@ -775,6 +1040,8 @@ export async function downloadFileChunked(
     throw new Error('Archive was empty (0 bytes).');
   }
   triggerBrowserBlobDownload(blob, fileName);
+  // Clear cached chunks after verified save handoff
+  void clearCachedDownload(url);
 }
 
 export async function runDirectBrowserDownloads(

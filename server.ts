@@ -47,6 +47,7 @@ import {
   getDownloadJobFile,
   listDownloadJobEntries,
   listDownloadJobs,
+  resumeDownloadJob,
   startDownloadJob,
   subscribeDownloadJob,
 } from './server/zipWorker';
@@ -1185,6 +1186,16 @@ async function startServer() {
     const job = await abortDownloadJob(req.params.jobId);
     if (!job) {
       return res.status(404).json({ error: 'Download job not found.' });
+    }
+    return res.json(job);
+  });
+
+  app.post('/api/v1/download/:jobId/resume', (req, res) => {
+    const job = resumeDownloadJob(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({
+        error: 'This export cannot be resumed from disk (saved progress expired or not found).',
+      });
     }
     return res.json(job);
   });

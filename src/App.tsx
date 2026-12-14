@@ -22,6 +22,7 @@ import {
 } from './lib/format';
 import {
   assertNonHtmlBlob,
+  clearCachedDownload,
   ensureDirectoryPermission,
   fetchVerifiedNonHtmlResponse,
   isDirectoryPickerBlockedError,
@@ -179,6 +180,7 @@ export default function App() {
   const inspectEsRef = useRef<EventSource | null>(null);
   const inspectPollRef = useRef<number | null>(null);
   const downloadEsMapRef = useRef<Map<string, EventSource>>(new Map());
+  const downloadWatcherActiveRef = useRef<Set<string>>(new Set());
   const folderAbortMapRef = useRef<Map<string, AbortController>>(new Map());
   const jobItemsRef = useRef<Map<string, InstagramMediaItem[]>>(new Map());
   const jobOptionsRef = useRef<Map<string, DownloadOptions>>(new Map());
@@ -319,6 +321,7 @@ export default function App() {
       inspectEsRef.current?.close();
       if (inspectPollRef.current) window.clearInterval(inspectPollRef.current);
       downloadEsMapRef.current.forEach((es) => es.close());
+      downloadWatcherActiveRef.current.clear();
       folderAbortMapRef.current.forEach((ctrl) => ctrl.abort());
     };
   }, []);
@@ -831,12 +834,15 @@ export default function App() {
   // Subscribe to Server ZIP SSE
   const watchDownloadJob = useCallback(
     (initialJob: DownloadJobStatus, sourceItems: InstagramMediaItem[], options: DownloadOptions) => {
+      if (downloadWatcherActiveRef.current.has(initialJob.jobId)) return;
+      downloadWatcherActiveRef.current.add(initialJob.jobId);
       let finished = false;
       let pollTimer: number | null = null;
 
       const handleTerminal = (finalJob: DownloadJobStatus) => {
         if (finished) return;
         finished = true;
+        downloadWatcherActiveRef.current.delete(initialJob.jobId);
         if (pollTimer) {
           window.clearInterval(pollTimer);
           pollTimer = null;
@@ -857,19 +863,24 @@ export default function App() {
           }
           addToast(
             finalJob.failedFiles > 0
-              ? `${finalJob.fileName} ready (${finalJob.failedFiles} failed) — tap Download ZIP or Save Individually.`
+              ? `${finalJob.fileName} ready (${finalJob.failedFiles} failed — tap Retry Failed).`
               : `${finalJob.fileName} ready — tap Download ZIP or Save Individually.`,
             finalJob.failedFiles > 0 ? 'info' : 'success'
           );
         } else if (finalJob.status === 'error') {
-          addToast(finalJob.error || 'Archive failed.', 'error');
+          addToast(finalJob.error || 'Archive paused — tap Resume Export to continue.', 'error');
         } else if (finalJob.status === 'cancelled') {
           addToast(`${finalJob.fileName} cancelled.`, 'info');
         }
       };
 
       const applyUpdate = (updated: DownloadJobStatus) => {
-        setDownloadJobs((prev) => prev.map((j) => (j.jobId === updated.jobId ? updated : j)));
+        setDownloadJobs((prev) => {
+          const exists = prev.some((j) => j.jobId === updated.jobId);
+          return exists
+            ? prev.map((j) => (j.jobId === updated.jobId ? updated : j))
+            : [updated, ...prev];
+        });
         if (updated.status === 'ready' || updated.status === 'error' || updated.status === 'cancelled') {
           handleTerminal(updated);
         }
@@ -909,7 +920,7 @@ export default function App() {
         startPoll();
       }
     },
-    [addToast, downloadArchiveSafely]
+    [addToast]
   );
 
   // Resume live progress tracking for any active server ZIP jobs recovered after a page refresh
@@ -917,18 +928,22 @@ export default function App() {
     for (const job of downloadJobs) {
       if (job.destination !== 'zip') continue;
       if (job.status !== 'processing' && job.status !== 'queued') continue;
-      if (downloadEsMapRef.current.has(job.jobId)) continue;
+      if (downloadWatcherActiveRef.current.has(job.jobId)) continue;
       if (!/^[a-f0-9-]+$/i.test(job.jobId)) continue;
-      watchDownloadJob(job, jobItemsRef.current.get(job.jobId) || [], jobOptionsRef.current.get(job.jobId) || {
-        destination: 'zip',
-        quality: 'original',
-        organizeFolders: true,
-        includeCaptions: false,
-        includeMetadata: false,
-        includeCsv: false,
-        metadataOnly: false,
-        zipName: job.fileName.replace(/\.zip$/i, '') || 'media_archive',
-      });
+      watchDownloadJob(
+        job,
+        jobItemsRef.current.get(job.jobId) || [],
+        jobOptionsRef.current.get(job.jobId) || {
+          destination: 'zip',
+          quality: 'original',
+          organizeFolders: true,
+          includeCaptions: false,
+          includeMetadata: false,
+          includeCsv: false,
+          metadataOnly: false,
+          zipName: job.fileName.replace(/\.zip$/i, '') || 'media_archive',
+        }
+      );
     }
   }, [downloadJobs, watchDownloadJob]);
 
@@ -1312,7 +1327,42 @@ export default function App() {
   }, []);
 
   const handleRetryFailed = useCallback(
-    (job: DownloadJobStatus) => {
+    async (job: DownloadJobStatus) => {
+      if (/^[a-f0-9-]+$/i.test(job.jobId)) {
+        try {
+          const res = await fetch(`/api/v1/download/${job.jobId}/resume`, { method: 'POST' });
+          const data = (await res.json()) as DownloadJobStatus & { error?: string };
+          if (!res.ok) {
+            throw new Error(data.error || 'Could not resume this export.');
+          }
+          setDownloadJobs((prev) => prev.map((j) => (j.jobId === data.jobId ? data : j)));
+          const resumedFrom = data.resumedFromFiles || 0;
+          addToast(
+            resumedFrom > 0
+              ? `Resuming ${data.fileName} from ${resumedFrom}/${data.totalFiles} saved files…`
+              : `Resuming ${data.fileName}…`,
+            'info'
+          );
+          watchDownloadJob(
+            data,
+            jobItemsRef.current.get(data.jobId) || [],
+            jobOptionsRef.current.get(data.jobId) || {
+              destination: 'zip',
+              quality: 'original',
+              organizeFolders: true,
+              includeCaptions: false,
+              includeMetadata: false,
+              includeCsv: false,
+              metadataOnly: false,
+              zipName: data.fileName.replace(/\.zip$/i, '') || 'media_archive',
+            }
+          );
+        } catch (err) {
+          addToast(err instanceof Error ? err.message : 'Failed to resume export.', 'error');
+        }
+        return;
+      }
+
       const sourceItems = jobItemsRef.current.get(job.jobId);
       const sourceOptions = jobOptionsRef.current.get(job.jobId);
       if (!sourceItems || !sourceOptions) {
@@ -1327,7 +1377,7 @@ export default function App() {
       }
       void startExport(retryItems, { ...sourceOptions, zipName: `${sourceOptions.zipName}_retry` }, false);
     },
-    [addToast, startExport]
+    [addToast, startExport, watchDownloadJob]
   );
 
   const isProfilePinned = Boolean(
@@ -1615,6 +1665,11 @@ export default function App() {
               onCancelDownload={(jobId) => void handleCancelDownload(jobId)}
               onRetryFailed={handleRetryFailed}
               onRemoveJob={(jobId) => {
+                const target = downloadJobs.find((j) => j.jobId === jobId);
+                if (target?.downloadUrl) {
+                  void clearCachedDownload(target.downloadUrl);
+                }
+                downloadWatcherActiveRef.current.delete(jobId);
                 setDownloadJobs((prev) => prev.filter((j) => j.jobId !== jobId));
                 if (/^[a-f0-9-]+$/i.test(jobId)) {
                   void fetch(`/api/v1/download/${jobId}`, { method: 'DELETE' }).catch(() => {});

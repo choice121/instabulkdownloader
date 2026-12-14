@@ -337,6 +337,8 @@ export interface DownloadJobStatus {
   downloadUrl?: string;
   error?: string;
   createdAt: number;
+  canResume?: boolean;
+  resumedFromFiles?: number;
 }
 
 export type ThemeId = 'indigo' | 'sunset' | 'ocean' | 'emerald' | 'violet' | 'amber';

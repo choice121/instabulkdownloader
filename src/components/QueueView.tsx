@@ -1,6 +1,23 @@
-import { AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, Download, FolderOpen, Loader2, RefreshCw, Trash2, X, XCircle } from 'lucide-react';
-import { useState } from 'react';
-import { downloadFileChunked } from '../lib/folderSaver';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Download,
+  FolderOpen,
+  Loader2,
+  Pause,
+  RefreshCw,
+  Trash2,
+  X,
+  XCircle,
+} from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import {
+  clearCachedDownload,
+  downloadFileChunked,
+  getCachedDownloadProgress,
+} from '../lib/folderSaver';
 import { formatBytes, formatSpeed } from '../lib/format';
 import type { BatchIntakeItem, DownloadJobStatus } from '../types/instagram';
 
@@ -39,9 +56,43 @@ export function QueueView({
   const [expandedEntries, setExpandedEntries] = useState<Record<string, boolean>>({});
   const [entriesByJob, setEntriesByJob] = useState<Record<string, ArchiveEntry[]>>({});
   const [loadingEntries, setLoadingEntries] = useState<Record<string, boolean>>({});
-  const [dlProgress, setDlProgress] = useState<Record<string, { loaded: number; total: number }>>({});
+  const [dlProgress, setDlProgress] = useState<Record<string, { loaded: number; total: number; resumed?: boolean }>>({});
+  const [cachedProgress, setCachedProgress] = useState<Record<string, { loaded: number; total: number }>>({});
   const [dlErrors, setDlErrors] = useState<Record<string, string>>({});
+  const dlControllersRef = useRef<Map<string, AbortController>>(new Map());
   const batchRunning = batchQueue.some((b) => b.status === 'running' || b.status === 'queued');
+
+  useEffect(() => {
+    let cancelled = false;
+    const readyUrls = downloadJobs
+      .filter((j) => j.status === 'ready' && j.downloadUrl)
+      .map((j) => ({ key: j.jobId, url: j.downloadUrl! }));
+    if (readyUrls.length === 0) return;
+
+    void Promise.all(
+      readyUrls.map(async ({ key, url }) => {
+        const cached = await getCachedDownloadProgress(url);
+        return { key, cached };
+      })
+    ).then((results) => {
+      if (cancelled) return;
+      setCachedProgress((prev) => {
+        const next = { ...prev };
+        for (const { key, cached } of results) {
+          if (cached && cached.loaded > 0 && cached.loaded < cached.total) {
+            next[key] = { loaded: cached.loaded, total: cached.total };
+          } else {
+            delete next[key];
+          }
+        }
+        return next;
+      });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [downloadJobs]);
 
   const toggleEntries = async (jobId: string) => {
     const nextOpen = !expandedEntries[jobId];
@@ -64,28 +115,75 @@ export function QueueView({
     }
   };
 
-  const runChunkedSave = async (key: string, url: string, fileName: string, expectedSize?: number) => {
+  const pauseChunkedSave = (key: string) => {
+    const ctrl = dlControllersRef.current.get(key);
+    if (ctrl) {
+      ctrl.abort();
+      dlControllersRef.current.delete(key);
+    }
+  };
+
+  const runChunkedSave = async (
+    key: string,
+    url: string,
+    fileName: string,
+    expectedSize?: number,
+    freshStart = false
+  ) => {
     if (dlProgress[key]) return;
+    const ctrl = new AbortController();
+    dlControllersRef.current.set(key, ctrl);
+
     setDlErrors((prev) => {
       const next = { ...prev };
       delete next[key];
       return next;
     });
-    setDlProgress((prev) => ({ ...prev, [key]: { loaded: 0, total: expectedSize || 0 } }));
+    const prior = !freshStart ? cachedProgress[key] : undefined;
+    setDlProgress((prev) => ({
+      ...prev,
+      [key]: { loaded: prior?.loaded || 0, total: prior?.total || expectedSize || 0, resumed: Boolean(prior) },
+    }));
     try {
       await downloadFileChunked(url, fileName, {
         expectedSize,
-        onProgress: (loaded, total) => {
-          setDlProgress((prev) => ({ ...prev, [key]: { loaded, total } }));
+        signal: ctrl.signal,
+        freshStart,
+        onProgress: (loaded, total, resumed) => {
+          setDlProgress((prev) => ({ ...prev, [key]: { loaded, total, resumed } }));
+          if (loaded > 0 && loaded < total) {
+            setCachedProgress((prev) => ({ ...prev, [key]: { loaded, total } }));
+          }
         },
+      });
+      setCachedProgress((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
       });
       onDownloadFile?.(url, fileName);
     } catch (err) {
-      setDlErrors((prev) => ({
-        ...prev,
-        [key]: err instanceof Error ? err.message : 'Download failed. Please retry.',
-      }));
+      const isPaused = err instanceof Error && err.name === 'AbortError';
+      if (isPaused) {
+        const cached = await getCachedDownloadProgress(url);
+        if (cached && cached.loaded > 0) {
+          setCachedProgress((prev) => ({
+            ...prev,
+            [key]: { loaded: cached.loaded, total: cached.total },
+          }));
+        }
+        setDlErrors((prev) => ({
+          ...prev,
+          [key]: 'Paused — tap Resume to continue from where it stopped.',
+        }));
+      } else {
+        setDlErrors((prev) => ({
+          ...prev,
+          [key]: err instanceof Error ? err.message : 'Download interrupted. Tap Resume to continue.',
+        }));
+      }
     } finally {
+      dlControllersRef.current.delete(key);
       setDlProgress((prev) => {
         const next = { ...prev };
         delete next[key];
@@ -102,7 +200,7 @@ export function QueueView({
             Export &amp; Batch Queue
           </h1>
           <p className="text-xs text-[var(--text-muted)]">
-            Live streaming ZIP builds, verified chunked downloads for mobile, and individual video saving.
+            Server exports keep running if you close your browser, and both exports and downloads resume from where they stopped.
           </p>
         </div>
         <button
@@ -128,15 +226,26 @@ export function QueueView({
           <div className="space-y-3">
             {downloadJobs.map((job) => {
               const isRunning = job.status === 'queued' || job.status === 'processing';
+              const isServerJob = /^[a-f0-9-]+$/i.test(job.jobId);
               const failures = job.failures || [];
               const showFailures = Boolean(expandedFailures[job.jobId]);
               const showEntries = Boolean(expandedEntries[job.jobId]);
               const entries = entriesByJob[job.jobId] || [];
               const zipProg = dlProgress[job.jobId];
+              const zipCached = cachedProgress[job.jobId];
               const zipPct =
                 zipProg && zipProg.total > 0
                   ? Math.round((zipProg.loaded / zipProg.total) * 100)
                   : 0;
+              const cachedPct =
+                zipCached && zipCached.total > 0
+                  ? Math.round((zipCached.loaded / zipCached.total) * 100)
+                  : 0;
+              const canResumeJob =
+                !isRunning &&
+                ((job.status === 'error' && Boolean(job.canResume)) ||
+                  (job.status === 'ready' && (job.canResume || failures.length > 0)) ||
+                  failures.length > 0);
 
               return (
                 <div key={job.jobId} className="surface-card space-y-3 rounded-xl p-4">
@@ -169,6 +278,11 @@ export function QueueView({
                           <span className="font-mono tabular-nums"> · {formatSpeed(job.speedBps)}</span>
                         )}
                       </p>
+                      {isRunning && isServerJob && (
+                        <p className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                          Running in background — safe to close or refresh your browser.
+                        </p>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
@@ -205,10 +319,41 @@ export function QueueView({
                                 )}
                                 <span>
                                   {zipProg
-                                    ? `Downloading ${zipPct}% (${formatBytes(zipProg.loaded)})`
-                                    : 'Download ZIP'}
+                                    ? `${zipProg.resumed ? 'Resuming' : 'Downloading'} ${zipPct}% (${formatBytes(zipProg.loaded)})`
+                                    : zipCached
+                                      ? `Resume ZIP (${cachedPct}%)`
+                                      : 'Download ZIP'}
                                 </span>
                               </button>
+
+                              {zipProg && (
+                                <button
+                                  type="button"
+                                  onClick={() => pauseChunkedSave(job.jobId)}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent)]"
+                                >
+                                  <Pause className="h-3.5 w-3.5" />
+                                  Pause
+                                </button>
+                              )}
+
+                              {!zipProg && zipCached && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void clearCachedDownload(job.downloadUrl!).then(() => {
+                                      setCachedProgress((prev) => {
+                                        const next = { ...prev };
+                                        delete next[job.jobId];
+                                        return next;
+                                      });
+                                    });
+                                  }}
+                                  className="rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                                >
+                                  Restart
+                                </button>
+                              )}
 
                               {job.fileName.toLowerCase().endsWith('.zip') && (
                                 <button
@@ -222,19 +367,24 @@ export function QueueView({
                               )}
                             </>
                           )}
-                          {failures.length > 0 && (
+                          {canResumeJob && (
                             <button
                               type="button"
                               onClick={() => onRetryFailed(job)}
                               className="inline-flex items-center gap-1 rounded-lg border border-amber-400/60 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-100 dark:bg-amber-950/30 dark:text-amber-300"
                             >
                               <RefreshCw className="h-3.5 w-3.5" />
-                              Retry Failed ({failures.length})
+                              {job.status === 'error'
+                                ? 'Resume Export'
+                                : `Retry Failed (${failures.length})`}
                             </button>
                           )}
                           <button
                             type="button"
-                            onClick={() => onRemoveJob(job.jobId)}
+                            onClick={() => {
+                              pauseChunkedSave(job.jobId);
+                              onRemoveJob(job.jobId);
+                            }}
                             aria-label="Remove job from list"
                             className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
                           >
@@ -246,7 +396,7 @@ export function QueueView({
                   </div>
 
                   {dlErrors[job.jobId] && (
-                    <p className="text-xs font-medium text-red-600 dark:text-red-400">{dlErrors[job.jobId]}</p>
+                    <p className="text-xs font-medium text-amber-700 dark:text-amber-400">{dlErrors[job.jobId]}</p>
                   )}
 
                   {showEntries && (

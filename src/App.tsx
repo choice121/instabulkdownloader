@@ -23,8 +23,10 @@ import {
 import {
   assertNonHtmlBlob,
   clearCachedDownload,
+  downloadFileChunked,
   ensureDirectoryPermission,
   fetchVerifiedNonHtmlResponse,
+  getCachedDownloadProgress,
   isDirectoryPickerBlockedError,
   isFileSystemAccessSupported,
   pickLocalDirectory,
@@ -172,6 +174,14 @@ export default function App() {
 
   // Jobs & Batch Queue
   const [downloadJobs, setDownloadJobs] = useState<DownloadJobStatus[]>([]);
+  const [dlProgress, setDlProgress] = useState<
+    Record<string, { loaded: number; total: number; resumed?: boolean }>
+  >({});
+  const [cachedProgress, setCachedProgress] = useState<
+    Record<string, { loaded: number; total: number }>
+  >({});
+  const [dlErrors, setDlErrors] = useState<Record<string, string>>({});
+  const [dlSavedKeys, setDlSavedKeys] = useState<Record<string, boolean>>({});
   const [batchQueue, setBatchQueue] = useState<BatchIntakeItem[]>([]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
@@ -181,6 +191,9 @@ export default function App() {
   const inspectPollRef = useRef<number | null>(null);
   const downloadEsMapRef = useRef<Map<string, EventSource>>(new Map());
   const downloadWatcherActiveRef = useRef<Set<string>>(new Set());
+  const dlControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const pendingAutoSaveRef = useRef<Set<string>>(new Set());
+  const autoSavedJobsRef = useRef<Set<string>>(new Set());
   const folderAbortMapRef = useRef<Map<string, AbortController>>(new Map());
   const jobItemsRef = useRef<Map<string, InstagramMediaItem[]>>(new Map());
   const jobOptionsRef = useRef<Map<string, DownloadOptions>>(new Map());
@@ -824,14 +837,141 @@ export default function App() {
     addToast('Cleared saved local folder.', 'info');
   }, [addToast]);
 
-  const downloadArchiveSafely = useCallback(
-    async (_downloadUrl: string, fileName: string) => {
-      addToast(`${fileName} is ready — tap Download ZIP or Save Individually in Queue.`, 'success');
+  // Detect any partially cached chunk downloads persisted across refreshes
+  useEffect(() => {
+    let cancelled = false;
+    const readyUrls = downloadJobs
+      .filter((j) => j.status === 'ready' && j.downloadUrl)
+      .map((j) => ({ key: j.jobId, url: j.downloadUrl! }));
+    if (readyUrls.length === 0) return;
+
+    void Promise.all(
+      readyUrls.map(async ({ key, url }) => {
+        const cached = await getCachedDownloadProgress(url);
+        return { key, cached };
+      })
+    ).then((results) => {
+      if (cancelled) return;
+      setCachedProgress((prev) => {
+        const next = { ...prev };
+        for (const { key, cached } of results) {
+          if (cached && cached.loaded > 0 && cached.loaded < cached.total) {
+            next[key] = { loaded: cached.loaded, total: cached.total };
+          } else {
+            delete next[key];
+          }
+        }
+        return next;
+      });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [downloadJobs]);
+
+  const pauseChunkedSave = useCallback((key: string) => {
+    const ctrl = dlControllersRef.current.get(key);
+    if (ctrl) {
+      ctrl.abort();
+      dlControllersRef.current.delete(key);
+    }
+  }, []);
+
+  const clearCachedForJob = useCallback(async (key: string, url: string) => {
+    await clearCachedDownload(url);
+    setCachedProgress((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  }, []);
+
+  const runChunkedSave = useCallback(
+    async (
+      key: string,
+      url: string,
+      fileName: string,
+      expectedSize?: number,
+      freshStart = false,
+      isAuto = false
+    ) => {
+      if (dlControllersRef.current.has(key)) return;
+      const ctrl = new AbortController();
+      dlControllersRef.current.set(key, ctrl);
+
+      setDlErrors((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      const prior = !freshStart ? cachedProgress[key] : undefined;
+      setDlProgress((prev) => ({
+        ...prev,
+        [key]: {
+          loaded: prior?.loaded || 0,
+          total: prior?.total || expectedSize || 0,
+          resumed: Boolean(prior),
+        },
+      }));
+      if (isAuto) {
+        addToast(`Saving ${fileName} straight to your Files / Downloads…`, 'info');
+      }
+
+      try {
+        await downloadFileChunked(url, fileName, {
+          expectedSize,
+          signal: ctrl.signal,
+          freshStart,
+          onProgress: (loaded, total, resumed) => {
+            setDlProgress((prev) => ({ ...prev, [key]: { loaded, total, resumed } }));
+            if (loaded > 0 && loaded < total) {
+              setCachedProgress((prev) => ({ ...prev, [key]: { loaded, total } }));
+            }
+          },
+        });
+        setCachedProgress((prev) => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+        setDlSavedKeys((prev) => ({ ...prev, [key]: true }));
+        addToast(`Saved ${fileName} to your Files / Downloads!`, 'success');
+      } catch (err) {
+        const isPaused = err instanceof Error && err.name === 'AbortError';
+        if (isPaused) {
+          const cached = await getCachedDownloadProgress(url);
+          if (cached && cached.loaded > 0) {
+            setCachedProgress((prev) => ({
+              ...prev,
+              [key]: { loaded: cached.loaded, total: cached.total },
+            }));
+          }
+          setDlErrors((prev) => ({
+            ...prev,
+            [key]: 'Paused — tap Resume ZIP to continue from where it stopped.',
+          }));
+        } else {
+          const msg =
+            err instanceof Error
+              ? err.message
+              : 'Download interrupted. Tap Resume ZIP to continue.';
+          setDlErrors((prev) => ({ ...prev, [key]: msg }));
+          addToast(msg, 'error');
+        }
+      } finally {
+        dlControllersRef.current.delete(key);
+        setDlProgress((prev) => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }
     },
-    [addToast]
+    [addToast, cachedProgress]
   );
 
-  // Subscribe to Server ZIP SSE
+  // Subscribe to Server ZIP SSE and auto-save directly to phone/computer Files as soon as ready
   const watchDownloadJob = useCallback(
     (initialJob: DownloadJobStatus, sourceItems: InstagramMediaItem[], options: DownloadOptions) => {
       if (downloadWatcherActiveRef.current.has(initialJob.jobId)) return;
@@ -861,15 +1001,33 @@ export default function App() {
               setDownloaded
             );
           }
-          addToast(
-            finalJob.failedFiles > 0
-              ? `${finalJob.fileName} ready (${finalJob.failedFiles} failed — tap Retry Failed).`
-              : `${finalJob.fileName} ready — tap Download ZIP or Save Individually.`,
-            finalJob.failedFiles > 0 ? 'info' : 'success'
-          );
+          const shouldAutoSave =
+            Boolean(finalJob.downloadUrl) &&
+            pendingAutoSaveRef.current.has(finalJob.jobId) &&
+            !autoSavedJobsRef.current.has(finalJob.jobId);
+          if (shouldAutoSave) {
+            pendingAutoSaveRef.current.delete(finalJob.jobId);
+            autoSavedJobsRef.current.add(finalJob.jobId);
+            void runChunkedSave(
+              finalJob.jobId,
+              finalJob.downloadUrl!,
+              finalJob.fileName,
+              finalJob.bytesDownloaded || undefined,
+              false,
+              true
+            );
+          } else {
+            addToast(
+              finalJob.failedFiles > 0
+                ? `${finalJob.fileName} ready (${finalJob.failedFiles} failed — tap Retry Failed).`
+                : `${finalJob.fileName} ready — tap Download ZIP or Save Individually.`,
+              finalJob.failedFiles > 0 ? 'info' : 'success'
+            );
+          }
         } else if (finalJob.status === 'error') {
           addToast(finalJob.error || 'Archive paused — tap Resume Export to continue.', 'error');
         } else if (finalJob.status === 'cancelled') {
+          pendingAutoSaveRef.current.delete(initialJob.jobId);
           addToast(`${finalJob.fileName} cancelled.`, 'info');
         }
       };
@@ -920,7 +1078,7 @@ export default function App() {
         startPoll();
       }
     },
-    [addToast]
+    [addToast, runChunkedSave]
   );
 
   // Resume live progress tracking for any active server ZIP jobs recovered after a page refresh
@@ -930,6 +1088,8 @@ export default function App() {
       if (job.status !== 'processing' && job.status !== 'queued') continue;
       if (downloadWatcherActiveRef.current.has(job.jobId)) continue;
       if (!/^[a-f0-9-]+$/i.test(job.jobId)) continue;
+      // Still running in this session — auto-save straight to Files once finished
+      pendingAutoSaveRef.current.add(job.jobId);
       watchDownloadJob(
         job,
         jobItemsRef.current.get(job.jobId) || [],
@@ -1075,9 +1235,24 @@ export default function App() {
 
         jobItemsRef.current.set(job.jobId, targetItems);
         jobOptionsRef.current.set(job.jobId, effectiveOptions);
+        pendingAutoSaveRef.current.add(job.jobId);
+        autoSavedJobsRef.current.delete(job.jobId);
         setDownloadJobs((prev) => [job, ...prev]);
         setActiveView('queue');
-        watchDownloadJob(job, targetItems, effectiveOptions);
+        if (job.status === 'ready' && job.downloadUrl) {
+          pendingAutoSaveRef.current.delete(job.jobId);
+          autoSavedJobsRef.current.add(job.jobId);
+          void runChunkedSave(
+            job.jobId,
+            job.downloadUrl,
+            job.fileName,
+            job.bytesDownloaded || undefined,
+            false,
+            true
+          );
+        } else {
+          watchDownloadJob(job, targetItems, effectiveOptions);
+        }
       } catch (err) {
         addToast(err instanceof Error ? err.message : 'Export failed.', 'error');
       } finally {
@@ -1085,7 +1260,7 @@ export default function App() {
         setIsStartingExport(false);
       }
     },
-    [addToast, applyResolvedStreamUrl, dirHandle, downloadedMap, watchDownloadJob]
+    [addToast, applyResolvedStreamUrl, dirHandle, downloadedMap, runChunkedSave, watchDownloadJob]
   );
 
   const handleQuickExportFromDock = useCallback(() => {
@@ -1336,6 +1511,8 @@ export default function App() {
             throw new Error(data.error || 'Could not resume this export.');
           }
           setDownloadJobs((prev) => prev.map((j) => (j.jobId === data.jobId ? data : j)));
+          pendingAutoSaveRef.current.add(data.jobId);
+          autoSavedJobsRef.current.delete(data.jobId);
           const resumedFrom = data.resumedFromFiles || 0;
           addToast(
             resumedFrom > 0
@@ -1662,13 +1839,25 @@ export default function App() {
             <QueueView
               downloadJobs={downloadJobs}
               batchQueue={batchQueue}
+              dlProgress={dlProgress}
+              cachedProgress={cachedProgress}
+              dlErrors={dlErrors}
+              dlSavedKeys={dlSavedKeys}
+              onStartChunkedSave={(key, url, fileName, expectedSize, freshStart) =>
+                void runChunkedSave(key, url, fileName, expectedSize, freshStart, false)
+              }
+              onPauseChunkedSave={pauseChunkedSave}
+              onClearCachedDownload={(key, url) => void clearCachedForJob(key, url)}
               onCancelDownload={(jobId) => void handleCancelDownload(jobId)}
               onRetryFailed={handleRetryFailed}
               onRemoveJob={(jobId) => {
+                pauseChunkedSave(jobId);
                 const target = downloadJobs.find((j) => j.jobId === jobId);
                 if (target?.downloadUrl) {
-                  void clearCachedDownload(target.downloadUrl);
+                  void clearCachedForJob(jobId, target.downloadUrl);
                 }
+                pendingAutoSaveRef.current.delete(jobId);
+                autoSavedJobsRef.current.delete(jobId);
                 downloadWatcherActiveRef.current.delete(jobId);
                 setDownloadJobs((prev) => prev.filter((j) => j.jobId !== jobId));
                 if (/^[a-f0-9-]+$/i.test(jobId)) {

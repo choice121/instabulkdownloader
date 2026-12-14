@@ -12,12 +12,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
-import {
-  clearCachedDownload,
-  downloadFileChunked,
-  getCachedDownloadProgress,
-} from '../lib/folderSaver';
+import { useState } from 'react';
 import { formatBytes, formatSpeed } from '../lib/format';
 import type { BatchIntakeItem, DownloadJobStatus } from '../types/instagram';
 
@@ -32,7 +27,19 @@ interface ArchiveEntry {
 interface QueueViewProps {
   downloadJobs: DownloadJobStatus[];
   batchQueue: BatchIntakeItem[];
-  onDownloadFile?: (url: string, fileName: string) => void;
+  dlProgress: Record<string, { loaded: number; total: number; resumed?: boolean }>;
+  cachedProgress: Record<string, { loaded: number; total: number }>;
+  dlErrors: Record<string, string>;
+  dlSavedKeys: Record<string, boolean>;
+  onStartChunkedSave: (
+    key: string,
+    url: string,
+    fileName: string,
+    expectedSize?: number,
+    freshStart?: boolean
+  ) => void;
+  onPauseChunkedSave: (key: string) => void;
+  onClearCachedDownload: (key: string, url: string) => void;
   onCancelDownload: (jobId: string) => void;
   onRetryFailed: (job: DownloadJobStatus) => void;
   onRemoveJob: (jobId: string) => void;
@@ -44,7 +51,13 @@ interface QueueViewProps {
 export function QueueView({
   downloadJobs,
   batchQueue,
-  onDownloadFile,
+  dlProgress,
+  cachedProgress,
+  dlErrors,
+  dlSavedKeys,
+  onStartChunkedSave,
+  onPauseChunkedSave,
+  onClearCachedDownload,
   onCancelDownload,
   onRetryFailed,
   onRemoveJob,
@@ -56,139 +69,32 @@ export function QueueView({
   const [expandedEntries, setExpandedEntries] = useState<Record<string, boolean>>({});
   const [entriesByJob, setEntriesByJob] = useState<Record<string, ArchiveEntry[]>>({});
   const [loadingEntries, setLoadingEntries] = useState<Record<string, boolean>>({});
-  const [dlProgress, setDlProgress] = useState<Record<string, { loaded: number; total: number; resumed?: boolean }>>({});
-  const [cachedProgress, setCachedProgress] = useState<Record<string, { loaded: number; total: number }>>({});
-  const [dlErrors, setDlErrors] = useState<Record<string, string>>({});
-  const dlControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const [entryListErrors, setEntryListErrors] = useState<Record<string, string>>({});
   const batchRunning = batchQueue.some((b) => b.status === 'running' || b.status === 'queued');
-
-  useEffect(() => {
-    let cancelled = false;
-    const readyUrls = downloadJobs
-      .filter((j) => j.status === 'ready' && j.downloadUrl)
-      .map((j) => ({ key: j.jobId, url: j.downloadUrl! }));
-    if (readyUrls.length === 0) return;
-
-    void Promise.all(
-      readyUrls.map(async ({ key, url }) => {
-        const cached = await getCachedDownloadProgress(url);
-        return { key, cached };
-      })
-    ).then((results) => {
-      if (cancelled) return;
-      setCachedProgress((prev) => {
-        const next = { ...prev };
-        for (const { key, cached } of results) {
-          if (cached && cached.loaded > 0 && cached.loaded < cached.total) {
-            next[key] = { loaded: cached.loaded, total: cached.total };
-          } else {
-            delete next[key];
-          }
-        }
-        return next;
-      });
-    });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [downloadJobs]);
 
   const toggleEntries = async (jobId: string) => {
     const nextOpen = !expandedEntries[jobId];
     setExpandedEntries((prev) => ({ ...prev, [jobId]: nextOpen }));
     if (nextOpen && !entriesByJob[jobId] && !loadingEntries[jobId]) {
       setLoadingEntries((prev) => ({ ...prev, [jobId]: true }));
+      setEntryListErrors((prev) => {
+        const next = { ...prev };
+        delete next[jobId];
+        return next;
+      });
       try {
         const res = await fetch(`/api/v1/download/${jobId}/entries`, { credentials: 'include' });
         const data = (await res.json()) as { entries?: ArchiveEntry[]; error?: string };
         if (!res.ok) throw new Error(data.error || 'Could not inspect archive files.');
         setEntriesByJob((prev) => ({ ...prev, [jobId]: data.entries || [] }));
       } catch (err) {
-        setDlErrors((prev) => ({
+        setEntryListErrors((prev) => ({
           ...prev,
           [jobId]: err instanceof Error ? err.message : 'Failed to list files inside archive.',
         }));
       } finally {
         setLoadingEntries((prev) => ({ ...prev, [jobId]: false }));
       }
-    }
-  };
-
-  const pauseChunkedSave = (key: string) => {
-    const ctrl = dlControllersRef.current.get(key);
-    if (ctrl) {
-      ctrl.abort();
-      dlControllersRef.current.delete(key);
-    }
-  };
-
-  const runChunkedSave = async (
-    key: string,
-    url: string,
-    fileName: string,
-    expectedSize?: number,
-    freshStart = false
-  ) => {
-    if (dlProgress[key]) return;
-    const ctrl = new AbortController();
-    dlControllersRef.current.set(key, ctrl);
-
-    setDlErrors((prev) => {
-      const next = { ...prev };
-      delete next[key];
-      return next;
-    });
-    const prior = !freshStart ? cachedProgress[key] : undefined;
-    setDlProgress((prev) => ({
-      ...prev,
-      [key]: { loaded: prior?.loaded || 0, total: prior?.total || expectedSize || 0, resumed: Boolean(prior) },
-    }));
-    try {
-      await downloadFileChunked(url, fileName, {
-        expectedSize,
-        signal: ctrl.signal,
-        freshStart,
-        onProgress: (loaded, total, resumed) => {
-          setDlProgress((prev) => ({ ...prev, [key]: { loaded, total, resumed } }));
-          if (loaded > 0 && loaded < total) {
-            setCachedProgress((prev) => ({ ...prev, [key]: { loaded, total } }));
-          }
-        },
-      });
-      setCachedProgress((prev) => {
-        const next = { ...prev };
-        delete next[key];
-        return next;
-      });
-      onDownloadFile?.(url, fileName);
-    } catch (err) {
-      const isPaused = err instanceof Error && err.name === 'AbortError';
-      if (isPaused) {
-        const cached = await getCachedDownloadProgress(url);
-        if (cached && cached.loaded > 0) {
-          setCachedProgress((prev) => ({
-            ...prev,
-            [key]: { loaded: cached.loaded, total: cached.total },
-          }));
-        }
-        setDlErrors((prev) => ({
-          ...prev,
-          [key]: 'Paused — tap Resume to continue from where it stopped.',
-        }));
-      } else {
-        setDlErrors((prev) => ({
-          ...prev,
-          [key]: err instanceof Error ? err.message : 'Download interrupted. Tap Resume to continue.',
-        }));
-      }
-    } finally {
-      dlControllersRef.current.delete(key);
-      setDlProgress((prev) => {
-        const next = { ...prev };
-        delete next[key];
-        return next;
-      });
     }
   };
 
@@ -200,7 +106,7 @@ export function QueueView({
             Export &amp; Batch Queue
           </h1>
           <p className="text-xs text-[var(--text-muted)]">
-            Server exports keep running if you close your browser, and both exports and downloads resume from where they stopped.
+            Processing runs in the background and automatically downloads the finished ZIP straight to your Files / Downloads.
           </p>
         </div>
         <button
@@ -220,7 +126,7 @@ export function QueueView({
 
         {downloadJobs.length === 0 ? (
           <div className="surface-card rounded-xl p-6 text-center text-xs text-[var(--text-muted)]">
-            No export jobs yet. Select items in the Studio and click Auto-Save ZIP to build one organized archive ready to extract.
+            No export jobs yet. Select items in the Studio and click Auto-Save ZIP to process and download straight to your device.
           </div>
         ) : (
           <div className="space-y-3">
@@ -233,6 +139,7 @@ export function QueueView({
               const entries = entriesByJob[job.jobId] || [];
               const zipProg = dlProgress[job.jobId];
               const zipCached = cachedProgress[job.jobId];
+              const isSaved = Boolean(dlSavedKeys[job.jobId]);
               const zipPct =
                 zipProg && zipProg.total > 0
                   ? Math.round((zipProg.loaded / zipProg.total) * 100)
@@ -246,13 +153,14 @@ export function QueueView({
                 ((job.status === 'error' && Boolean(job.canResume)) ||
                   (job.status === 'ready' && (job.canResume || failures.length > 0)) ||
                   failures.length > 0);
+              const jobErrorMsg = dlErrors[job.jobId] || entryListErrors[job.jobId];
 
               return (
                 <div key={job.jobId} className="surface-card space-y-3 rounded-xl p-4">
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0 space-y-0.5">
                       <div className="flex items-center gap-2">
-                        {isRunning ? (
+                        {isRunning || zipProg ? (
                           <Loader2 className="h-4 w-4 shrink-0 animate-spin accent-text" />
                         ) : job.status === 'ready' ? (
                           <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" />
@@ -264,7 +172,12 @@ export function QueueView({
                         </p>
                       </div>
                       <p className="text-xs text-[var(--text-secondary)]">
-                        {job.currentLabel} ·{' '}
+                        {zipProg
+                          ? `Saving straight to your Files / Downloads… ${zipPct}%`
+                          : isSaved && job.status === 'ready'
+                            ? 'Saved to Files / Downloads'
+                            : job.currentLabel}{' '}
+                        ·{' '}
                         <span className="font-mono tabular-nums">
                           {job.processedFiles}/{job.totalFiles} files
                         </span>
@@ -280,7 +193,7 @@ export function QueueView({
                       </p>
                       {isRunning && isServerJob && (
                         <p className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
-                          Running in background — safe to close or refresh your browser.
+                          Running in background — safe to close browser. Downloads straight to your device when ready.
                         </p>
                       )}
                     </div>
@@ -303,7 +216,7 @@ export function QueueView({
                                 type="button"
                                 disabled={Boolean(zipProg)}
                                 onClick={() =>
-                                  void runChunkedSave(
+                                  onStartChunkedSave(
                                     job.jobId,
                                     job.downloadUrl!,
                                     job.fileName,
@@ -319,17 +232,19 @@ export function QueueView({
                                 )}
                                 <span>
                                   {zipProg
-                                    ? `${zipProg.resumed ? 'Resuming' : 'Downloading'} ${zipPct}% (${formatBytes(zipProg.loaded)})`
+                                    ? `${zipProg.resumed ? 'Resuming' : 'Saving'} ${zipPct}% (${formatBytes(zipProg.loaded)})`
                                     : zipCached
                                       ? `Resume ZIP (${cachedPct}%)`
-                                      : 'Download ZIP'}
+                                      : isSaved
+                                        ? 'Save Again'
+                                        : 'Download ZIP'}
                                 </span>
                               </button>
 
                               {zipProg && (
                                 <button
                                   type="button"
-                                  onClick={() => pauseChunkedSave(job.jobId)}
+                                  onClick={() => onPauseChunkedSave(job.jobId)}
                                   className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent)]"
                                 >
                                   <Pause className="h-3.5 w-3.5" />
@@ -340,15 +255,7 @@ export function QueueView({
                               {!zipProg && zipCached && (
                                 <button
                                   type="button"
-                                  onClick={() => {
-                                    void clearCachedDownload(job.downloadUrl!).then(() => {
-                                      setCachedProgress((prev) => {
-                                        const next = { ...prev };
-                                        delete next[job.jobId];
-                                        return next;
-                                      });
-                                    });
-                                  }}
+                                  onClick={() => onClearCachedDownload(job.jobId, job.downloadUrl!)}
                                   className="rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
                                 >
                                   Restart
@@ -381,10 +288,7 @@ export function QueueView({
                           )}
                           <button
                             type="button"
-                            onClick={() => {
-                              pauseChunkedSave(job.jobId);
-                              onRemoveJob(job.jobId);
-                            }}
+                            onClick={() => onRemoveJob(job.jobId)}
                             aria-label="Remove job from list"
                             className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
                           >
@@ -395,8 +299,8 @@ export function QueueView({
                     </div>
                   </div>
 
-                  {dlErrors[job.jobId] && (
-                    <p className="text-xs font-medium text-amber-700 dark:text-amber-400">{dlErrors[job.jobId]}</p>
+                  {jobErrorMsg && (
+                    <p className="text-xs font-medium text-amber-700 dark:text-amber-400">{jobErrorMsg}</p>
                   )}
 
                   {showEntries && (
@@ -431,7 +335,7 @@ export function QueueView({
                                   type="button"
                                   disabled={Boolean(eProg)}
                                   onClick={() =>
-                                    void runChunkedSave(eKey, entry.url, entry.fileName, entry.size)
+                                    onStartChunkedSave(eKey, entry.url, entry.fileName, entry.size)
                                   }
                                   className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)] disabled:opacity-60"
                                 >
@@ -456,11 +360,15 @@ export function QueueView({
                       className={`h-full transition-all duration-300 ${
                         job.status === 'error' || job.status === 'cancelled'
                           ? 'bg-red-500'
-                          : job.status === 'ready'
-                            ? 'bg-emerald-500'
-                            : 'accent-gradient-bg'
+                          : zipProg
+                            ? 'accent-gradient-bg'
+                            : job.status === 'ready'
+                              ? 'bg-emerald-500'
+                              : 'accent-gradient-bg'
                       }`}
-                      style={{ width: `${Math.max(2, Math.min(100, job.percent))}%` }}
+                      style={{
+                        width: `${Math.max(2, Math.min(100, zipProg ? zipPct : job.percent))}%`,
+                      }}
                     />
                   </div>
 

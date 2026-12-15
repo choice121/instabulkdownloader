@@ -314,7 +314,8 @@ async function fetchYouTubeOembedFallback(
     };
 
     return { profile, items: [item] };
-  } catch {
+  } catch (err) {
+    if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
     return null;
   }
 }
@@ -558,7 +559,11 @@ export async function resolveYouTubeMediaUrls(
   let completed = 0;
 
   for (const it of items) {
-    if (options.signal?.aborted) break;
+    if (options.signal?.aborted) {
+      const err = new Error('Job cancelled');
+      err.name = 'AbortError';
+      throw err;
+    }
     try {
       // Quick probe using yt-dlp to ensure stream isn't blocked by cloud IP bot-check
       await runYtdlpJson<Record<string, any>>(
@@ -617,7 +622,11 @@ export async function resolveYouTubeMediaUrls(
   };
 
   for (let i = 0; i < missingAll.length; i += batchSize) {
-    if (options.signal?.aborted) break;
+    if (options.signal?.aborted) {
+      const err = new Error('Job cancelled');
+      err.name = 'AbortError';
+      throw err;
+    }
     const chunk = missingAll.slice(i, i + batchSize);
 
     try {

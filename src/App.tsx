@@ -44,6 +44,17 @@ import {
   seedPastedLinksFromHistory,
 } from './lib/pastedLinks';
 import {
+  clearCloudDownloaded,
+  deleteCloudDownloaded,
+  deleteCloudHistory,
+  fetchCloudBootstrap,
+  fetchCloudProfileSnapshot,
+  saveCloudProfileSnapshot,
+  syncCloudBookmark,
+  syncCloudDownloaded,
+  syncCloudStudioState,
+} from './lib/cloudSync';
+import {
   clearDirectoryHandle,
   clearDownloadedHistory,
   deleteHistoryEntry,
@@ -54,6 +65,7 @@ import {
   loadSettingsSync,
   loadStudioData,
   loadWorkspaceState,
+  mergeCloudStudioData,
   recordDownloadedItems,
   removeDownloadedRecord,
   saveDirectoryHandle,
@@ -131,6 +143,7 @@ export default function App() {
   const [recentPastedLinks, setRecentPastedLinks] = useState<RecentPastedLink[]>(() => loadRecentPastedLinks());
   const [systemStatus, setSystemStatus] = useState<SystemStatusResponse | null>(null);
   const [poolBusy, setPoolBusy] = useState(false);
+  const [syncBusy, setSyncBusy] = useState(false);
 
   // Direct Folder Save directory handle
   const [dirHandle, setDirHandle] = useState<FileSystemDirectoryHandleLike | null>(null);
@@ -189,6 +202,10 @@ export default function App() {
   const lastSelectedIdRef = useRef<string | null>(null);
   const inspectEsRef = useRef<EventSource | null>(null);
   const inspectPollRef = useRef<number | null>(null);
+  const inspectSeqRef = useRef<number>(0);
+  const inspectStartAbortRef = useRef<AbortController | null>(null);
+  const activeInspectJobIdRef = useRef<string | null>(null);
+  const activeInspectResolveRef = useRef<((job: InspectJobStatus | null) => void) | null>(null);
   const downloadEsMapRef = useRef<Map<string, EventSource>>(new Map());
   const downloadWatcherActiveRef = useRef<Set<string>>(new Set());
   const dlControllersRef = useRef<Map<string, AbortController>>(new Map());
@@ -213,7 +230,25 @@ export default function App() {
   const updateSettings = useCallback((next: StudioSettings) => {
     setSettings(next);
     saveSettingsSync(next);
+    void syncCloudStudioState({ settings: next });
   }, []);
+
+  const recordDownloadedAndSync = useCallback(
+    async (
+      targetItems: InstagramMediaItem[],
+      destination: DownloadedRecord['destination'],
+      customSlides?: Record<string, number[]>
+    ): Promise<DownloadedRecord[]> => {
+      const next = await recordDownloadedItems(targetItems, destination, customSlides);
+      const syncedKeys = new Set(targetItems.map((it) => getDownloadedKey(it)));
+      const newlyAdded = next.filter((r) => syncedKeys.has(r.key));
+      if (newlyAdded.length > 0) {
+        void syncCloudDownloaded(newlyAdded);
+      }
+      return next;
+    },
+    []
+  );
 
   const refreshSystemStatus = useCallback(async () => {
     try {
@@ -239,7 +274,8 @@ export default function App() {
     });
     const params = new URLSearchParams(window.location.search);
     const hasDeepLink = Boolean(params.get('jobId')?.trim() || params.get('u')?.trim() || params.get('q')?.trim());
-    void loadWorkspaceState().then((saved) => {
+    void loadWorkspaceState().then(async (saved) => {
+      const hadLocalWorkspace = Boolean(saved && (saved.profile || (saved.items && saved.items.length > 0)));
       if (saved && !hasDeepLink) {
         if (saved.platform) setPlatform(saved.platform);
         if (typeof saved.query === 'string') setQuery(saved.query);
@@ -255,6 +291,55 @@ export default function App() {
         if (saved.filters) setFilters({ ...DEFAULT_FILTERS, ...saved.filters });
       }
       workspaceHydratedRef.current = true;
+
+      // Hydrate from Supabase cloud (`mba` schema) if configured
+      const cloud = await fetchCloudBootstrap();
+      if (cloud && cloud.configured && cloud.connected) {
+        const merged = await mergeCloudStudioData({
+          history: cloud.history,
+          bookmarks: cloud.bookmarks,
+          downloaded: cloud.downloaded,
+        });
+        setHistory(merged.history);
+        setBookmarks(merged.bookmarks);
+        setDownloaded(merged.downloaded);
+        setRecentPastedLinks((prev) => seedPastedLinksFromHistory(merged.history, prev));
+
+        if (cloud.settings && !localStorage.getItem('mba-studio-settings-v7')) {
+          setSettings(cloud.settings);
+          saveSettingsSync(cloud.settings);
+        }
+
+        if (!hasDeepLink && !hadLocalWorkspace && cloud.activeSnapshot) {
+          const snap = cloud.activeSnapshot;
+          setPlatform(snap.platform);
+          setQuery(snap.query);
+          setActiveTab(snap.tab);
+          setProfile(snap.profile);
+          setItems(snap.items);
+          setHasMore(snap.hasMore);
+          setCacheQueryKey(buildQueryKey(snap.query, snap.platform));
+          setTabCache({
+            [snap.tab]: {
+              profile: snap.profile,
+              items: snap.items,
+              hasMore: snap.hasMore,
+            },
+          });
+          if (cloud.workspaceMeta) {
+            if (cloud.workspaceMeta.activeView) setActiveView(cloud.workspaceMeta.activeView);
+            if (Array.isArray(cloud.workspaceMeta.selectedIds)) {
+              setSelectedIds(new Set(cloud.workspaceMeta.selectedIds));
+            }
+            if (cloud.workspaceMeta.slideSelections) {
+              setSlideSelections(cloud.workspaceMeta.slideSelections);
+            }
+            if (cloud.workspaceMeta.filters) {
+              setFilters({ ...DEFAULT_FILTERS, ...cloud.workspaceMeta.filters });
+            }
+          }
+        }
+      }
     });
     void fetch('/api/v1/downloads')
       .then((r) => (r.ok ? r.json() : null))
@@ -284,7 +369,7 @@ export default function App() {
     void refreshSystemStatus();
   }, [refreshSystemStatus]);
 
-  // Persist workspace state to IndexedDB so browser refreshes never lose loaded properties, selections, or active view
+  // Persist workspace state to IndexedDB + Supabase so refreshes and cross-device imports never lose fetched profiles
   useEffect(() => {
     if (!workspaceHydratedRef.current) return;
     const timer = window.setTimeout(() => {
@@ -300,7 +385,26 @@ export default function App() {
         slideSelections,
         filters,
       });
-    }, 250);
+      if (query.trim() && (profile || items.length > 0)) {
+        const slug =
+          profile?.username?.replace(/^@/, '').toLowerCase() ||
+          cleanHandlePreview(query).toLowerCase() ||
+          query.trim().toLowerCase();
+        void syncCloudStudioState({
+          workspaceMeta: {
+            platform,
+            query,
+            activeTab,
+            activeView,
+            activeCacheKey: `${platform}:${slug}:${activeTab}`,
+            selectedIds: Array.from(selectedIds),
+            slideSelections,
+            filters,
+            savedAt: Date.now(),
+          },
+        });
+      }
+    }, 350);
     return () => window.clearTimeout(timer);
   }, [platform, query, activeTab, activeView, profile, items, hasMore, selectedIds, slideSelections, filters]);
 
@@ -481,6 +585,23 @@ export default function App() {
       const trimmed = targetQuery.trim();
       if (!trimmed) return null;
 
+      const mySeq = ++inspectSeqRef.current;
+
+      if (inspectStartAbortRef.current) {
+        inspectStartAbortRef.current.abort();
+        inspectStartAbortRef.current = null;
+      }
+      if (activeInspectResolveRef.current) {
+        const prevResolve = activeInspectResolveRef.current;
+        activeInspectResolveRef.current = null;
+        prevResolve(null);
+      }
+      if (activeInspectJobIdRef.current) {
+        const prevJobId = activeInspectJobIdRef.current;
+        activeInspectJobIdRef.current = null;
+        void fetch(`/api/v1/inspect/${prevJobId}/cancel`, { method: 'POST' }).catch(() => {});
+      }
+
       setRecentPastedLinks((prev) => recordPastedLinksFromText(trimmed, prev).links);
       stopInspectListeners();
       setActiveView('studio');
@@ -489,6 +610,9 @@ export default function App() {
       setPlatform(targetPlatform);
       setQuery(trimmed);
       setActiveTab(targetTab);
+      if (!opts?.appendOnly) {
+        setInspectJob(null);
+      }
 
       const qKey = buildQueryKey(trimmed, targetPlatform);
       const isSameQuery = qKey === cacheQueryKey;
@@ -503,10 +627,39 @@ export default function App() {
         setSelectedIds(new Set());
       }
 
+      const startCtrl = new AbortController();
+      inspectStartAbortRef.current = startCtrl;
+
+      const makeSyntheticCancelledJob = (jobId = 'cancelled'): InspectJobStatus => ({
+        jobId,
+        status: 'cancelled',
+        platform: targetPlatform,
+        kind: 'profile',
+        tab: targetTab,
+        stageLabel: 'Cancelled by user',
+        percent: 0,
+        profile: opts?.existingProfile ?? null,
+        items: [],
+        hasMore: false,
+        createdAt: Date.now(),
+      });
+
       try {
-        const res = await fetch('/api/v1/inspect/start', {
+        // Expose an early resolver so tapping Abort Run while /start is still in flight
+        // immediately resolves runInspect and unblocks batch queues.
+        let earlyCancelled = false;
+        const earlyAbortPromise = new Promise<InspectJobStatus | null>((earlyResolve) => {
+          activeInspectResolveRef.current = (val) => {
+            earlyCancelled = true;
+            activeInspectResolveRef.current = null;
+            earlyResolve(val ?? makeSyntheticCancelledJob());
+          };
+        });
+
+        const startFetchPromise = fetch('/api/v1/inspect/start', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: startCtrl.signal,
           body: JSON.stringify({
             query: trimmed,
             limit: opts?.limitOverride || fetchLimit,
@@ -518,11 +671,47 @@ export default function App() {
           }),
         });
 
+        const winner = await Promise.race([
+          startFetchPromise.then((res) => ({ kind: 'response' as const, res })),
+          earlyAbortPromise.then((cancelledJob) => ({ kind: 'aborted' as const, cancelledJob })),
+        ]);
+
+        if (winner.kind === 'aborted' || earlyCancelled || mySeq !== inspectSeqRef.current) {
+          // If the server still receives/started the job, cancel it as soon as the jobId comes back.
+          void startFetchPromise
+            .then(async (res) => {
+              if (!res.ok) return;
+              const startedLate = (await res.json()) as InspectJobStatus;
+              if (startedLate?.jobId) {
+                await fetch(`/api/v1/inspect/${startedLate.jobId}/cancel`, { method: 'POST' });
+              }
+            })
+            .catch(() => {});
+          window.setTimeout(() => {
+            if (inspectStartAbortRef.current === startCtrl) {
+              startCtrl.abort();
+              inspectStartAbortRef.current = null;
+            }
+          }, 3000);
+          return winner.kind === 'aborted' ? winner.cancelledJob : makeSyntheticCancelledJob();
+        }
+
+        if (inspectStartAbortRef.current === startCtrl) {
+          inspectStartAbortRef.current = null;
+        }
+
+        const res = winner.res;
         const started = (await res.json()) as InspectJobStatus & { error?: string };
         if (!res.ok) {
           throw new Error(started.error || 'Failed to start lookup.');
         }
 
+        if (mySeq !== inspectSeqRef.current) {
+          void fetch(`/api/v1/inspect/${started.jobId}/cancel`, { method: 'POST' }).catch(() => {});
+          return makeSyntheticCancelledJob(started.jobId);
+        }
+
+        activeInspectJobIdRef.current = started.jobId;
         setInspectJob(started);
         setActiveTab(started.tab);
 
@@ -533,6 +722,16 @@ export default function App() {
             if (finished) return;
             finished = true;
             stopInspectListeners();
+            if (activeInspectJobIdRef.current === finalJob.jobId) {
+              activeInspectJobIdRef.current = null;
+            }
+            activeInspectResolveRef.current = null;
+
+            if (mySeq !== inspectSeqRef.current) {
+              resolve(finalJob);
+              return;
+            }
+
             setInspectJob(finalJob);
             setInspectLoading(false);
 
@@ -563,8 +762,13 @@ export default function App() {
                 }));
               }
 
+              const slug =
+                nextProfile?.username?.replace(/^@/, '').toLowerCase() ||
+                cleanHandlePreview(trimmed).toLowerCase() ||
+                trimmed.toLowerCase();
               const entry: HistoryEntry = {
-                id: `${finalJob.platform}:${cleanHandlePreview(trimmed).toLowerCase() || trimmed.toLowerCase()}`,
+                id: `${finalJob.platform}:${slug}`,
+                cacheKey: `${finalJob.platform}:${slug}:${finalJob.tab}`,
                 query: trimmed,
                 platform: finalJob.platform,
                 tab: finalJob.tab,
@@ -575,20 +779,38 @@ export default function App() {
                 lastFetchedAt: Date.now(),
               };
               void upsertHistoryEntry(entry).then(setHistory);
+              void saveCloudProfileSnapshot({
+                platform: finalJob.platform,
+                query: trimmed,
+                tab: finalJob.tab,
+                profile: nextProfile,
+                items: finalJob.items,
+                hasMore: finalJob.hasMore,
+                fetchedAt: entry.lastFetchedAt,
+              });
               void refreshSystemStatus();
               addToast(`Loaded ${finalJob.items.length} ${finalJob.platform} items`, 'success');
             } else if (finalJob.status === 'error') {
               const msg = finalJob.error || 'Lookup failed.';
               setInspectError(msg);
               addToast(msg, 'error');
-            } else if (finalJob.status === 'cancelled') {
-              addToast('Run aborted.', 'info');
             }
 
             resolve(finalJob);
           };
 
+          activeInspectResolveRef.current = (overrideJob) => {
+            finishJob(
+              overrideJob || {
+                ...started,
+                status: 'cancelled',
+                stageLabel: 'Cancelled by user',
+              }
+            );
+          };
+
           const handleUpdate = (jobState: InspectJobStatus) => {
+            if (finished || mySeq !== inspectSeqRef.current) return;
             setInspectJob(jobState);
             if (jobState.profile) setProfile(jobState.profile);
             if (!opts?.appendOnly && jobState.items.length > 0) {
@@ -600,9 +822,15 @@ export default function App() {
             }
           };
 
+          if (started.status !== 'running') {
+            handleUpdate(started);
+            return;
+          }
+
           const startPollingFallback = () => {
-            if (inspectPollRef.current || finished) return;
+            if (inspectPollRef.current || finished || mySeq !== inspectSeqRef.current) return;
             inspectPollRef.current = window.setInterval(async () => {
+              if (finished || mySeq !== inspectSeqRef.current) return;
               try {
                 const pollRes = await fetch(`/api/v1/inspect/${started.jobId}`);
                 if (!pollRes.ok) return;
@@ -618,6 +846,7 @@ export default function App() {
             const es = new EventSource(`/api/v1/inspect/${started.jobId}/events`);
             inspectEsRef.current = es;
             es.onmessage = (ev) => {
+              if (finished || mySeq !== inspectSeqRef.current) return;
               try {
                 const payload = JSON.parse(ev.data) as InspectJobStatus;
                 handleUpdate(payload);
@@ -628,14 +857,24 @@ export default function App() {
             es.onerror = () => {
               es.close();
               if (inspectEsRef.current === es) inspectEsRef.current = null;
-              if (!finished) startPollingFallback();
+              if (!finished && mySeq === inspectSeqRef.current) startPollingFallback();
             };
           } else {
             startPollingFallback();
           }
         });
       } catch (err) {
+        if (inspectStartAbortRef.current === startCtrl) {
+          inspectStartAbortRef.current = null;
+        }
+        activeInspectResolveRef.current = null;
         stopInspectListeners();
+        if (mySeq !== inspectSeqRef.current || (err instanceof Error && err.name === 'AbortError')) {
+          if (mySeq === inspectSeqRef.current) {
+            setInspectLoading(false);
+          }
+          return makeSyntheticCancelledJob();
+        }
         setInspectLoading(false);
         const msg = err instanceof Error ? err.message : 'Lookup failed.';
         setInspectError(msg);
@@ -710,19 +949,46 @@ export default function App() {
   }, [addToast, runInspect]);
 
   const handleCancelInspect = useCallback(async () => {
+    inspectSeqRef.current += 1;
+    batchAbortRef.current = true;
     stopInspectListeners();
+
+    const activeJobId = activeInspectJobIdRef.current || (inspectJob?.status === 'running' ? inspectJob.jobId : null);
+    activeInspectJobIdRef.current = null;
+
     setInspectLoading(false);
-    if (!inspectJob) return;
-    try {
-      const res = await fetch(`/api/v1/inspect/${inspectJob.jobId}/cancel`, { method: 'POST' });
-      if (res.ok) {
-        const updated = (await res.json()) as InspectJobStatus;
-        setInspectJob(updated);
-      }
-    } catch {
-      // ignore
+    setInspectJob((prev) =>
+      prev && prev.status === 'running'
+        ? { ...prev, status: 'cancelled', stageLabel: 'Cancelled by user' }
+        : prev
+    );
+    setBatchQueue((prev) =>
+      prev.map((b) => (b.status === 'running' || b.status === 'queued' ? { ...b, status: 'cancelled' } : b))
+    );
+
+    if (activeInspectResolveRef.current) {
+      const resolveActive = activeInspectResolveRef.current;
+      activeInspectResolveRef.current = null;
+      resolveActive(
+        inspectJob
+          ? { ...inspectJob, status: 'cancelled', stageLabel: 'Cancelled by user' }
+          : null
+      );
     }
-    addToast('Inspect run cancelled.', 'info');
+
+    addToast('Inspect run aborted.', 'info');
+
+    if (activeJobId) {
+      try {
+        const res = await fetch(`/api/v1/inspect/${activeJobId}/cancel`, { method: 'POST' });
+        if (res.ok) {
+          const updated = (await res.json()) as InspectJobStatus;
+          setInspectJob(updated);
+        }
+      } catch {
+        // ignore
+      }
+    }
   }, [addToast, inspectJob, stopInspectListeners]);
 
   const handlePlatformChange = useCallback(
@@ -746,10 +1012,72 @@ export default function App() {
         return;
       }
       if (query.trim()) {
-        void runInspect(query, platform, nextTab, { existingProfile: profile });
+        void fetchCloudProfileSnapshot({ platform, query, tab: nextTab }).then((snap) => {
+          if (snap && (snap.profile || snap.items.length > 0)) {
+            if (snap.profile) setProfile(snap.profile);
+            setItems(snap.items);
+            setHasMore(snap.hasMore);
+            setTabCache((tc) => ({
+              ...tc,
+              [nextTab]: { profile: snap.profile, items: snap.items, hasMore: snap.hasMore },
+            }));
+            addToast(`Restored ${snap.items.length} saved ${nextTab} from Supabase`, 'info');
+            return;
+          }
+          void runInspect(query, platform, nextTab, { existingProfile: profile });
+        });
       }
     },
-    [platform, profile, query, runInspect, tabCache]
+    [addToast, platform, profile, query, runInspect, tabCache]
+  );
+
+  const handleLoadSavedOrInspect = useCallback(
+    async (targetQuery: string, targetPlatform: PlatformType, targetTab?: InspectTab, cacheKey?: string) => {
+      const resolvedTab = targetTab || defaultTabForPlatform(targetPlatform);
+      const snap = await fetchCloudProfileSnapshot({
+        cacheKey,
+        platform: targetPlatform,
+        query: targetQuery,
+        tab: resolvedTab,
+      });
+      if (snap && (snap.profile || snap.items.length > 0)) {
+        inspectSeqRef.current += 1;
+        if (activeInspectResolveRef.current) {
+          const prevResolve = activeInspectResolveRef.current;
+          activeInspectResolveRef.current = null;
+          prevResolve(null);
+        }
+        if (activeInspectJobIdRef.current) {
+          const prevJobId = activeInspectJobIdRef.current;
+          activeInspectJobIdRef.current = null;
+          void fetch(`/api/v1/inspect/${prevJobId}/cancel`, { method: 'POST' }).catch(() => {});
+        }
+        stopInspectListeners();
+        setInspectLoading(false);
+        setInspectError(null);
+        setPlatform(snap.platform);
+        setQuery(snap.query || targetQuery);
+        setActiveTab(snap.tab);
+        setProfile(snap.profile);
+        setItems(snap.items);
+        setHasMore(snap.hasMore);
+        setSelectedIds(new Set());
+        setSlideSelections({});
+        setCacheQueryKey(buildQueryKey(snap.query || targetQuery, snap.platform));
+        setTabCache({
+          [snap.tab]: {
+            profile: snap.profile,
+            items: snap.items,
+            hasMore: snap.hasMore,
+          },
+        });
+        setActiveView('studio');
+        addToast(`Restored ${snap.items.length} saved items from Supabase`, 'success');
+        return;
+      }
+      void runInspect(targetQuery, targetPlatform, resolvedTab);
+    },
+    [addToast, runInspect, stopInspectListeners]
   );
 
   const handleSubmitBatch = useCallback(
@@ -787,18 +1115,29 @@ export default function App() {
           { appendOnly: i > 0 }
         );
 
+        const wasCancelled = batchAbortRef.current || job?.status === 'cancelled';
+
         setBatchQueue((prev) =>
-          prev.map((b) => {
-            if (b.id !== entry.id) return b;
-            if (!job || job.status === 'error') {
-              return { ...b, status: 'error', error: job?.error || 'Failed' };
+          prev.map((b, idx) => {
+            if (b.id === entry.id) {
+              if (wasCancelled) {
+                return { ...b, status: 'cancelled' };
+              }
+              if (!job || job.status === 'error') {
+                return { ...b, status: 'error', error: job?.error || 'Failed' };
+              }
+              return { ...b, status: 'done', itemsFound: job.items.length };
             }
-            if (job.status === 'cancelled') {
+            if (wasCancelled && idx > i && b.status === 'queued') {
               return { ...b, status: 'cancelled' };
             }
-            return { ...b, status: 'done', itemsFound: job.items.length };
+            return b;
           })
         );
+
+        if (wasCancelled) {
+          break;
+        }
       }
     },
     [addToast, platform, runInspect]
@@ -998,7 +1337,7 @@ export default function App() {
           const failedIds = new Set((finalJob.failures || []).map((f) => f.itemId));
           const succeeded = sourceItems.filter((it) => !failedIds.has(it.id));
           if (succeeded.length > 0 && !options.metadataOnly) {
-            void recordDownloadedItems(succeeded, options.destination || 'zip', options.slideSelections).then(
+            void recordDownloadedAndSync(succeeded, options.destination || 'zip', options.slideSelections).then(
               setDownloaded
             );
           }
@@ -1194,7 +1533,7 @@ export default function App() {
               });
 
           if (result.succeededItems.length > 0 && !effectiveOptions.metadataOnly) {
-            const nextRecs = await recordDownloadedItems(
+            const nextRecs = await recordDownloadedAndSync(
               result.succeededItems,
               'folder',
               effectiveOptions.slideSelections
@@ -1319,7 +1658,7 @@ export default function App() {
           const resToWrite = mediaResponse ?? (await fetchVerifiedNonHtmlResponse(proxyMediaUrl(finalUrl)));
           const subfolder = cleanHandlePreview(profile?.username || item.ownerUsername || item.channelName || query || platform || 'media');
           await writeBlobOrResponseToFolder(dirHandle, subfolder || null, filename, resToWrite);
-          const nextRecs = await recordDownloadedItems([item], 'folder');
+          const nextRecs = await recordDownloadedAndSync([item], 'folder');
           setDownloaded(nextRecs);
           addToast(`Saved ${filename} to "${dirHandle.name}/${subfolder || ''}"`, 'success');
           return;
@@ -1331,11 +1670,20 @@ export default function App() {
       await assertNonHtmlBlob(blob, filename);
       triggerBrowserBlobDownload(blob, filename);
 
-      const nextRecs = await recordDownloadedItems([item], 'single');
+      const nextRecs = await recordDownloadedAndSync([item], 'single');
       setDownloaded(nextRecs);
       addToast(`Saved ${filename} to Downloads`, 'success');
     },
-    [addToast, dirHandle, platform, profile?.username, query, settings.defaultDestination, settings.mastering]
+    [
+      addToast,
+      dirHandle,
+      platform,
+      profile?.username,
+      query,
+      recordDownloadedAndSync,
+      settings.defaultDestination,
+      settings.mastering,
+    ]
   );
 
   const handleQuickDownloadSingle = useCallback(
@@ -1575,9 +1923,11 @@ export default function App() {
       followersCount: profile.subscribersCount ?? profile.followersCount,
       pinnedAt: Date.now(),
     };
+    const wasPinned = bookmarks.some((b) => b.id === creator.id);
     const next = await toggleBookmarkRecord(creator);
     setBookmarks(next);
-  }, [platform, profile, query]);
+    void syncCloudBookmark(creator, wasPinned);
+  }, [bookmarks, platform, profile, query]);
 
   const activeJobCount =
     downloadJobs.filter((j) => j.status === 'queued' || j.status === 'processing').length +
@@ -1607,13 +1957,15 @@ export default function App() {
           folderName={dirHandle?.name || null}
           defaultDestination={settings.defaultDestination}
           onQuickLoad={(q, p, tab) => {
-            void runInspect(q, p, tab || defaultTabForPlatform(p));
+            void handleLoadSavedOrInspect(q, p, tab);
           }}
           onRemoveBookmark={(creator) => {
             void toggleBookmarkRecord(creator).then(setBookmarks);
+            void syncCloudBookmark(creator, true);
           }}
           onDeleteHistory={(id) => {
             void deleteHistoryEntry(id).then(() => setHistory((prev) => prev.filter((h) => h.id !== id)));
+            void deleteCloudHistory(id);
           }}
           onPickFolder={() => void handlePickFolder()}
           onOpenView={setActiveView}
@@ -1880,26 +2232,31 @@ export default function App() {
               bookmarks={bookmarks}
               downloaded={downloaded}
               onLoadLookup={(q, p, tab) => {
-                void runInspect(q, p, tab || defaultTabForPlatform(p));
+                void handleLoadSavedOrInspect(q, p, tab);
               }}
               onDeleteHistory={(id) => {
                 void deleteHistoryEntry(id).then(() =>
                   setHistory((prev) => prev.filter((h) => h.id !== id))
                 );
+                void deleteCloudHistory(id);
               }}
               onToggleBookmark={(creator) => {
+                const wasPinned = bookmarks.some((b) => b.id === creator.id);
                 void toggleBookmarkRecord(creator).then(setBookmarks);
+                void syncCloudBookmark(creator, wasPinned);
               }}
               onRemoveDownloaded={(key) => {
                 void removeDownloadedRecord(key).then(() =>
                   setDownloaded((prev) => prev.filter((d) => d.key !== key))
                 );
+                void deleteCloudDownloaded(key);
               }}
               onClearDownloaded={() => {
                 void clearDownloadedHistory().then(() => {
                   setDownloaded([]);
                   addToast('Cleared archived registry.', 'info');
                 });
+                void clearCloudDownloaded();
               }}
               onExportBackup={async () => {
                 const json = await exportStudioBackup();
@@ -1922,6 +2279,11 @@ export default function App() {
                   setBookmarks(restored.bookmarks);
                   setDownloaded(restored.downloaded);
                   if (restored.settings) setSettings(restored.settings);
+                  await Promise.all([
+                    ...restored.bookmarks.map((b) => syncCloudBookmark(b, false)),
+                    syncCloudDownloaded(restored.downloaded),
+                    restored.settings ? syncCloudStudioState({ settings: restored.settings }) : Promise.resolve(),
+                  ]);
                   addToast('Backup imported successfully', 'success');
                 } catch {
                   addToast('Invalid backup JSON file', 'error');
@@ -1998,6 +2360,55 @@ export default function App() {
                   setPoolBusy(false);
                 }
               }}
+              syncBusy={syncBusy}
+              onSyncNow={async () => {
+                setSyncBusy(true);
+                try {
+                  await Promise.all([
+                    ...bookmarks.map((b) => syncCloudBookmark(b, false)),
+                    syncCloudDownloaded(downloaded),
+                    syncCloudStudioState({ settings }),
+                    query.trim() && (profile || items.length > 0)
+                      ? saveCloudProfileSnapshot({
+                          platform,
+                          query,
+                          tab: activeTab,
+                          profile,
+                          items,
+                          hasMore,
+                        })
+                      : Promise.resolve(null),
+                  ]);
+                  const cloud = await fetchCloudBootstrap();
+                  if (cloud && cloud.configured && cloud.connected) {
+                    const merged = await mergeCloudStudioData({
+                      history: cloud.history,
+                      bookmarks: cloud.bookmarks,
+                      downloaded: cloud.downloaded,
+                    });
+                    setHistory(merged.history);
+                    setBookmarks(merged.bookmarks);
+                    setDownloaded(merged.downloaded);
+                    if (!profile && items.length === 0 && cloud.activeSnapshot) {
+                      const snap = cloud.activeSnapshot;
+                      setPlatform(snap.platform);
+                      setQuery(snap.query);
+                      setActiveTab(snap.tab);
+                      setProfile(snap.profile);
+                      setItems(snap.items);
+                      setHasMore(snap.hasMore);
+                    }
+                    addToast('Synced local workspace with Supabase', 'success');
+                  } else {
+                    addToast(cloud?.error || 'Supabase sync unavailable', 'error');
+                  }
+                  await refreshSystemStatus();
+                } catch {
+                  addToast('Failed to sync with Supabase', 'error');
+                } finally {
+                  setSyncBusy(false);
+                }
+              }}
             />
           )}
         </main>
@@ -2040,7 +2451,7 @@ export default function App() {
         }}
         onResolvedStream={applyResolvedStreamUrl}
         onMarkDownloaded={(it) => {
-          void recordDownloadedItems([it], 'single').then(setDownloaded);
+          void recordDownloadedAndSync([it], 'single').then(setDownloaded);
         }}
         onSaveMediaFile={async (it, mediaUrl, fname, mediaExt) => {
           try {

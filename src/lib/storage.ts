@@ -253,6 +253,64 @@ export async function loadStudioData(): Promise<{
   return { history, bookmarks, downloaded };
 }
 
+export async function mergeCloudStudioData(cloud: {
+  history: HistoryEntry[];
+  bookmarks: SavedCreator[];
+  downloaded: DownloadedRecord[];
+}): Promise<{
+  history: HistoryEntry[];
+  bookmarks: SavedCreator[];
+  downloaded: DownloadedRecord[];
+}> {
+  const local = await loadStudioData();
+
+  const historyMap = new Map<string, HistoryEntry>();
+  for (const h of local.history) historyMap.set(h.id, h);
+  for (const h of cloud.history) {
+    const prev = historyMap.get(h.id);
+    if (!prev || h.lastFetchedAt >= prev.lastFetchedAt) {
+      historyMap.set(h.id, h);
+    }
+  }
+  const mergedHistory = Array.from(historyMap.values())
+    .sort((a, b) => b.lastFetchedAt - a.lastFetchedAt)
+    .slice(0, 80);
+
+  const bookmarkMap = new Map<string, SavedCreator>();
+  for (const b of local.bookmarks) bookmarkMap.set(b.id, b);
+  for (const b of cloud.bookmarks) {
+    const prev = bookmarkMap.get(b.id);
+    if (!prev || b.pinnedAt >= prev.pinnedAt) {
+      bookmarkMap.set(b.id, b);
+    }
+  }
+  const mergedBookmarks = Array.from(bookmarkMap.values()).sort((a, b) => b.pinnedAt - a.pinnedAt);
+
+  const downloadedMap = new Map<string, DownloadedRecord>();
+  for (const d of local.downloaded) downloadedMap.set(d.key, d);
+  for (const d of cloud.downloaded) {
+    const prev = downloadedMap.get(d.key);
+    if (!prev || d.downloadedAt >= prev.downloadedAt) {
+      downloadedMap.set(d.key, d);
+    }
+  }
+  const mergedDownloaded = Array.from(downloadedMap.values()).sort(
+    (a, b) => b.downloadedAt - a.downloadedAt
+  );
+
+  await Promise.all([
+    putManyToStore('history', mergedHistory),
+    putManyToStore('bookmarks', mergedBookmarks),
+    putManyToStore('downloaded', mergedDownloaded),
+  ]);
+
+  return {
+    history: mergedHistory,
+    bookmarks: mergedBookmarks,
+    downloaded: mergedDownloaded,
+  };
+}
+
 export async function upsertHistoryEntry(entry: HistoryEntry): Promise<HistoryEntry[]> {
   const existing = await getAllFromStore<HistoryEntry>('history');
   const filtered = existing.filter((h) => h.id !== entry.id);

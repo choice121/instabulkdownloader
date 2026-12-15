@@ -643,7 +643,8 @@ async function fetchSinglePostDirect(
         };
       }
     }
-  } catch {
+  } catch (err) {
+    if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
     // ignore embed parse errors
   }
 
@@ -815,6 +816,9 @@ export function startInspectJob(
   const listeners = new Set<(job: InspectJobStatus) => void>();
   const onRunStart = (info: RunStartInfo) => {
     runs.push(info);
+    if (controller.signal.aborted) {
+      void apifyPool.abortRun(info.runId, info.token);
+    }
   };
 
   if (detectedPlatform === 'tiktok') {
@@ -869,7 +873,7 @@ export function startInspectJob(
           }
         );
 
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || job.status === 'cancelled') return;
         if (result.profile) job.profile = result.profile;
         job.items = result.items.slice(0, desiredLimit);
         job.hasMore = result.hasMore;
@@ -878,10 +882,12 @@ export function startInspectJob(
         job.status = 'done';
         emitInspectUpdate(entry);
       } catch (err) {
-        if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
-          job.status = 'cancelled';
-          job.stageLabel = 'Fetch cancelled';
-          emitInspectUpdate(entry);
+        if (controller.signal.aborted || job.status === 'cancelled' || (err instanceof Error && err.name === 'AbortError')) {
+          if (job.status !== 'cancelled') {
+            job.status = 'cancelled';
+            job.stageLabel = 'Fetch cancelled';
+            emitInspectUpdate(entry);
+          }
           return;
         }
         job.status = 'error';
@@ -952,7 +958,7 @@ export function startInspectJob(
           }
         );
 
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || job.status === 'cancelled') return;
         if (result.profile) job.profile = result.profile;
         job.items = result.items.slice(0, desiredLimit);
         job.hasMore = result.hasMore;
@@ -961,10 +967,12 @@ export function startInspectJob(
         job.status = 'done';
         emitInspectUpdate(entry);
       } catch (err) {
-        if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
-          job.status = 'cancelled';
-          job.stageLabel = 'Fetch cancelled';
-          emitInspectUpdate(entry);
+        if (controller.signal.aborted || job.status === 'cancelled' || (err instanceof Error && err.name === 'AbortError')) {
+          if (job.status !== 'cancelled') {
+            job.status = 'cancelled';
+            job.stageLabel = 'Fetch cancelled';
+            emitInspectUpdate(entry);
+          }
           return;
         }
         job.status = 'error';
@@ -1099,7 +1107,7 @@ export function startInspectJob(
         { signal: controller.signal, onRunStart }
       );
 
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || job.status === 'cancelled') return;
 
       if (effectiveTab === 'posts') {
         job.items = mergeUniqueMedia(initialPosts, mediaRes.items).slice(0, desiredLimit);
@@ -1116,10 +1124,12 @@ export function startInspectJob(
       job.status = 'done';
       emitInspectUpdate(entry);
     } catch (err) {
-      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
-        job.status = 'cancelled';
-        job.stageLabel = 'Fetch cancelled';
-        emitInspectUpdate(entry);
+      if (controller.signal.aborted || job.status === 'cancelled' || (err instanceof Error && err.name === 'AbortError')) {
+        if (job.status !== 'cancelled') {
+          job.status = 'cancelled';
+          job.stageLabel = 'Fetch cancelled';
+          emitInspectUpdate(entry);
+        }
         return;
       }
       job.status = 'error';

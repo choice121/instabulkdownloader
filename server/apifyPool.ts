@@ -414,6 +414,11 @@ class ApifyTokenPool {
 
     onRunStart?.({ runId: run.id, token: state.token, actorId });
 
+    if (signal?.aborted) {
+      void this.abortRun(run.id, state.token);
+      throw createAbortError('Job cancelled');
+    }
+
     const onAbort = () => {
       void this.abortRun(run!.id, state.token);
     };

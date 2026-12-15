@@ -2,6 +2,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Cloud,
   Copy,
   Cookie,
   Cpu,
@@ -46,6 +47,8 @@ interface SettingsViewProps {
   onResetPool: () => void;
   onReloadPool: () => void;
   onClearCookies: (platform?: PlatformType) => Promise<void>;
+  onSyncNow?: () => Promise<void>;
+  syncBusy?: boolean;
 }
 
 export function SettingsView({
@@ -65,6 +68,8 @@ export function SettingsView({
   onResetPool,
   onReloadPool,
   onClearCookies,
+  onSyncNow,
+  syncBusy = false,
 }: SettingsViewProps) {
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [copiedOrigin, setCopiedOrigin] = useState(false);
@@ -173,6 +178,56 @@ export function SettingsView({
                 ? `v${systemStatus.ffmpeg.version} ready`
                 : 'FFmpeg unavailable'}
             </p>
+          </div>
+        </div>
+      </section>
+
+      {/* Supabase Cloud Persistence */}
+      <section className="surface-card space-y-3 rounded-xl p-4 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <Cloud className="h-4 w-4 accent-text" />
+            <div>
+              <h2 className="font-display text-sm font-bold text-[var(--text-primary)]">
+                Cross-Device Cloud Sync (Supabase)
+              </h2>
+              <p className="text-[11px] text-[var(--text-muted)]">
+                {systemStatus?.supabase?.connected
+                  ? `Connected to isolated "${systemStatus.supabase.schema}" schema · ${systemStatus.supabase.counts?.profiles ?? 0} saved profile snapshots, ${systemStatus.supabase.counts?.bookmarks ?? 0} pinned creators, ${systemStatus.supabase.counts?.downloaded ?? 0} archived items.`
+                  : systemStatus?.supabase?.configured
+                    ? `Supabase error: ${systemStatus.supabase.error || 'Unable to connect'}`
+                    : 'Not configured yet — set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in server Secrets / .env to persist fetched profiles across every device and import.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span
+              className={`rounded-md px-2 py-1 font-mono text-[11px] font-semibold ${
+                systemStatus?.supabase?.connected
+                  ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                  : systemStatus?.supabase?.configured
+                    ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400'
+                    : 'bg-[var(--bg-subtle)] text-[var(--text-muted)]'
+              }`}
+            >
+              {systemStatus?.supabase?.connected
+                ? `Synced (${systemStatus.supabase.schema})`
+                : systemStatus?.supabase?.configured
+                  ? 'Reconnect Needed'
+                  : 'Local IndexedDB Only'}
+            </span>
+            {onSyncNow && (
+              <button
+                type="button"
+                disabled={syncBusy || !systemStatus?.supabase?.configured}
+                onClick={() => void onSyncNow()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-1.5 font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent)] disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${syncBusy ? 'animate-spin' : ''}`} />
+                <span>Sync Now</span>
+              </button>
+            )}
           </div>
         </div>
       </section>

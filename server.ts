@@ -60,6 +60,21 @@ import {
   setPlatformSessionCookies,
   validateExternalMediaTargetUrl,
 } from './server/ytdlpEngine';
+import {
+  clearDownloadedInCloud,
+  deleteBookmarkInCloud,
+  deleteDownloadedInCloud,
+  deleteFetchedProfileSnapshot,
+  getFetchedProfileSnapshot,
+  getSupabaseSyncStatus,
+  isSupabaseConfigured,
+  pullFullCloudBootstrap,
+  saveStudioStateInCloud,
+  upsertBookmarkInCloud,
+  upsertDownloadedInCloud,
+  upsertFetchedProfileSnapshot,
+  type CloudWorkspaceMeta,
+} from './server/supabaseSync';
 import type {
   DownloadOptions,
   InspectTab,
@@ -98,14 +113,15 @@ async function startServer() {
     next();
   });
 
-  // Health & Direct Engine + Apify token pool summary (never returns raw secrets)
+  // Health & Direct Engine + Apify token pool + Supabase cloud sync summary (never returns raw secrets)
   app.get('/api/v1/system/status', async (_req, res) => {
     await apifyPool.initVault();
-    const [summary, ffmpeg, ytdlp, processing] = await Promise.all([
+    const [summary, ffmpeg, ytdlp, processing, supabase] = await Promise.all([
       Promise.resolve(apifyPool.getSummary()),
       getFfmpegStatus(),
       getYtdlpStatus(),
       getProcessingCapabilities(getWorkerPoolStats()),
+      getSupabaseSyncStatus(),
     ]);
     res.json({
       ok: true,
@@ -113,8 +129,144 @@ async function startServer() {
       ffmpeg,
       ytdlp,
       processing,
+      supabase,
       apify: summary,
     });
+  });
+
+  // Cloud Sync (Supabase isolated `mba` schema) endpoints
+  app.get('/api/v1/sync/status', async (_req, res) => {
+    const status = await getSupabaseSyncStatus();
+    res.json(status);
+  });
+
+  app.get('/api/v1/sync/bootstrap', async (_req, res) => {
+    const data = await pullFullCloudBootstrap();
+    res.json(data);
+  });
+
+  app.get('/api/v1/sync/profile', async (req, res) => {
+    try {
+      const cacheKey = typeof req.query.cacheKey === 'string' ? req.query.cacheKey : undefined;
+      const platform = typeof req.query.platform === 'string' ? (req.query.platform as PlatformType) : undefined;
+      const query = typeof req.query.query === 'string' ? req.query.query : undefined;
+      const tab = typeof req.query.tab === 'string' ? (req.query.tab as InspectTab) : undefined;
+
+      const snapshot = await getFetchedProfileSnapshot({ cacheKey, platform, query, tab });
+      if (!snapshot) {
+        return res.status(404).json({ error: 'Saved profile snapshot not found.' });
+      }
+      return res.json(snapshot);
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load profile snapshot.' });
+    }
+  });
+
+  app.post('/api/v1/sync/profile', async (req, res) => {
+    try {
+      if (!isSupabaseConfigured()) {
+        return res.json({ ok: false, configured: false });
+      }
+      const { platform, query, tab = 'posts', profile = null, items = [], hasMore = false, fetchedAt } =
+        (req.body || {}) as {
+          platform?: PlatformType;
+          query?: string;
+          tab?: InspectTab;
+          profile?: import('./src/types/instagram').InstagramProfile | null;
+          items?: InstagramMediaItem[];
+          hasMore?: boolean;
+          fetchedAt?: number;
+        };
+      const snapshot = await upsertFetchedProfileSnapshot({
+        platform: platform === 'youtube' || platform === 'tiktok' ? platform : 'instagram',
+        query: String(query || ''),
+        tab,
+        profile,
+        items: Array.isArray(items) ? items : [],
+        hasMore: Boolean(hasMore),
+        fetchedAt,
+      });
+      return res.json({ ok: true, configured: true, snapshot });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save profile snapshot.' });
+    }
+  });
+
+  app.delete('/api/v1/sync/history/:id', async (req, res) => {
+    try {
+      await deleteFetchedProfileSnapshot(req.params.id);
+      return res.json({ ok: true });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete history entry.' });
+    }
+  });
+
+  app.post('/api/v1/sync/bookmark', async (req, res) => {
+    try {
+      const { creator, remove } = (req.body || {}) as {
+        creator?: import('./src/types/instagram').SavedCreator;
+        remove?: boolean;
+      };
+      if (!creator?.id) {
+        return res.status(400).json({ error: 'Missing creator payload.' });
+      }
+      if (remove) {
+        await deleteBookmarkInCloud(creator.id);
+      } else {
+        await upsertBookmarkInCloud(creator);
+      }
+      return res.json({ ok: true });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to sync bookmark.' });
+    }
+  });
+
+  app.post('/api/v1/sync/downloaded', async (req, res) => {
+    try {
+      const { records } = (req.body || {}) as {
+        records?: import('./src/types/instagram').DownloadedRecord[];
+      };
+      if (Array.isArray(records) && records.length > 0) {
+        await upsertDownloadedInCloud(records);
+      }
+      return res.json({ ok: true });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to sync downloaded records.' });
+    }
+  });
+
+  app.delete('/api/v1/sync/downloaded/:key', async (req, res) => {
+    try {
+      await deleteDownloadedInCloud(req.params.key);
+      return res.json({ ok: true });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete downloaded record.' });
+    }
+  });
+
+  app.delete('/api/v1/sync/downloaded', async (_req, res) => {
+    try {
+      await clearDownloadedInCloud();
+      return res.json({ ok: true });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to clear downloaded records.' });
+    }
+  });
+
+  app.post('/api/v1/sync/state', async (req, res) => {
+    try {
+      if (!isSupabaseConfigured()) {
+        return res.json({ ok: false, configured: false });
+      }
+      const { settings, workspaceMeta } = (req.body || {}) as {
+        settings?: import('./src/types/instagram').StudioSettings;
+        workspaceMeta?: CloudWorkspaceMeta;
+      };
+      await saveStudioStateInCloud({ settings, workspaceMeta });
+      return res.json({ ok: true, configured: true });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save studio state.' });
+    }
   });
 
   // Live video-processing engine capabilities & worker pool state
@@ -291,6 +443,25 @@ async function startServer() {
           includeSubtitles: Boolean(includeSubtitles),
         }
       );
+
+      if (isSupabaseConfigured()) {
+        const unsub = subscribeInspectJob(job.jobId, (updated) => {
+          if (updated.status === 'done') {
+            unsub();
+            void upsertFetchedProfileSnapshot({
+              platform: updated.platform,
+              query: String(query || ''),
+              tab: updated.tab,
+              profile: updated.profile,
+              items: updated.items,
+              hasMore: updated.hasMore,
+            }).catch(() => {});
+          } else if (updated.status !== 'running') {
+            unsub();
+          }
+        });
+      }
+
       return res.json(job);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Invalid Instagram, YouTube, or TikTok URL.';

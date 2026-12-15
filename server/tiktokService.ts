@@ -427,7 +427,8 @@ async function fetchTikwmJson<T = any>(endpoint: string, signal?: AbortSignal): 
     const json = (await res.json()) as { code?: number; data?: T };
     if (json.code !== 0 || !json.data) return null;
     return json.data;
-  } catch {
+  } catch (err) {
+    if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
     return null;
   }
 }
@@ -697,7 +698,8 @@ export async function resolveTikTokNoWatermarkUrls(
           });
           const normalized = normalizeYtdlpTikTokItem(ytJson, 'tiktoks', it.ownerUsername);
           resolvedUrl = normalized?.downloadUrl || normalized?.videoUrl;
-        } catch {
+        } catch (err) {
+          if (options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
           // fall through to Tier 2 if Apify exists
         }
       }
@@ -713,8 +715,14 @@ export async function resolveTikTokNoWatermarkUrls(
 
   await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, items.length)) }, () => worker()));
 
+  if (options.signal?.aborted) {
+    const err = new Error('Job cancelled');
+    err.name = 'AbortError';
+    throw err;
+  }
+
   const remaining = items.filter((it) => !resolved.has(it.id) && !resolved.has(it.shortcode));
-  if (remaining.length === 0 || !apifyPool.hasTokens() || options.signal?.aborted) {
+  if (remaining.length === 0 || !apifyPool.hasTokens()) {
     return resolved;
   }
 

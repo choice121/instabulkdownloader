@@ -409,6 +409,7 @@ export interface StudioSettings {
 
 export interface HistoryEntry {
   id: string;
+  cacheKey?: string;
   query: string;
   platform: PlatformType;
   tab: InspectTab;
@@ -488,6 +489,18 @@ export interface SystemStatusResponse {
         updatedAt?: number;
       }
     >;
+  };
+  supabase?: {
+    configured: boolean;
+    connected: boolean;
+    schema: string;
+    error?: string | null;
+    counts?: {
+      profiles: number;
+      bookmarks: number;
+      downloaded: number;
+    };
+    lastUpdatedAt?: string | null;
   };
   apify: {
     configured: boolean;

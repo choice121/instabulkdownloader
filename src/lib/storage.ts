@@ -15,7 +15,8 @@ import type {
 
 const DB_NAME = 'mba_studio_db';
 const DB_VERSION = 3;
-const SETTINGS_STORAGE_KEY = 'mba-studio-settings-v7';
+const SETTINGS_STORAGE_KEY = 'mba-studio-settings-v8';
+const LEGACY_V7_KEY = 'mba-studio-settings-v7';
 const LEGACY_V6_KEY = 'mba-studio-settings-v6';
 const LEGACY_V5_KEY = 'mba-studio-settings-v5';
 
@@ -28,13 +29,13 @@ export const DEFAULT_MASTERING_OPTIONS: MasteringOptions = {
   aspectRatio: 'original',
   framingMode: 'blur-pad',
   colorGrade: 'none',
-  normalizeLoudness: true,
+  normalizeLoudness: false,
   stabilize: false,
   trimEdgesSec: 0,
-  audioMode: 'original',
+  audioMode: 'mute',
   burnSubtitles: false,
   overlayText: '',
-  crf: 21,
+  crf: 23,
   brandWatermarkEnabled: true,
   brandWatermarkText: 'choice properties',
   brandWatermarkOpacity: 0.48,
@@ -46,18 +47,18 @@ export const DEFAULT_MASTERING_OPTIONS: MasteringOptions = {
   ctaStyle: 'frosted-dark',
   ctaDelaySec: 1.0,
   autoVaryPerVideo: false,
-  adaptiveAnalysis: true,
+  adaptiveAnalysis: false,
   allowPassthroughWhenClean: true,
   codec: 'h264',
   preset: 'veryfast',
   denoise: 'off',
   sharpen: 'off',
-  audioNormMode: 'auto',
+  audioNormMode: 'off',
   audioDenoise: 'off',
   preserveChronology: true,
   transitionStyle: 'none',
   targetFps: null,
-  maxResolutionHeight: null,
+  maxResolutionHeight: 1080,
   runQa: false,
 };
 
@@ -96,7 +97,10 @@ export function loadSettingsSync(): StudioSettings {
       };
     }
 
-    const legacyRaw = localStorage.getItem(LEGACY_V6_KEY) || localStorage.getItem(LEGACY_V5_KEY);
+    const legacyRaw =
+      localStorage.getItem(LEGACY_V7_KEY) ||
+      localStorage.getItem(LEGACY_V6_KEY) ||
+      localStorage.getItem(LEGACY_V5_KEY);
     if (legacyRaw) {
       const legacy = JSON.parse(legacyRaw) as Partial<StudioSettings>;
       const legacyMastering = legacy.mastering || ({} as Partial<MasteringOptions>);
@@ -107,8 +111,14 @@ export function loadSettingsSync(): StudioSettings {
         mastering: {
           ...DEFAULT_MASTERING_OPTIONS,
           ...legacyMastering,
-          crf: 21,
+          // Enforce audio drop & compact low-data defaults on upgrade
+          audioMode: 'mute',
+          normalizeLoudness: false,
+          audioNormMode: 'off',
+          adaptiveAnalysis: false,
+          crf: 23,
           preset: 'veryfast',
+          maxResolutionHeight: legacyMastering.maxResolutionHeight ?? 1080,
           denoise: 'off',
           sharpen: 'off',
           runQa: false,

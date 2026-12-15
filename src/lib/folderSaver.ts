@@ -418,6 +418,18 @@ async function writeRelativeFile(
   }
 }
 
+function isClientMasteringActive(mastering?: DownloadOptions['mastering']): boolean {
+  if (!mastering) return false;
+  return (
+    mastering.profile !== 'passthrough' ||
+    (mastering.audioMode !== undefined && mastering.audioMode !== 'original') ||
+    Boolean(mastering.maxResolutionHeight) ||
+    Boolean(mastering.brandWatermarkEnabled && mastering.brandWatermarkText?.trim()) ||
+    Boolean(mastering.ctaEnabled && (mastering.ctaLine1?.trim() || mastering.ctaLine2?.trim())) ||
+    Boolean(mastering.overlayText?.trim())
+  );
+}
+
 export async function runDirectFolderSave(
   rootHandle: FileSystemDirectoryHandleLike,
   items: InstagramMediaItem[],
@@ -509,13 +521,8 @@ export async function runDirectFolderSave(
   callbacks.onUpdate({ ...status });
 
   const succeededItemIndices = new Set<number>();
-  const masteringActive = Boolean(
-    options.mastering &&
-      (options.mastering.profile !== 'passthrough' ||
-        (options.mastering.brandWatermarkEnabled && options.mastering.brandWatermarkText?.trim()) ||
-        (options.mastering.ctaEnabled && (options.mastering.ctaLine1?.trim() || options.mastering.ctaLine2?.trim())))
-  );
-  const concurrency = masteringActive ? 2 : 3;
+  const masteringActive = isClientMasteringActive(options.mastering);
+  const concurrency = masteringActive ? 3 : 4;
   let cursor = 0;
 
   const worker = async () => {
@@ -963,7 +970,9 @@ export async function downloadFileChunked(
     parts.push(firstArrayBuf);
     loaded = firstBuf.byteLength;
     chunkIndex = 1;
-    if (firstRes.status === 206 && total > loaded) {
+    // Skip IndexedDB checkpoint writes for compact files <= 24 MB to eliminate disk I/O overhead
+    const shouldPersistChunks = firstRes.status === 206 && total > 24 * 1024 * 1024 && total > loaded;
+    if (shouldPersistChunks) {
       cacheEnabled = await saveChunkToCache(
         {
           url,
@@ -977,6 +986,8 @@ export async function downloadFileChunked(
         0,
         firstArrayBuf
       );
+    } else if (total > 0 && total <= 24 * 1024 * 1024) {
+      cacheEnabled = false;
     }
     opts?.onProgress?.(loaded, total || loaded, false);
 
@@ -986,71 +997,81 @@ export async function downloadFileChunked(
     }
   }
 
-  // Fetch remaining byte ranges sequentially, checkpointing each completed chunk
+  // Fetch remaining byte ranges with 2x parallel range prefetch (stays well under 32 MB proxy cap per request)
   if (total > loaded) {
     while (loaded < total) {
       if (opts?.signal?.aborted) {
         throw Object.assign(new Error('Download paused — progress saved.'), { name: 'AbortError' });
       }
-      const start = loaded;
-      const end = Math.min(total - 1, start + chunkSize - 1);
-      
-      let res: Response;
+      const batch: Array<{ start: number; end: number }> = [];
+      let cursorOffset = loaded;
+      for (let k = 0; k < 2 && cursorOffset < total; k++) {
+        const start = cursorOffset;
+        const end = Math.min(total - 1, start + chunkSize - 1);
+        batch.push({ start, end });
+        cursorOffset = end + 1;
+      }
+
+      let responses: Response[];
       try {
-        res = await fetchRange(start, end);
+        responses = await Promise.all(batch.map((c) => fetchRange(c.start, c.end)));
       } catch (err) {
         if (opts?.signal?.aborted) {
           throw Object.assign(new Error('Download paused — progress saved.'), { name: 'AbortError' });
         }
-        // Network dropped mid-loop — pause gracefully with saved progress intact
         throw Object.assign(new Error('Network offline or unstable. Tap Resume ZIP to continue where it stopped.'), {
           name: 'AbortError',
         });
       }
 
-      const contentRange = res.headers.get('content-range');
-      if (contentRange) {
-        const m = contentRange.match(/\/(\d+)$/);
-        const serverTotal = m ? Number.parseInt(m[1], 10) : total;
-        if (serverTotal !== total) {
-          await clearCachedDownload(url);
-          throw new Error('Archive updated on server. Please tap Download again.');
+      let gotFull200 = false;
+      for (const res of responses) {
+        const contentRange = res.headers.get('content-range');
+        if (contentRange) {
+          const m = contentRange.match(/\/(\d+)$/);
+          const serverTotal = m ? Number.parseInt(m[1], 10) : total;
+          if (serverTotal !== total) {
+            await clearCachedDownload(url);
+            throw new Error('Archive updated on server. Please tap Download again.');
+          }
         }
+        if (res.status === 200) {
+          const fullBuf = new Uint8Array(await res.arrayBuffer());
+          parts = [fullBuf.slice().buffer];
+          loaded = fullBuf.byteLength;
+          total = loaded;
+          opts?.onProgress?.(loaded, total, false);
+          gotFull200 = true;
+          break;
+        }
+        const buf = new Uint8Array(await res.arrayBuffer());
+        if (buf.byteLength === 0) {
+          throw Object.assign(new Error('Connection interrupted. Tap Resume ZIP to continue.'), {
+            name: 'AbortError',
+          });
+        }
+        const chunkBuf = buf.slice().buffer;
+        parts.push(chunkBuf);
+        loaded += buf.byteLength;
+        const myChunkIdx = chunkIndex++;
+        if (cacheEnabled) {
+          cacheEnabled = await saveChunkToCache(
+            {
+              url,
+              fileName,
+              totalSize: total,
+              chunkSize,
+              chunkCount: chunkIndex,
+              completedBytes: loaded,
+              updatedAt: Date.now(),
+            },
+            myChunkIdx,
+            chunkBuf
+          );
+        }
+        opts?.onProgress?.(loaded, total, resumed);
       }
-      if (res.status === 200) {
-        const fullBuf = new Uint8Array(await res.arrayBuffer());
-        parts = [fullBuf.slice().buffer];
-        loaded = fullBuf.byteLength;
-        total = loaded;
-        opts?.onProgress?.(loaded, total, false);
-        break;
-      }
-      const buf = new Uint8Array(await res.arrayBuffer());
-      if (buf.byteLength === 0) {
-        throw Object.assign(new Error('Connection interrupted. Tap Resume ZIP to continue.'), {
-          name: 'AbortError',
-        });
-      }
-      const chunkBuf = buf.slice().buffer;
-      parts.push(chunkBuf);
-      loaded += buf.byteLength;
-      const myChunkIdx = chunkIndex++;
-      if (cacheEnabled) {
-        cacheEnabled = await saveChunkToCache(
-          {
-            url,
-            fileName,
-            totalSize: total,
-            chunkSize,
-            chunkCount: chunkIndex,
-            completedBytes: loaded,
-            updatedAt: Date.now(),
-          },
-          myChunkIdx,
-          chunkBuf
-        );
-      }
-      opts?.onProgress?.(loaded, total, resumed);
+      if (gotFull200) break;
     }
   }
 
@@ -1068,7 +1089,7 @@ export async function downloadFileChunked(
     throw new Error('Archive was empty (0 bytes).');
   }
   triggerBrowserBlobDownload(blob, fileName);
-  // Clear cached chunks after verified save handoff
+  // Clear cached chunks immediately after verified save handoff
   void clearCachedDownload(url);
 }
 
@@ -1159,12 +1180,7 @@ export async function runDirectBrowserDownloads(
   callbacks.onUpdate({ ...status });
 
   const succeededItemIndices = new Set<number>();
-  const masteringActive = Boolean(
-    options.mastering &&
-      (options.mastering.profile !== 'passthrough' ||
-        (options.mastering.brandWatermarkEnabled && options.mastering.brandWatermarkText?.trim()) ||
-        (options.mastering.ctaEnabled && (options.mastering.ctaLine1?.trim() || options.mastering.ctaLine2?.trim())))
-  );
+  const masteringActive = isClientMasteringActive(options.mastering);
 
   // Serialize browser download triggers gently without blocking the encoding workers
   let downloadTriggerChain = Promise.resolve();
@@ -1180,7 +1196,7 @@ export async function runDirectBrowserDownloads(
     );
   };
 
-  const concurrency = masteringActive ? 2 : 3;
+  const concurrency = masteringActive ? 3 : 4;
   let cursor = 0;
 
   const worker = async () => {

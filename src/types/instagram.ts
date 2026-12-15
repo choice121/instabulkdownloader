@@ -318,6 +318,16 @@ export interface FailedFileEntry {
   archivePath: string;
 }
 
+export interface StagedReadyFile {
+  index: number;
+  fileName: string;
+  archivePath: string;
+  size: number;
+  url: string;
+  ext: string;
+  cacheHit?: boolean;
+}
+
 export interface DownloadJobStatus {
   jobId: string;
   status: 'queued' | 'processing' | 'ready' | 'error' | 'cancelled';
@@ -328,6 +338,8 @@ export interface DownloadJobStatus {
   processedFiles: number;
   failedFiles: number;
   failures?: FailedFileEntry[];
+  readyFiles?: StagedReadyFile[];
+  cacheHits?: number;
   bytesDownloaded: number;
   speedBps: number;
   percent: number;

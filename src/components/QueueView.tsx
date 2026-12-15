@@ -190,13 +190,19 @@ export function QueueView({
                             · {formatBytes(job.bytesDownloaded)}
                           </span>
                         )}
+                        {(job.cacheHits ?? 0) > 0 && (
+                          <span className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                            {' '}
+                            · {job.cacheHits} cached
+                          </span>
+                        )}
                         {isRunning && job.speedBps > 0 && (
                           <span className="font-mono tabular-nums"> · {formatSpeed(job.speedBps)}</span>
                         )}
                       </p>
                       {isRunning && isServerJob && (
                         <p className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
-                          Running in background — safe to close browser. Downloads straight to your device when ready.
+                          Running in background — completed clips appear below immediately to save without waiting.
                         </p>
                       )}
                     </div>
@@ -347,13 +353,47 @@ export function QueueView({
                     <p className="text-xs font-medium text-amber-700 dark:text-amber-400">{jobErrorMsg}</p>
                   )}
 
+                  {isRunning && isServerJob && job.readyFiles && job.readyFiles.length > 0 && (
+                    <div className="rounded-lg border border-emerald-200/80 bg-emerald-50/60 p-2.5 dark:border-emerald-900/50 dark:bg-emerald-950/25">
+                      <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px]">
+                        <span className="font-semibold text-emerald-800 dark:text-emerald-300">
+                          Ready Now ({job.readyFiles.length}/{job.totalFiles}) — Save immediately while remaining clips finish
+                        </span>
+                      </div>
+                      <ul className="max-h-44 space-y-1 overflow-y-auto">
+                        {job.readyFiles.map((rf) => (
+                          <li
+                            key={`${job.jobId}-staged-${rf.index}`}
+                            className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate font-medium text-[var(--text-primary)]">{rf.fileName}</p>
+                              <p className="font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
+                                {formatBytes(rf.size)}
+                                {rf.cacheHit ? ' · cached' : ''}
+                              </p>
+                            </div>
+                            <a
+                              href={rf.url}
+                              download={rf.fileName}
+                              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)]"
+                            >
+                              <Download className="h-3 w-3" />
+                              <span>Save</span>
+                            </a>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
                   {job.status === 'ready' && job.bytesDownloaded > 50 * 1024 * 1024 && (
                     <div className="rounded-lg border border-sky-200 bg-sky-50/80 p-3 text-xs text-sky-950 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-200">
                       <div className="flex items-start gap-2">
                         <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
                         <div className="space-y-1.5">
                           <p className="font-semibold text-emerald-800 dark:text-emerald-300">
-                            Archive is 100% ready on server ({formatBytes(job.bytesDownloaded)}, 31 properties).
+                            Archive is 100% ready on server ({formatBytes(job.bytesDownloaded)}, {job.processedFiles || job.totalFiles} files).
                           </p>
                           <div className="text-[11px] leading-relaxed text-sky-900 dark:text-sky-200 space-y-1">
                             <p>
@@ -367,7 +407,7 @@ export function QueueView({
                                 <strong>Best on iPhone:</strong> Tap <strong>Copy Link</strong> above, open <strong>Safari</strong>, and paste it into the search/address bar. Safari downloads in the background even if your screen turns off.
                               </li>
                               <li>
-                                <strong>Save Individually:</strong> Tap <strong>Save Individually (31 Videos)</strong> below to download individual property videos directly in 2 seconds each.
+                                <strong>Save Individually:</strong> Tap <strong>Save Individually ({job.processedFiles || job.totalFiles} Videos)</strong> below to download individual videos directly in 2 seconds each.
                               </li>
                             </ul>
                           </div>

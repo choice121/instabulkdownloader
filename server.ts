@@ -33,6 +33,11 @@ import {
   PROFESSIONAL_REMASTER_DEFAULTS,
 } from './server/mediaMaster';
 import {
+  buildMasterCacheKey,
+  getCachedMasterFile,
+  storeMasterCacheFile,
+} from './server/masterCache';
+import {
   cancelProcessingJob,
   getProcessingJob,
   getProcessingJobOutput,
@@ -45,6 +50,7 @@ import {
   getDownloadJob,
   getDownloadJobEntryLocation,
   getDownloadJobFile,
+  getDownloadJobStagedFile,
   listDownloadJobEntries,
   listDownloadJobs,
   resumeDownloadJob,
@@ -298,7 +304,12 @@ async function startServer() {
       const quality = (String(req.query.quality || '1080p') as YouTubeQuality);
       const format = (String(req.query.format || 'mp4') as YouTubeFormat);
       const safeFormat: YouTubeFormat = ['mp4', 'webm', 'mp3', 'm4a'].includes(format) ? format : 'mp4';
+      const isVideoFormat = safeFormat === 'mp4' || safeFormat === 'webm';
       const shouldRemaster = req.query.remaster === '1' || req.query.remaster === 'true';
+      const shouldDropAudio =
+        isVideoFormat &&
+        req.query.keepAudio !== '1' &&
+        (req.query.dropAudio === '1' || req.query.download === '1' || shouldRemaster);
 
       const targetPath = path.join(tempDir, `mba_yt_${stamp}.${safeFormat}`);
       rawPath = await downloadWithYtdlpToFile(safeUrl, targetPath, {
@@ -313,14 +324,21 @@ async function startServer() {
         return;
       }
 
-      if (shouldRemaster) {
+      if (shouldRemaster || shouldDropAudio) {
         const masteredPath = path.join(tempDir, `mba_yt_rem_${stamp}.${safeFormat}`);
         await masterMediaFile(
           rawPath,
           masteredPath,
           {
             ext: safeFormat,
-            mastering: PROFESSIONAL_REMASTER_DEFAULTS,
+            mastering: shouldRemaster
+              ? PROFESSIONAL_REMASTER_DEFAULTS
+              : {
+                  ...PROFESSIONAL_REMASTER_DEFAULTS,
+                  profile: 'passthrough',
+                  audioMode: 'mute',
+                  maxResolutionHeight: null,
+                },
             seedIndex: Math.floor(Math.random() * 10_000),
           },
           controller.signal
@@ -1039,6 +1057,44 @@ async function startServer() {
           .toLowerCase()
           .slice(0, 8) || 'mp4';
 
+      const activeMastering = normalizeMasteringOptions(mastering);
+      const safeSubtitles = typeof subtitlesText === 'string' ? subtitlesText.slice(0, 512 * 1024) : undefined;
+      const cacheKey = buildMasterCacheKey({
+        url: rawTarget,
+        ext: safeExt,
+        mastering: activeMastering,
+        subtitlesText: safeSubtitles,
+      });
+
+      const mimeMap: Record<string, string> = {
+        mp4: 'video/mp4',
+        webm: 'video/webm',
+        mp3: 'audio/mpeg',
+        m4a: 'audio/mp4',
+        jpg: 'image/jpeg',
+        jpeg: 'image/jpeg',
+        png: 'image/png',
+        webp: 'image/webp',
+      };
+
+      const cacheHit = await getCachedMasterFile(cacheKey, safeExt);
+      if (cacheHit) {
+        res.setHeader('Content-Type', mimeMap[safeExt] || 'application/octet-stream');
+        res.setHeader('Content-Length', String(cacheHit.size));
+        res.setHeader('X-Master-Cache', 'HIT');
+        res.setHeader('Accept-Ranges', 'bytes');
+        if (filename) {
+          const safeName = String(filename).replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 96);
+          res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+        }
+        const stream = fs.createReadStream(cacheHit.filePath);
+        stream.on('error', () => {
+          if (!res.writableEnded) res.end();
+        });
+        stream.pipe(res);
+        return;
+      }
+
       workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'mba-req-'));
       await fs.promises.chmod(workDir, 0o700).catch(() => {});
       const inPath = path.join(workDir, `in.${safeExt}`);
@@ -1086,9 +1142,6 @@ async function startServer() {
         });
       }
 
-      const activeMastering = normalizeMasteringOptions(mastering);
-      const safeSubtitles = typeof subtitlesText === 'string' ? subtitlesText.slice(0, 512 * 1024) : undefined;
-
       const result = await masterMediaFile(
         inPath,
         outPath,
@@ -1101,19 +1154,12 @@ async function startServer() {
         return;
       }
 
+      await storeMasterCacheFile(cacheKey, safeExt, outPath);
+
       const stat = await fs.promises.stat(outPath);
-      const mimeMap: Record<string, string> = {
-        mp4: 'video/mp4',
-        webm: 'video/webm',
-        mp3: 'audio/mpeg',
-        m4a: 'audio/mp4',
-        jpg: 'image/jpeg',
-        jpeg: 'image/jpeg',
-        png: 'image/png',
-        webp: 'image/webp',
-      };
       res.setHeader('Content-Type', mimeMap[safeExt] || 'application/octet-stream');
       res.setHeader('Content-Length', String(stat.size));
+      res.setHeader('X-Master-Cache', 'MISS');
       res.setHeader('X-Processing-Profile', result.effectiveProfile);
       res.setHeader('X-Processing-Codec', result.codecUsed);
       res.setHeader('X-Processing-Video-Copied', result.videoStreamCopied ? '1' : '0');
@@ -1165,6 +1211,40 @@ async function startServer() {
           .toLowerCase()
           .slice(0, 8) || 'mp4';
       const parsed = isAllowedInstagramMediaUrl(rawTarget);
+      const cacheKey = buildMasterCacheKey({
+        url: parsed.toString(),
+        ext: safeExt,
+        mastering: PROFESSIONAL_REMASTER_DEFAULTS,
+      });
+
+      const mimeMap: Record<string, string> = {
+        mp4: 'video/mp4',
+        webm: 'video/webm',
+        mp3: 'audio/mpeg',
+        m4a: 'audio/mp4',
+        jpg: 'image/jpeg',
+        jpeg: 'image/jpeg',
+        png: 'image/png',
+        webp: 'image/webp',
+      };
+      const safeName = String(req.query.filename || `remastered.${safeExt}`)
+        .replace(/[^a-zA-Z0-9._-]+/g, '_')
+        .slice(0, 96);
+
+      const cacheHit = await getCachedMasterFile(cacheKey, safeExt);
+      if (cacheHit) {
+        res.setHeader('Content-Type', mimeMap[safeExt] || 'application/octet-stream');
+        res.setHeader('Content-Length', String(cacheHit.size));
+        res.setHeader('X-Master-Cache', 'HIT');
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+        const stream = fs.createReadStream(cacheHit.filePath);
+        stream.on('error', () => {
+          if (!res.writableEnded) res.end();
+        });
+        stream.pipe(res);
+        return;
+      }
 
       workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'mba-get-'));
       await fs.promises.chmod(workDir, 0o700).catch(() => {});
@@ -1215,23 +1295,13 @@ async function startServer() {
         return;
       }
 
+      await storeMasterCacheFile(cacheKey, safeExt, outPath);
+
       const stat = await fs.promises.stat(outPath);
-      const mimeMap: Record<string, string> = {
-        mp4: 'video/mp4',
-        webm: 'video/webm',
-        mp3: 'audio/mpeg',
-        m4a: 'audio/mp4',
-        jpg: 'image/jpeg',
-        jpeg: 'image/jpeg',
-        png: 'image/png',
-        webp: 'image/webp',
-      };
       res.setHeader('Content-Type', mimeMap[safeExt] || 'application/octet-stream');
       res.setHeader('Content-Length', String(stat.size));
+      res.setHeader('X-Master-Cache', 'MISS');
       res.setHeader('Cache-Control', 'no-store');
-      const safeName = String(req.query.filename || `remastered.${safeExt}`)
-        .replace(/[^a-zA-Z0-9._-]+/g, '_')
-        .slice(0, 96);
       res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
 
       const stream = fs.createReadStream(outPath);
@@ -1385,6 +1455,99 @@ async function startServer() {
         url: `/api/v1/download/${req.params.jobId}/entry/${e.index}`,
       })),
     });
+  });
+
+  // Progressive staged individual file download (available immediately as each video finishes mastering!)
+  app.get('/api/v1/download/:jobId/staged/:index', (req, res) => {
+    const idx = Number.parseInt(req.params.index, 10);
+    if (!Number.isFinite(idx) || idx < 0) {
+      return res.status(400).json({ error: 'Invalid staged index.' });
+    }
+
+    const mimeMap: Record<string, string> = {
+      '.mp4': 'video/mp4',
+      '.mov': 'video/quicktime',
+      '.webm': 'video/webm',
+      '.mp3': 'audio/mpeg',
+      '.m4a': 'audio/mp4',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.png': 'image/png',
+      '.webp': 'image/webp',
+    };
+
+    const staged = getDownloadJobStagedFile(req.params.jobId, idx);
+    if (staged) {
+      const safeName = staged.fileName.replace(/["\\\r\n]/g, '_');
+      res.setHeader('Content-Type', mimeMap[`.${staged.ext}`] || 'application/octet-stream');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+      res.setHeader('Cache-Control', 'private, max-age=0, must-revalidate');
+      res.setHeader('Accept-Ranges', 'bytes');
+
+      const total = staged.size;
+      const rangeHeader = req.headers.range;
+      if (rangeHeader) {
+        const m = rangeHeader.match(/bytes=(\d*)-(\d*)/);
+        if (m) {
+          const start = m[1] ? Number.parseInt(m[1], 10) : 0;
+          const end = m[2] ? Math.min(total - 1, Number.parseInt(m[2], 10)) : total - 1;
+          if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end >= start && start < total) {
+            res.status(206);
+            res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+            res.setHeader('Content-Length', String(end - start + 1));
+            return fs.createReadStream(staged.filePath, { start, end }).pipe(res);
+          }
+        }
+        res.setHeader('Content-Range', `bytes */${total}`);
+        return res.status(416).end();
+      }
+      res.setHeader('Content-Length', String(total));
+      return fs.createReadStream(staged.filePath).pipe(res);
+    }
+
+    // Fallback: if stage folder was cleaned up after ZIP completion, serve from the completed ZIP entry
+    const entries = listDownloadJobEntries(req.params.jobId);
+    const job = getDownloadJob(req.params.jobId);
+    const readyMatch = job?.readyFiles?.find((f) => f.index === idx);
+    const matchedEntry = entries?.find(
+      (e) =>
+        (readyMatch && e.name === readyMatch.archivePath) ||
+        (readyMatch && e.fileName === readyMatch.fileName)
+    ) || entries?.[idx];
+
+    if (!matchedEntry) {
+      return res.status(404).json({ error: 'Staged file not ready or expired.' });
+    }
+    const loc = getDownloadJobEntryLocation(req.params.jobId, matchedEntry.index);
+    if (!loc || loc.entry.compressMethod !== 0) {
+      return res.status(404).json({ error: 'Archive entry not found.' });
+    }
+    const ext = path.extname(loc.entry.fileName).toLowerCase();
+    const safeName = loc.entry.fileName.replace(/["\\\r\n]/g, '_');
+    res.setHeader('Content-Type', mimeMap[ext] || 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    res.setHeader('Cache-Control', 'private, max-age=0, must-revalidate');
+    res.setHeader('Accept-Ranges', 'bytes');
+
+    const total = loc.entry.size;
+    const rangeHeader = req.headers.range;
+    if (rangeHeader) {
+      const m = rangeHeader.match(/bytes=(\d*)-(\d*)/);
+      if (m) {
+        const start = m[1] ? Number.parseInt(m[1], 10) : 0;
+        const end = m[2] ? Math.min(total - 1, Number.parseInt(m[2], 10)) : total - 1;
+        if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end >= start && start < total) {
+          res.status(206);
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+          res.setHeader('Content-Length', String(end - start + 1));
+          return fs.createReadStream(loc.zipPath, { start: loc.dataOffset + start, end: loc.dataOffset + end }).pipe(res);
+        }
+      }
+      res.setHeader('Content-Range', `bytes */${total}`);
+      return res.status(416).end();
+    }
+    res.setHeader('Content-Length', String(total));
+    return fs.createReadStream(loc.zipPath, { start: loc.dataOffset, end: loc.dataOffset + total - 1 }).pipe(res);
   });
 
   app.get('/api/v1/download/:jobId/entry/:index', (req, res) => {

@@ -34,7 +34,7 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
-const MAX_CONCURRENT_FFMPEG = 2;
+const MAX_CONCURRENT_FFMPEG = Math.max(2, Math.min(4, os.cpus().length));
 const MAX_QUEUE_DEPTH = 200;
 const MAX_SUBTITLE_BYTES = 512 * 1024;
 
@@ -96,6 +96,9 @@ export function isMasteringRequired(mastering?: MasteringOptions): boolean {
   const canonical = resolveCanonicalProfile(mastering.profile);
   return (
     canonical !== 'passthrough' ||
+    mastering.audioMode === 'mute' ||
+    (mastering.audioMode !== undefined && mastering.audioMode !== 'original') ||
+    Boolean(mastering.maxResolutionHeight) ||
     Boolean(mastering.brandWatermarkEnabled && mastering.brandWatermarkText?.trim()) ||
     Boolean(mastering.ctaEnabled && (mastering.ctaLine1?.trim() || mastering.ctaLine2?.trim())) ||
     Boolean(mastering.overlayText?.trim())
@@ -107,13 +110,13 @@ export const PROFESSIONAL_REMASTER_DEFAULTS: MasteringOptions = {
   aspectRatio: 'original',
   framingMode: 'blur-pad',
   colorGrade: 'none',
-  normalizeLoudness: true,
+  normalizeLoudness: false,
   stabilize: false,
   trimEdgesSec: 0,
-  audioMode: 'original',
+  audioMode: 'mute',
   burnSubtitles: false,
   overlayText: '',
-  crf: 18,
+  crf: 23,
   brandWatermarkEnabled: false,
   brandWatermarkText: '',
   brandWatermarkOpacity: 0.45,
@@ -125,19 +128,19 @@ export const PROFESSIONAL_REMASTER_DEFAULTS: MasteringOptions = {
   ctaStyle: 'frosted-dark',
   ctaDelaySec: 1.0,
   autoVaryPerVideo: false,
-  adaptiveAnalysis: true,
+  adaptiveAnalysis: false,
   allowPassthroughWhenClean: true,
   codec: 'h264',
-  preset: 'fast',
-  denoise: 'auto',
-  sharpen: 'auto',
-  audioNormMode: 'auto',
+  preset: 'veryfast',
+  denoise: 'off',
+  sharpen: 'off',
+  audioNormMode: 'off',
   audioDenoise: 'off',
   preserveChronology: true,
   transitionStyle: 'none',
   targetFps: null,
-  maxResolutionHeight: null,
-  runQa: true,
+  maxResolutionHeight: 1080,
+  runQa: false,
 };
 
 // Backwards-compatible alias for existing callers
@@ -178,7 +181,7 @@ export function normalizeMasteringOptions(raw?: Partial<MasteringOptions>): Mast
   const validWmPositions: BrandWatermarkPosition[] = ['top-right', 'top-left', 'bottom-left', 'bottom-right'];
 
   const crfNum = Number(input.crf);
-  const safeCrf = Number.isFinite(crfNum) ? Math.max(14, Math.min(32, Math.round(crfNum))) : 18;
+  const safeCrf = Number.isFinite(crfNum) ? Math.max(14, Math.min(32, Math.round(crfNum))) : 23;
   const trimNum = Number(input.trimEdgesSec);
   const safeTrim = Number.isFinite(trimNum) ? Math.max(0, Math.min(30, Number(trimNum.toFixed(2)))) : 0;
   const opacityNum = Number(input.brandWatermarkOpacity);
@@ -192,10 +195,12 @@ export function normalizeMasteringOptions(raw?: Partial<MasteringOptions>): Mast
       ? Math.round(targetFpsRaw)
       : null;
 
-  const maxHeightRaw =
-    input.maxResolutionHeight === null || input.maxResolutionHeight === undefined
-      ? null
-      : Number(input.maxResolutionHeight);
+  const maxHeightRaw: number | null =
+    input.maxResolutionHeight === undefined
+      ? (PROFESSIONAL_REMASTER_DEFAULTS.maxResolutionHeight ?? null)
+      : input.maxResolutionHeight === null
+        ? null
+        : Number(input.maxResolutionHeight);
   const safeMaxHeight =
     maxHeightRaw !== null && Number.isFinite(maxHeightRaw) && maxHeightRaw >= 360 && maxHeightRaw <= 4320
       ? Math.round(maxHeightRaw / 2) * 2
@@ -230,7 +235,7 @@ export function normalizeMasteringOptions(raw?: Partial<MasteringOptions>): Mast
     trimEdgesSec: safeTrim,
     audioMode: validAudioModes.includes(input.audioMode as MasteringAudioMode)
       ? (input.audioMode as MasteringAudioMode)
-      : 'original',
+      : 'mute',
     burnSubtitles: Boolean(input.burnSubtitles),
     overlayText: cleanText(input.overlayText, 120),
     crf: safeCrf,
@@ -251,16 +256,16 @@ export function normalizeMasteringOptions(raw?: Partial<MasteringOptions>): Mast
       : 'frosted-dark',
     ctaDelaySec: safeDelay,
     autoVaryPerVideo: Boolean(input.autoVaryPerVideo),
-    adaptiveAnalysis: input.adaptiveAnalysis !== false,
+    adaptiveAnalysis: input.adaptiveAnalysis !== undefined ? Boolean(input.adaptiveAnalysis) : false,
     allowPassthroughWhenClean: input.allowPassthroughWhenClean !== false,
     codec: validCodecs.includes(input.codec as MasteringCodec) ? (input.codec as MasteringCodec) : 'h264',
-    preset: validPresets.includes(input.preset as MasteringPreset) ? (input.preset as MasteringPreset) : 'fast',
+    preset: validPresets.includes(input.preset as MasteringPreset) ? (input.preset as MasteringPreset) : 'veryfast',
     denoise: validDenoise.includes(input.denoise as MasteringDenoiseMode)
       ? (input.denoise as MasteringDenoiseMode)
-      : 'auto',
+      : 'off',
     sharpen: validSharpen.includes(input.sharpen as MasteringSharpenMode)
       ? (input.sharpen as MasteringSharpenMode)
-      : 'auto',
+      : 'off',
     audioNormMode,
     audioDenoise: validAudioDenoise.includes(input.audioDenoise as MasteringAudioDenoiseMode)
       ? (input.audioDenoise as MasteringAudioDenoiseMode)
@@ -271,7 +276,7 @@ export function normalizeMasteringOptions(raw?: Partial<MasteringOptions>): Mast
       : 'none',
     targetFps: safeTargetFps,
     maxResolutionHeight: safeMaxHeight,
-    runQa: input.runQa !== false,
+    runQa: input.runQa !== undefined ? Boolean(input.runQa) : false,
   };
 }
 
@@ -713,6 +718,21 @@ export async function masterMediaFile(
 
     // === AUDIO-ONLY PIPELINE ===
     if (isAudioOnly) {
+      if (canonical === 'passthrough') {
+        await fs.promises.copyFile(inputPath, outputPath);
+        operationsApplied.push('audio-passthrough-copy');
+        return {
+          effectiveProfile: canonical,
+          videoStreamCopied: false,
+          audioStreamCopied: true,
+          codecUsed: 'copy',
+          operationsApplied,
+          operationsSkipped: [],
+          analysis: null,
+          qa: null,
+          processingMs: Date.now() - startedAt,
+        };
+      }
       ctx.onStage?.('analyzing', 'Analyzing audio loudness', 20);
       const sourceProbe = await probeMediaDetailed(inputPath, signal);
       const shouldAnalyzeAudio =
@@ -842,27 +862,46 @@ export async function masterMediaFile(
 
     // === VIDEO PIPELINE ===
     const sourceProbe = await probeMediaDetailed(inputPath, signal);
+    const muteAudio = mastering.audioMode === 'mute';
+    const needsDownscale = Boolean(
+      mastering.maxResolutionHeight && sourceProbe.height > mastering.maxResolutionHeight && sourceProbe.width > 0
+    );
 
-    // Tier 1: Clean Metadata (strict lossless stream copy when no overlay is active)
-    if (canonical === 'sanitize' && !hasOverlayActive) {
-      ctx.onStage?.('processing', 'Stripping container metadata (lossless copy)', 50);
-      const args = ['-y', '-i', inputPath, '-map_metadata', '-1', '-map_chapters', '-1', '-c', 'copy'];
+    // Tier 1: Fast lossless stream copy for passthrough (when muting/capping) or sanitize (no overlay)
+    if ((canonical === 'sanitize' || canonical === 'passthrough') && !hasOverlayActive && !needsDownscale) {
+      ctx.onStage?.(
+        'processing',
+        muteAudio ? 'Stripping audio track & remuxing cleanly' : 'Stripping container metadata (lossless copy)',
+        50
+      );
+      const args = ['-y', '-i', inputPath];
+      if (canonical === 'sanitize') {
+        args.push('-map_metadata', '-1', '-map_chapters', '-1');
+        operationsApplied.push('metadata-strip');
+      }
+      args.push('-c:v', 'copy');
+      operationsApplied.push('video-stream-copy');
+      if (muteAudio) {
+        args.push('-an');
+        if (sourceProbe.hasAudio) operationsApplied.push('audio-muted');
+      } else if (sourceProbe.hasAudio) {
+        args.push('-c:a', 'copy');
+        operationsApplied.push('audio-stream-copy');
+      }
       if (!isWebm) args.push('-movflags', '+faststart');
       args.push(outputPath);
       await runFfmpegArgs(args, signal, 120_000);
-      operationsApplied.push('metadata-strip', 'video-stream-copy');
-      if (sourceProbe.hasAudio) operationsApplied.push('audio-stream-copy');
 
       let qa: MediaQaReport | null = null;
-      if (mastering.runQa !== false) {
+      if (mastering.runQa) {
         ctx.onStage?.('validating', 'Verifying output integrity', 85);
         qa = await validateProcessedOutput(
           inputPath,
           outputPath,
           {
             sourceProbe,
-            expectAudio: sourceProbe.hasAudio,
-            effectiveProfile: 'sanitize',
+            expectAudio: sourceProbe.hasAudio && !muteAudio,
+            effectiveProfile: canonical,
             codecUsed: 'copy',
             operationsApplied,
             operationsSkipped,
@@ -874,9 +913,9 @@ export async function masterMediaFile(
       }
 
       return {
-        effectiveProfile: 'sanitize',
+        effectiveProfile: canonical,
         videoStreamCopied: true,
-        audioStreamCopied: sourceProbe.hasAudio,
+        audioStreamCopied: sourceProbe.hasAudio && !muteAudio,
         codecUsed: 'copy',
         operationsApplied,
         operationsSkipped,
@@ -886,19 +925,19 @@ export async function masterMediaFile(
       };
     }
 
-    // Adaptive Analysis Pass (real signal/loudness/scene measurements)
+    // Adaptive Analysis Pass (skipped when turbo single-pass & audio muted)
     const shouldAnalyze =
-      mastering.adaptiveAnalysis !== false ||
+      Boolean(mastering.adaptiveAnalysis) ||
       (canonical === 'creative' && mastering.transitionStyle !== 'none') ||
-      mastering.audioNormMode === 'auto' ||
-      mastering.audioNormMode === 'ebu-r128';
+      (!muteAudio && (mastering.audioNormMode === 'auto' || mastering.audioNormMode === 'ebu-r128'));
 
     let analysis: MediaAnalysisReport | null = null;
-    if (shouldAnalyze && (sourceProbe.hasVideo || sourceProbe.hasAudio)) {
+    if (shouldAnalyze && (sourceProbe.hasVideo || (sourceProbe.hasAudio && !muteAudio))) {
       ctx.onStage?.('analyzing', 'Analyzing video exposure, noise, scenes & loudness', 20);
       analysis = await analyzeMedia(inputPath, signal, {
         detectScenes: canonical === 'creative' && mastering.transitionStyle !== 'none',
         sampleSeconds: 8,
+        skipAudioAnalysis: muteAudio || mastering.audioNormMode === 'off',
       });
     }
 
@@ -1066,8 +1105,7 @@ export async function masterMediaFile(
       sourceProbe.height % 2 === 0 &&
       (codecMatchesSource || (canonical === 'remaster' && sourceProbe.videoCodec === 'h264'));
 
-    // Audio filter chain (two-pass EBU R128 loudness when analysis is available)
-    const muteAudio = isTransformProfile && mastering.audioMode === 'mute';
+    // Audio filter chain (drop audio completely when muteAudio is true)
     const hasActiveAudio = sourceProbe.hasAudio && !muteAudio;
     const audioFilters: string[] = [];
 
@@ -1255,16 +1293,28 @@ export async function masterMediaFile(
         }
       }
 
-      // Clean, deterministic keyframe interval = 2s GOP
+      // Clean, deterministic keyframe interval = 2s GOP + source-aware bitrate cap (prevents file bloat)
       const effectiveFps = mastering.targetFps || (sourceProbe.fps > 0 ? sourceProbe.fps : 30);
       const gopSize = Math.max(24, Math.min(120, Math.round(effectiveFps * 2)));
       const crf = mastering.crf;
-      const preset = mastering.preset || 'fast';
+      const preset = mastering.preset || 'veryfast';
       const colorArgs = resolveColorMetadataArgs(
         sourceProbe.colorSpace || 'bt709',
         sourceProbe.colorPrimaries || 'bt709',
         sourceProbe.colorTransfer || 'bt709'
       );
+
+      let maxRateArgs: string[] = [];
+      if (sourceProbe.bitRate > 0) {
+        const srcKbps = Math.max(400, Math.round(sourceProbe.bitRate / 1000));
+        let scaleRatio = 1.0;
+        if (targetDims && baseW > 0 && baseH > 0) {
+          scaleRatio = Math.min(1.0, Math.max(0.4, (targetDims.w * targetDims.h) / (baseW * baseH)));
+        }
+        const codecFactor = requestedCodec === 'h265' ? 0.65 : requestedCodec === 'vp9' ? 0.72 : 1.0;
+        const maxRateKbps = Math.max(450, Math.min(8000, Math.round(srcKbps * scaleRatio * codecFactor)));
+        maxRateArgs = ['-maxrate', `${maxRateKbps}k`, '-bufsize', `${maxRateKbps * 2}k`];
+      }
 
       if (requestedCodec === 'vp9' || isWebm) {
         codecUsed = 'libvpx-vp9';
@@ -1283,6 +1333,7 @@ export async function masterMediaFile(
           '3',
           '-g',
           String(gopSize),
+          ...maxRateArgs,
           ...colorArgs
         );
       } else if (requestedCodec === 'h265') {
@@ -1295,7 +1346,8 @@ export async function masterMediaFile(
           '-preset',
           preset,
           '-crf',
-          String(Math.min(32, Math.max(18, crf + 4))),
+          String(Math.min(34, Math.max(18, crf + 4))),
+          ...maxRateArgs,
           '-tag:v',
           'hvc1',
           '-x265-params',
@@ -1313,6 +1365,7 @@ export async function masterMediaFile(
           preset,
           '-crf',
           String(crf),
+          ...maxRateArgs,
           '-g',
           String(gopSize),
           '-keyint_min',

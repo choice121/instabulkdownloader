@@ -8,6 +8,7 @@ import { ZipArchive } from 'archiver';
 import { apifyPool, type RunStartInfo } from './apifyPool';
 import { isAllowedInstagramMediaUrl, resolveInstagramItemsMedia } from './instagramService';
 import { isMasteringRequired, masterMediaFile } from './mediaMaster';
+import { buildMasterCacheKey, getCachedMasterFile, storeMasterCacheFile } from './masterCache';
 import { resolveTikTokNoWatermarkUrls } from './tiktokService';
 import { resolveYouTubeMediaUrls } from './youtubeService';
 import { downloadWithYtdlpToFile } from './ytdlpEngine';
@@ -17,6 +18,7 @@ import type {
   DownloadOptions,
   FailedFileEntry,
   InstagramMediaItem,
+  StagedReadyFile,
 } from '../src/types/instagram';
 
 const JOBS_DIR = path.join(os.tmpdir(), 'ibd-zip-jobs');
@@ -1072,11 +1074,39 @@ async function processZipJob(
     const failedList: FailedFileEntry[] = [...resolutionFailures];
     let processedCount = completedSet.size;
 
+    const buildReadyEntry = (idx: number, size: number, cacheHit = false): StagedReadyFile | null => {
+      const t = tasks[idx];
+      if (!t) return null;
+      const ext = t.ext.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'mp4';
+      return {
+        index: idx,
+        fileName: makeAsciiDownloadName(t.archivePath, idx),
+        archivePath: t.archivePath,
+        size,
+        url: `/api/v1/download/${job.jobId}/staged/${idx}`,
+        ext,
+        cacheHit,
+      };
+    };
+
+    const initialReady: StagedReadyFile[] = [];
+    for (const idx of manifest.completedTaskIndices) {
+      const t = tasks[idx];
+      if (!t) continue;
+      const st = await fs.promises.stat(getTaskStagePath(job.jobId, idx, t.ext)).catch(() => null);
+      if (st && st.size > 0) {
+        const entryItem = buildReadyEntry(idx, st.size, true);
+        if (entryItem) initialReady.push(entryItem);
+      }
+    }
+
     job.totalFiles = tasks.length;
     job.processedFiles = processedCount;
     job.processedItems = completedItemIndices.size;
     job.failedFiles = failedList.length;
     job.failures = [...failedList];
+    job.readyFiles = initialReady;
+    job.cacheHits = job.cacheHits || 0;
     job.resumedFromFiles = isResume ? completedSet.size : 0;
     if (isResume && completedSet.size > 0 && remainingIndices.length > 0) {
       job.currentLabel = `Skipping ${completedSet.size} saved files — fetching ${remainingIndices.length} remaining…`;
@@ -1087,7 +1117,7 @@ async function processZipJob(
 
     ensureStageDir(job.jobId);
     const masteringActive = isMasteringRequired(options.mastering);
-    const concurrency = masteringActive ? 2 : 5;
+    const concurrency = masteringActive ? Math.max(2, Math.min(4, os.cpus().length)) : 5;
     let cursor = 0;
 
     const worker = async () => {
@@ -1100,47 +1130,71 @@ async function processZipJob(
         const partPath = `${stagePath}.part`;
         const masteredPath = `${stagePath}.master.${safeExt}`;
         tempFiles.push(partPath, masteredPath);
-        job.currentLabel = `Streaming ${task.label}`;
-        throttledEmit();
 
         try {
-          await streamMediaToFile(task.remoteUrl, partPath, controller.signal, (bytes) => {
-            sessionBytes += bytes;
-            job.bytesDownloaded = baseBytesAtStart + sessionBytes;
-            const elapsedSecs = Math.max(0.2, (Date.now() - startedAt) / 1000);
-            job.speedBps = Math.round(sessionBytes / elapsedSecs);
-            throttledEmit();
+          const cacheKey = buildMasterCacheKey({
+            url: task.remoteUrl,
+            ext: safeExt,
+            mastering: masteringActive ? options.mastering : { profile: 'passthrough', audioMode: 'original', maxResolutionHeight: null },
+            subtitlesText: task.subtitlesText,
           });
-          if (controller.signal.aborted) return;
+          const cached = await getCachedMasterFile(cacheKey, safeExt);
+          let finalSize = 0;
+          let wasCacheHit = false;
 
-          if (masteringActive && options.mastering) {
-            job.currentLabel = `Mastering ${task.label}`;
-            throttledEmit(true);
-            await masterMediaFile(
-              partPath,
-              masteredPath,
-              {
-                ext: safeExt,
-                subtitlesText: task.subtitlesText,
-                // Skip redundant 3rd-pass SSIM/ebur128 QA decode inside bulk ZIPs for 2-3x faster processing
-                mastering: { ...options.mastering, runQa: false },
-                seedIndex: task.itemIndex,
-              },
-              controller.signal
-            );
-            if (controller.signal.aborted) return;
-            const outStat = await fs.promises.stat(masteredPath).catch(() => null);
-            if (!outStat || outStat.size === 0) {
-              throw new Error('Processed output file was empty.');
-            }
-            if (fs.existsSync(partPath)) fs.unlink(partPath, () => {});
-            await fs.promises.rename(masteredPath, stagePath);
+          if (cached) {
+            job.currentLabel = `Cache hit · ${task.label}`;
+            throttledEmit();
+            await fs.promises.copyFile(cached.filePath, stagePath);
+            finalSize = cached.size;
+            wasCacheHit = true;
+            job.cacheHits = (job.cacheHits || 0) + 1;
+            job.bytesDownloaded = (job.bytesDownloaded || 0) + finalSize;
           } else {
-            const rawStat = await fs.promises.stat(partPath).catch(() => null);
-            if (!rawStat || rawStat.size === 0) {
-              throw new Error('Downloaded file was empty.');
+            job.currentLabel = `Streaming ${task.label}`;
+            throttledEmit();
+            await streamMediaToFile(task.remoteUrl, partPath, controller.signal, (bytes) => {
+              sessionBytes += bytes;
+              job.bytesDownloaded = baseBytesAtStart + sessionBytes;
+              const elapsedSecs = Math.max(0.2, (Date.now() - startedAt) / 1000);
+              job.speedBps = Math.round(sessionBytes / elapsedSecs);
+              throttledEmit();
+            });
+            if (controller.signal.aborted) return;
+
+            if (masteringActive && options.mastering) {
+              job.currentLabel = `Mastering ${task.label}`;
+              throttledEmit(true);
+              await masterMediaFile(
+                partPath,
+                masteredPath,
+                {
+                  ext: safeExt,
+                  subtitlesText: task.subtitlesText,
+                  // Skip redundant 3rd-pass SSIM/ebur128 QA decode inside bulk ZIPs for 2-3x faster processing
+                  mastering: { ...options.mastering, runQa: false },
+                  seedIndex: task.itemIndex,
+                },
+                controller.signal
+              );
+              if (controller.signal.aborted) return;
+              const outStat = await fs.promises.stat(masteredPath).catch(() => null);
+              if (!outStat || outStat.size === 0) {
+                throw new Error('Processed output file was empty.');
+              }
+              finalSize = outStat.size;
+              if (fs.existsSync(partPath)) fs.unlink(partPath, () => {});
+              await fs.promises.rename(masteredPath, stagePath);
+            } else {
+              const rawStat = await fs.promises.stat(partPath).catch(() => null);
+              if (!rawStat || rawStat.size === 0) {
+                throw new Error('Downloaded file was empty.');
+              }
+              finalSize = rawStat.size;
+              await fs.promises.rename(partPath, stagePath);
             }
-            await fs.promises.rename(partPath, stagePath);
+
+            void storeMasterCacheFile(cacheKey, safeExt, stagePath);
           }
 
           completedSet.add(myIndex);
@@ -1149,6 +1203,14 @@ async function processZipJob(
           manifest.completedTaskIndices = Array.from(completedSet).sort((a, b) => a - b);
           manifest.bytesDownloaded = baseBytesAtStart + sessionBytes;
           saveManifestSync(manifest);
+
+          const readyItem = buildReadyEntry(myIndex, finalSize, wasCacheHit);
+          if (readyItem) {
+            const currentReady = Array.isArray(job.readyFiles) ? job.readyFiles.filter((f) => f.index !== myIndex) : [];
+            currentReady.push(readyItem);
+            currentReady.sort((a, b) => a.index - b.index);
+            job.readyFiles = currentReady;
+          }
         } catch (err) {
           if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
             return;
@@ -1515,4 +1577,32 @@ export function getDownloadJobEntryLocation(
     fs.closeSync(fd);
   }
 }
+
+export function getDownloadJobStagedFile(
+  jobId: string,
+  index: number
+): { filePath: string; fileName: string; size: number; ext: string; archivePath: string } | null {
+  if (!isSafeJobId(jobId) || !Number.isInteger(index) || index < 0) return null;
+  const manifest = readManifest(jobId);
+  if (!manifest || !Array.isArray(manifest.tasks) || index >= manifest.tasks.length) {
+    return null;
+  }
+  const task = manifest.tasks[index];
+  const ext = task.ext.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'mp4';
+  const stagePath = getTaskStagePath(jobId, index, ext);
+  const resolved = path.resolve(stagePath);
+  if (!resolved.startsWith(JOBS_DIR + path.sep) || !fs.existsSync(resolved)) {
+    return null;
+  }
+  const stat = fs.statSync(resolved);
+  if (!stat.isFile() || stat.size <= 0) return null;
+  return {
+    filePath: resolved,
+    fileName: makeAsciiDownloadName(task.archivePath, index),
+    size: stat.size,
+    ext,
+    archivePath: task.archivePath,
+  };
+}
+
 

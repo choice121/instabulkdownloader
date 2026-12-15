@@ -529,7 +529,7 @@ export async function detectSceneBoundaries(
 export async function analyzeMedia(
   inputPath: string,
   signal?: AbortSignal,
-  options: { detectScenes?: boolean; sceneThreshold?: number; sampleSeconds?: number } = {}
+  options: { detectScenes?: boolean; sceneThreshold?: number; sampleSeconds?: number; skipAudioAnalysis?: boolean } = {}
 ): Promise<MediaAnalysisReport> {
   const started = Date.now();
   const probe = await probeMediaDetailed(inputPath, signal);
@@ -582,7 +582,7 @@ export async function analyzeMedia(
     clippingDetected: false,
   };
 
-  if (probe.hasAudio) {
+  if (probe.hasAudio && !options.skipAudioAnalysis) {
     audioStats = await analyzeAudioLoudness(
       inputPath,
       probe.durationSec > 90 ? 60 : 0,

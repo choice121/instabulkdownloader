@@ -138,6 +138,9 @@ async function main() {
         profile: 'remaster',
         adaptiveAnalysis: true,
         allowPassthroughWhenClean: true,
+        audioMode: 'original',
+        audioNormMode: 'auto',
+        normalizeLoudness: true,
         denoise: 'off',
         sharpen: 'off',
         runQa: true,
@@ -278,7 +281,37 @@ async function main() {
     assert.equal(getWorkerPoolStats().activeWorkers, 0, 'Worker slot must be released after failure');
     console.log('PASS 10: Corrupt media rejected cleanly & worker slot released');
 
-    console.log('\nALL 10 PROCESSING ENGINE TESTS PASSED!');
+    // 11. Default audio drop (-an) across passthrough/remaster keeps video sharp and audio-free
+    const muteCopyOut = path.join(dir, 'mute_copy.mp4');
+    const muteCopyRes = await masterMediaFile(clean720p, muteCopyOut, {
+      ext: 'mp4',
+      mastering: normalizeMasteringOptions({ profile: 'remaster', audioMode: 'mute', runQa: true }),
+    });
+    assert.equal(muteCopyRes.qa?.passed, true);
+    assert.equal(muteCopyRes.qa?.output.hasAudio, false, 'Default remaster must completely drop audio stream');
+    assert.equal(muteCopyRes.videoStreamCopied, true, 'Clean video with mute should stream-copy losslessly');
+
+    const muteWmOut = path.join(dir, 'mute_wm.mp4');
+    const muteWmRes = await masterMediaFile(clean720p, muteWmOut, {
+      ext: 'mp4',
+      mastering: normalizeMasteringOptions({
+        profile: 'remaster',
+        audioMode: 'mute',
+        brandWatermarkEnabled: true,
+        brandWatermarkText: 'choice properties',
+        runQa: true,
+      }),
+    });
+    assert.equal(muteWmRes.qa?.passed, true);
+    assert.equal(muteWmRes.qa?.output.hasAudio, false, 'Watermarked video must completely drop audio stream');
+    assert.ok(muteWmRes.operationsApplied.includes('audio-muted'));
+    console.log('PASS 11: Default audio drop (-an) verified ->', {
+      copyHasAudio: muteCopyRes.qa?.output.hasAudio,
+      wmHasAudio: muteWmRes.qa?.output.hasAudio,
+      wmSizeBytes: muteWmRes.qa?.fileSizeBytes,
+    });
+
+    console.log('\nALL 11 PROCESSING ENGINE TESTS PASSED!');
   } finally {
     await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
   }

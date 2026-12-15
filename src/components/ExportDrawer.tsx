@@ -7,7 +7,9 @@ import {
   FileSpreadsheet,
   FolderOpen,
   HardDrive,
+  VolumeX,
   X,
+  Zap,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { MasteringControls } from './MasteringControls';
@@ -115,6 +117,43 @@ export function ExportDrawer({
     ? Math.max(0, selectedItems.length - alreadyDownloadedCount)
     : selectedItems.length;
 
+  const isDataSaverActive =
+    mastering.codec === 'h265' &&
+    (mastering.maxResolutionHeight ?? 1080) <= 720 &&
+    mastering.crf >= 24;
+
+  const toggleMobileDataSaver = () => {
+    if (isDataSaverActive) {
+      setMastering((prev) => ({
+        ...prev,
+        codec: 'h264',
+        maxResolutionHeight: 1080,
+        crf: 23,
+        preset: 'veryfast',
+      }));
+    } else {
+      setMastering((prev) => ({
+        ...prev,
+        codec: 'h265',
+        maxResolutionHeight: 720,
+        crf: 25,
+        preset: 'veryfast',
+        audioMode: 'mute',
+      }));
+    }
+  };
+
+  const estimatedMb = (() => {
+    const videoCount = selectedItems
+      .slice(0, effectiveCount)
+      .filter((i) => i.type === 'video' || i.type === 'short' || i.platform === 'tiktok' || i.platform === 'youtube')
+      .length;
+    const photoCount = Math.max(0, effectiveCount - videoCount);
+    const perVideoMb = isDataSaverActive ? 2.4 : 4.8;
+    const perPhotoMb = 0.35;
+    return Math.max(0, Math.round((videoCount * perVideoMb + photoCount * perPhotoMb) * 10) / 10);
+  })();
+
   const buildOptions = (): DownloadOptions => ({
     platform,
     destination,
@@ -192,6 +231,74 @@ export function ExportDrawer({
             <MasteringControls value={mastering} onChange={setMastering} />
           )}
 
+          {/* Mobile Data & Delivery Optimization */}
+          {destination !== 'metadata' && (
+            <div className="space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
+                  <Zap className="h-3.5 w-3.5 accent-text" />
+                  <span>Unified Low-Data Pipeline</span>
+                </div>
+                <span className="font-mono text-[11px] font-semibold text-[var(--text-secondary)] tabular-nums">
+                  Est. ~{estimatedMb} MB ({effectiveCount} items)
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="inline-flex items-center gap-1 text-[var(--text-secondary)]">
+                  <VolumeX className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                  {mastering.audioMode === 'mute'
+                    ? 'Audio dropped (-an) before save · saves bandwidth'
+                    : 'Original audio kept'}
+                </span>
+                <button
+                  type="button"
+                  onClick={toggleMobileDataSaver}
+                  className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition ${
+                    isDataSaverActive
+                      ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--accent)]'
+                  }`}
+                >
+                  {isDataSaverActive ? 'Mobile Data Saver: ON (H.265 · 720p)' : 'Enable Mobile Data Saver (H.265 · 720p)'}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setDestination('folder')}
+                  className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition ${
+                    destination === 'folder'
+                      ? 'border-[var(--accent)] accent-soft-bg'
+                      : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)]'
+                  }`}
+                >
+                  <FolderOpen className="h-3.5 w-3.5 shrink-0 accent-text" />
+                  <div>
+                    <p className="font-semibold text-[var(--text-primary)]">Direct Files (No ZIP)</p>
+                    <p className="text-[10px] text-[var(--text-muted)]">Save clips straight out</p>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDestination('zip')}
+                  className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition ${
+                    destination === 'zip'
+                      ? 'border-[var(--accent)] accent-soft-bg'
+                      : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)]'
+                  }`}
+                >
+                  <Archive className="h-3.5 w-3.5 shrink-0 accent-text" />
+                  <div>
+                    <p className="font-semibold text-[var(--text-primary)]">Streaming ZIP + Clips</p>
+                    <p className="text-[10px] text-[var(--text-muted)]">Save clips early or full ZIP</p>
+                  </div>
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Save Folder Target */}
           <div className="space-y-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 p-3.5">
             <div className="flex items-center justify-between gap-2">
@@ -212,10 +319,10 @@ export function ExportDrawer({
               {destination === 'folder'
                 ? folderName
                   ? `Linked subfolder: ${folderName}/${zipName || 'archive'} · Media files only · Skip duplicates`
-                  : 'Saves individual files to browser Downloads · Media files only · Skip duplicates'
+                  : 'Saves individual files directly as each finishes · Zero ZIP packaging wait'
                 : destination === 'metadata'
                   ? 'Metadata CSV + JSON export only'
-                  : 'Saves all selected items into one organized .zip archive with creator subfolders (ready to extract) · Media files only · Skip duplicates'}
+                  : 'Streams each mastered clip to Ready Now as it finishes, plus an organized .zip bundle'}
             </p>
 
             <label className="block space-y-1 pt-1">

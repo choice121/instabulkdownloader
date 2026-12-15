@@ -1632,8 +1632,11 @@ export default function App() {
     async (item: InstagramMediaItem, finalUrl: string, filename: string, ext: string) => {
       const masteringActive =
         settings.mastering.profile !== 'passthrough' ||
+        (settings.mastering.audioMode !== undefined && settings.mastering.audioMode !== 'original') ||
+        Boolean(settings.mastering.maxResolutionHeight) ||
         Boolean(settings.mastering.brandWatermarkEnabled && settings.mastering.brandWatermarkText?.trim()) ||
-        Boolean(settings.mastering.ctaEnabled && (settings.mastering.ctaLine1?.trim() || settings.mastering.ctaLine2?.trim()));
+        Boolean(settings.mastering.ctaEnabled && (settings.mastering.ctaLine1?.trim() || settings.mastering.ctaLine2?.trim())) ||
+        Boolean(settings.mastering.overlayText?.trim());
 
       let mediaResponse: Response | null = null;
       if (masteringActive) {

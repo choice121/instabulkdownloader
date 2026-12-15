@@ -26,11 +26,11 @@ interface MasteringControlsProps {
 }
 
 const PROFILES: Array<{ id: MasteringProfile; title: string; subtitle: string }> = [
-  { id: 'passthrough', title: 'Original', subtitle: 'Untouched source' },
-  { id: 'sanitize', title: 'Clean Metadata', subtitle: 'Lossless strip · fast' },
-  { id: 'remaster', title: 'Pro Remaster', subtitle: 'Adaptive · EBU R128' },
+  { id: 'passthrough', title: 'Original', subtitle: 'No audio · fast copy' },
+  { id: 'sanitize', title: 'Clean Metadata', subtitle: 'No audio · no tags' },
+  { id: 'remaster', title: 'Pro Remaster', subtitle: 'No audio · 1080p · fast' },
   { id: 'creative', title: 'Creative Edit', subtitle: 'Scenes · looks · overlays' },
-  { id: 'social', title: 'Social Ready', subtitle: 'Reframe · QA verified' },
+  { id: 'social', title: 'Social Ready', subtitle: 'Reframe · compact MP4' },
 ];
 
 function normalizeDisplayProfile(profile: MasteringProfile): MasteringProfile {
@@ -55,8 +55,8 @@ export function MasteringControls({ value, onChange, compact = false }: Masterin
       patch({
         profile,
         aspectRatio: value.aspectRatio === 'original' ? '9:16' : value.aspectRatio,
-        adaptiveAnalysis: true,
-        runQa: true,
+        adaptiveAnalysis: false,
+        runQa: false,
       });
       return;
     }
@@ -65,16 +65,16 @@ export function MasteringControls({ value, onChange, compact = false }: Masterin
         profile,
         preserveChronology: true,
         adaptiveAnalysis: true,
-        runQa: true,
+        runQa: false,
       });
       return;
     }
     if (profile === 'remaster') {
       patch({
         profile,
-        adaptiveAnalysis: true,
+        adaptiveAnalysis: false,
         allowPassthroughWhenClean: true,
-        runQa: true,
+        runQa: false,
       });
       return;
     }
@@ -104,7 +104,7 @@ export function MasteringControls({ value, onChange, compact = false }: Masterin
             Post-Download Video Processing
           </span>
           <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-            Adaptive analysis, natural visual restoration, two-pass EBU R128 loudness, and automated QA verification.
+            Drops audio (-an), avoids file bloat with smart 1080p CRF 23, and caches mastered clips on server.
           </p>
         </div>
 
@@ -140,40 +140,57 @@ export function MasteringControls({ value, onChange, compact = false }: Masterin
       </div>
 
       {/* Core Automatic Modes */}
-      {isProcessingProfile && (
-        <div className="flex flex-wrap gap-x-4 gap-y-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 px-3 py-2">
-          <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
-            <input
-              type="checkbox"
-              checked={value.adaptiveAnalysis !== false}
-              onChange={(e) => patch({ adaptiveAnalysis: e.target.checked })}
-              className="accent-[var(--accent)]"
-            />
-            <span>Adaptive auto-analysis</span>
-          </label>
-          <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
-            <input
-              type="checkbox"
-              checked={value.allowPassthroughWhenClean !== false}
-              onChange={(e) => patch({ allowPassthroughWhenClean: e.target.checked })}
-              className="accent-[var(--accent)]"
-            />
-            <span>Lossless copy when clean</span>
-          </label>
-          <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
-            <input
-              type="checkbox"
-              checked={value.runQa !== false}
-              onChange={(e) => patch({ runQa: e.target.checked })}
-              className="accent-[var(--accent)]"
-            />
-            <span className="inline-flex items-center gap-1">
-              <ShieldCheck className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
-              Automated QA check
-            </span>
-          </label>
-        </div>
-      )}
+      <div className="flex flex-wrap gap-x-4 gap-y-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 px-3 py-2">
+        <label className="flex cursor-pointer items-center gap-2 font-medium text-[var(--text-primary)]">
+          <input
+            type="checkbox"
+            checked={value.audioMode === 'mute'}
+            onChange={(e) =>
+              patch({
+                audioMode: e.target.checked ? 'mute' : 'original',
+                normalizeLoudness: e.target.checked ? false : value.normalizeLoudness,
+                audioNormMode: e.target.checked ? 'off' : value.audioNormMode,
+              })
+            }
+            className="accent-[var(--accent)]"
+          />
+          <span>Drop Audio Completely (-an)</span>
+        </label>
+        {isProcessingProfile && (
+          <>
+            <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+              <input
+                type="checkbox"
+                checked={Boolean(value.adaptiveAnalysis)}
+                onChange={(e) => patch({ adaptiveAnalysis: e.target.checked })}
+                className="accent-[var(--accent)]"
+              />
+              <span>2-pass analysis</span>
+            </label>
+            <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+              <input
+                type="checkbox"
+                checked={value.allowPassthroughWhenClean !== false}
+                onChange={(e) => patch({ allowPassthroughWhenClean: e.target.checked })}
+                className="accent-[var(--accent)]"
+              />
+              <span>Lossless copy when clean</span>
+            </label>
+            <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+              <input
+                type="checkbox"
+                checked={Boolean(value.runQa)}
+                onChange={(e) => patch({ runQa: e.target.checked })}
+                className="accent-[var(--accent)]"
+              />
+              <span className="inline-flex items-center gap-1">
+                <ShieldCheck className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                QA check
+              </span>
+            </label>
+          </>
+        )}
+      </div>
 
       {/* Optional Editable Overlay Texts */}
       {activeProfile !== 'passthrough' && (
@@ -301,7 +318,7 @@ export function MasteringControls({ value, onChange, compact = false }: Masterin
                 <label className="space-y-1">
                   <span className="text-[11px] text-[var(--text-secondary)]">Encoding Preset</span>
                   <select
-                    value={value.preset || 'fast'}
+                    value={value.preset || 'veryfast'}
                     onChange={(e) => patch({ preset: e.target.value as MasteringPreset })}
                     className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
                   >
@@ -320,12 +337,26 @@ export function MasteringControls({ value, onChange, compact = false }: Masterin
                     onChange={(e) => patch({ crf: Number(e.target.value) })}
                     className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
                   >
-                    <option value={16}>16 — Visually Lossless</option>
                     <option value={18}>18 — High Master</option>
-                    <option value={20}>20 — Crisp Web HD</option>
-                    <option value={21}>21 — Fast &amp; Crisp (Default)</option>
-                    <option value={23}>23 — Balanced Size</option>
-                    <option value={26}>26 — Compact Archive</option>
+                    <option value={21}>21 — Crisp Web HD</option>
+                    <option value={23}>23 — Fast &amp; Compact (Default)</option>
+                    <option value={25}>25 — Mobile Data Saver</option>
+                    <option value={27}>27 — Ultra Compact</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[11px] text-[var(--text-secondary)]">Max Resolution</span>
+                  <select
+                    value={value.maxResolutionHeight ?? ''}
+                    onChange={(e) =>
+                      patch({ maxResolutionHeight: e.target.value ? Number(e.target.value) : null })
+                    }
+                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                  >
+                    <option value={1080}>1080p HD Max (Default)</option>
+                    <option value={720}>720p Compact Mobile Data</option>
+                    <option value="">Original Source Resolution</option>
                   </select>
                 </label>
 
@@ -347,12 +378,12 @@ export function MasteringControls({ value, onChange, compact = false }: Masterin
                 <label className="space-y-1">
                   <span className="text-[11px] text-[var(--text-secondary)]">Noise Reduction</span>
                   <select
-                    value={value.denoise || 'auto'}
+                    value={value.denoise || 'off'}
                     onChange={(e) => patch({ denoise: e.target.value as MasteringDenoiseMode })}
                     className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
                   >
+                    <option value="off">Off (Fastest)</option>
                     <option value="auto">Auto (Only When Noisy)</option>
-                    <option value="off">Off</option>
                     <option value="light">Light (hqdn3d)</option>
                     <option value="moderate">Moderate (hqdn3d)</option>
                   </select>
@@ -361,12 +392,12 @@ export function MasteringControls({ value, onChange, compact = false }: Masterin
                 <label className="space-y-1">
                   <span className="text-[11px] text-[var(--text-secondary)]">Sharpening (CAS)</span>
                   <select
-                    value={value.sharpen || 'auto'}
+                    value={value.sharpen || 'off'}
                     onChange={(e) => patch({ sharpen: e.target.value as MasteringSharpenMode })}
                     className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
                   >
+                    <option value="off">Off (Fastest)</option>
                     <option value="auto">Auto (Adaptive CAS)</option>
-                    <option value="off">Off</option>
                     <option value="cas-light">CAS Light</option>
                     <option value="cas-crisp">CAS Crisp</option>
                   </select>
@@ -384,10 +415,10 @@ export function MasteringControls({ value, onChange, compact = false }: Masterin
                     }
                     className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
                   >
+                    <option value="off">Off (Audio Dropped / Fastest)</option>
                     <option value="auto">Auto Two-Pass EBU R128</option>
                     <option value="ebu-r128">Always Two-Pass (-14 LUFS)</option>
                     <option value="dynaudnorm">Dynamic Normalizer</option>
-                    <option value="off">Off (Preserve Original)</option>
                   </select>
                 </label>
 
@@ -398,8 +429,8 @@ export function MasteringControls({ value, onChange, compact = false }: Masterin
                     onChange={(e) => patch({ audioMode: e.target.value as MasteringAudioMode })}
                     className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
                   >
-                    <option value="original">Original Audio</option>
-                    <option value="mute">Mute Audio</option>
+                    <option value="mute">Drop Audio Completely (-an · Default)</option>
+                    <option value="original">Keep Original Audio</option>
                     <option value="tempo-up">Tempo +5%</option>
                     <option value="tempo-down">Tempo -5%</option>
                   </select>

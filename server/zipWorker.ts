@@ -9,6 +9,11 @@ import { apifyPool, type RunStartInfo } from './apifyPool';
 import { isAllowedInstagramMediaUrl, resolveInstagramItemsMedia } from './instagramService';
 import { isMasteringRequired, masterMediaFile } from './mediaMaster';
 import { buildMasterCacheKey, getCachedMasterFile, storeMasterCacheFile } from './masterCache';
+import {
+  getDownloadedKeySetFromCloud,
+  isSupabaseConfigured,
+  recordDownloadedItemsInCloud,
+} from './supabaseSync';
 import { resolveTikTokNoWatermarkUrls } from './tiktokService';
 import { resolveYouTubeMediaUrls } from './youtubeService';
 import { downloadWithYtdlpToFile } from './ytdlpEngine';
@@ -322,9 +327,9 @@ function cleanupTempFiles(paths: string[]) {
   }
 }
 
-// Clean up expired jobs older than 6 hours periodically
+// Clean up expired jobs older than 24 hours periodically
 setInterval(() => {
-  const cutoff = Date.now() - 6 * 60 * 60 * 1000;
+  const cutoff = Date.now() - 24 * 60 * 60 * 1000;
   let removed = false;
   for (const [jobId, entry] of jobRegistry.entries()) {
     if (entry.running) continue;
@@ -723,7 +728,10 @@ async function streamMediaToFile(
   throw lastError || new Error('Failed to download media stream');
 }
 
-export function startDownloadJob(items: InstagramMediaItem[], options: DownloadOptions): DownloadJobStatus {
+export async function startDownloadJob(
+  rawItems: InstagramMediaItem[],
+  options: DownloadOptions
+): Promise<DownloadJobStatus> {
   const jobId = crypto.randomUUID();
   const baseZipName = sanitizePathSegment(options.zipName.replace(/\.(zip|json|csv)$/i, ''), 'media_archive');
   const controller = new AbortController();
@@ -740,16 +748,16 @@ export function startDownloadJob(items: InstagramMediaItem[], options: DownloadO
     }
 
     const content = isCsvOnly
-      ? buildMetadataCsv(items, true, true)
-      : buildMetadataJson(items, options.includeCaptions || true, options.includeMetadata || true);
+      ? buildMetadataCsv(rawItems, true, true)
+      : buildMetadataJson(rawItems, options.includeCaptions || true, options.includeMetadata || true);
 
     fs.writeFileSync(targetPath, content, 'utf8');
     const status: DownloadJobStatus = {
       jobId,
       status: 'ready',
       destination: 'metadata',
-      totalItems: items.length,
-      processedItems: items.length,
+      totalItems: rawItems.length,
+      processedItems: rawItems.length,
       totalFiles: 1,
       processedFiles: 1,
       failedFiles: 0,
@@ -774,10 +782,62 @@ export function startDownloadJob(items: InstagramMediaItem[], options: DownloadO
     return status;
   }
 
+  let items = rawItems;
+  let skippedDuplicates = 0;
+  if (options.skipDuplicates !== false && isSupabaseConfigured()) {
+    try {
+      const archivedKeys = await getDownloadedKeySetFromCloud();
+      if (archivedKeys.size > 0) {
+        const filtered = rawItems.filter(
+          (item) => !archivedKeys.has(`${item.platform || 'instagram'}:${item.id}`)
+        );
+        skippedDuplicates = rawItems.length - filtered.length;
+        items = filtered;
+      }
+    } catch (err) {
+      console.warn(
+        '[zipWorker] Cloud duplicate check failed, proceeding with submitted items:',
+        err instanceof Error ? err.message : err
+      );
+    }
+  }
+
   const fileName = `${baseZipName}.zip`;
   const zipPath = path.resolve(JOBS_DIR, `${jobId}.zip`);
   if (!zipPath.startsWith(JOBS_DIR + path.sep)) {
     throw new Error('Invalid output path');
+  }
+
+  if (items.length === 0) {
+    const readySkipped: DownloadJobStatus = {
+      jobId,
+      status: 'ready',
+      destination: 'zip',
+      totalItems: 0,
+      processedItems: 0,
+      totalFiles: 0,
+      processedFiles: 0,
+      failedFiles: 0,
+      skippedDuplicates,
+      failures: [],
+      bytesDownloaded: 0,
+      speedBps: 0,
+      percent: 100,
+      currentLabel: `All ${skippedDuplicates} items already archived in Supabase (skipped)`,
+      fileName,
+      createdAt: Date.now(),
+      canResume: false,
+    };
+    jobRegistry.set(jobId, {
+      job: readySkipped,
+      filePath: zipPath,
+      controller,
+      runs,
+      listeners,
+      tempFiles: [],
+    });
+    schedulePersistJobs(true);
+    return readySkipped;
   }
 
   const hasYouTube = items.some((i) => i.platform === 'youtube') || options.platform === 'youtube';
@@ -801,6 +861,7 @@ export function startDownloadJob(items: InstagramMediaItem[], options: DownloadO
     totalFiles: items.length,
     processedFiles: 0,
     failedFiles: 0,
+    skippedDuplicates: skippedDuplicates > 0 ? skippedDuplicates : undefined,
     failures: [],
     bytesDownloaded: 0,
     speedBps: 0,
@@ -1073,6 +1134,15 @@ async function processZipJob(
 
     const failedList: FailedFileEntry[] = [...resolutionFailures];
     let processedCount = completedSet.size;
+    const taskCountByItem = new Map<number, number>();
+    const completedCountByItem = new Map<number, number>();
+    const loggedItemIndices = new Set<number>();
+    tasks.forEach((t, idx) => {
+      taskCountByItem.set(t.itemIndex, (taskCountByItem.get(t.itemIndex) || 0) + 1);
+      if (completedSet.has(idx)) {
+        completedCountByItem.set(t.itemIndex, (completedCountByItem.get(t.itemIndex) || 0) + 1);
+      }
+    });
 
     const buildReadyEntry = (idx: number, size: number, cacheHit = false): StagedReadyFile | null => {
       const t = tasks[idx];
@@ -1199,6 +1269,27 @@ async function processZipJob(
 
           completedSet.add(myIndex);
           completedItemIndices.add(task.itemIndex);
+          const nextItemDoneCount = (completedCountByItem.get(task.itemIndex) || 0) + 1;
+          completedCountByItem.set(task.itemIndex, nextItemDoneCount);
+          const expectedForItem = taskCountByItem.get(task.itemIndex) || 1;
+          const itemHasFailure = failedList.some((f) => f.itemId === task.itemId);
+          if (
+            nextItemDoneCount >= expectedForItem &&
+            !itemHasFailure &&
+            !loggedItemIndices.has(task.itemIndex) &&
+            !options.metadataOnly &&
+            isSupabaseConfigured()
+          ) {
+            const targetItem = workingItems[task.itemIndex];
+            if (targetItem) {
+              loggedItemIndices.add(task.itemIndex);
+              void recordDownloadedItemsInCloud(
+                [targetItem],
+                options.destination || 'zip',
+                options.slideSelections
+              ).catch(() => {});
+            }
+          }
           delete manifest.failedTasks[String(myIndex)];
           manifest.completedTaskIndices = Array.from(completedSet).sort((a, b) => a - b);
           manifest.bytesDownloaded = baseBytesAtStart + sessionBytes;
@@ -1341,6 +1432,26 @@ async function processZipJob(
     const zipStat = await fs.promises.stat(zipPath).catch(() => null);
     if (zipStat && zipStat.size > 0) {
       job.bytesDownloaded = zipStat.size;
+    }
+
+    if (!options.metadataOnly && isSupabaseConfigured()) {
+      const finalFailedIds = new Set(failedList.map((f) => f.itemId));
+      const remainingToLog = workingItems.filter(
+        (it, idx) =>
+          completedItemIndices.has(idx) && !finalFailedIds.has(it.id) && !loggedItemIndices.has(idx)
+      );
+      if (remainingToLog.length > 0) {
+        await recordDownloadedItemsInCloud(
+          remainingToLog,
+          options.destination || 'zip',
+          options.slideSelections
+        ).catch((err) => {
+          console.warn(
+            '[zipWorker] Failed to record downloaded items in Supabase:',
+            err instanceof Error ? err.message : err
+          );
+        });
+      }
     }
 
     job.status = 'ready';

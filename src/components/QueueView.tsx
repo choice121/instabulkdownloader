@@ -196,13 +196,19 @@ export function QueueView({
                             · {job.cacheHits} cached
                           </span>
                         )}
+                        {(job.skippedDuplicates ?? 0) > 0 && (
+                          <span className="font-mono tabular-nums text-amber-600 dark:text-amber-400">
+                            {' '}
+                            · {job.skippedDuplicates} skipped (already archived)
+                          </span>
+                        )}
                         {isRunning && job.speedBps > 0 && (
                           <span className="font-mono tabular-nums"> · {formatSpeed(job.speedBps)}</span>
                         )}
                       </p>
                       {isRunning && isServerJob && (
                         <p className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
-                          Running in background — completed clips appear below immediately to save without waiting.
+                          Running on server — continues reliably even if you close the browser and logs finished items to Supabase automatically.
                         </p>
                       )}
                     </div>

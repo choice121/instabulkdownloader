@@ -284,7 +284,7 @@ export async function mergeCloudStudioData(cloud: {
   }
   const mergedHistory = Array.from(historyMap.values())
     .sort((a, b) => b.lastFetchedAt - a.lastFetchedAt)
-    .slice(0, 80);
+    .slice(0, 300);
 
   const bookmarkMap = new Map<string, SavedCreator>();
   for (const b of local.bookmarks) bookmarkMap.set(b.id, b);
@@ -324,7 +324,7 @@ export async function mergeCloudStudioData(cloud: {
 export async function upsertHistoryEntry(entry: HistoryEntry): Promise<HistoryEntry[]> {
   const existing = await getAllFromStore<HistoryEntry>('history');
   const filtered = existing.filter((h) => h.id !== entry.id);
-  const next = [entry, ...filtered].slice(0, 80);
+  const next = [entry, ...filtered].slice(0, 300);
   await clearStore('history');
   await putManyToStore('history', next);
   return next;

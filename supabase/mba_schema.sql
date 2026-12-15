@@ -64,10 +64,17 @@ CREATE TABLE IF NOT EXISTS mba.studio_state (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS mba.credentials (
+  key text PRIMARY KEY,
+  value_json jsonb NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
 ALTER TABLE mba.fetched_profiles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mba.bookmarks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mba.downloaded ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mba.studio_state ENABLE ROW LEVEL SECURITY;
+ALTER TABLE mba.credentials ENABLE ROW LEVEL SECURITY;
 
 GRANT USAGE ON SCHEMA mba TO service_role;
 GRANT ALL ON ALL TABLES IN SCHEMA mba TO service_role;

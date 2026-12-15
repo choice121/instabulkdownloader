@@ -1,4 +1,4 @@
-import { Bookmark, Check, Download, ExternalLink, Loader2, ShieldCheck } from 'lucide-react';
+import { Bookmark, Check, Download, ExternalLink, Loader2, RefreshCw, ShieldCheck } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BatchDock } from './components/BatchDock';
 import { CommandBar } from './components/CommandBar';
@@ -175,6 +175,7 @@ export default function App() {
   const [inspectJob, setInspectJob] = useState<InspectJobStatus | null>(null);
   const [inspectLoading, setInspectLoading] = useState(false);
   const [inspectError, setInspectError] = useState<string | null>(null);
+  const [loadedFromSnapshotAt, setLoadedFromSnapshotAt] = useState<number | null>(null);
 
   // Filtering, View & Selection
   const [filters, setFilters] = useState<FilterState>(DEFAULT_FILTERS);
@@ -218,6 +219,8 @@ export default function App() {
   const deepLinkedRef = useRef<boolean>(false);
   const exportStartLockRef = useRef<boolean>(false);
   const workspaceHydratedRef = useRef<boolean>(false);
+  const itemsRef = useRef<InstagramMediaItem[]>(items);
+  itemsRef.current = items;
 
   const addToast = useCallback((text: string, tone: 'info' | 'success' | 'error' = 'info') => {
     const id = Date.now() + Math.floor(Math.random() * 10000);
@@ -318,6 +321,7 @@ export default function App() {
           setProfile(snap.profile);
           setItems(snap.items);
           setHasMore(snap.hasMore);
+          setLoadedFromSnapshotAt(snap.fetchedAt || Date.now());
           setCacheQueryKey(buildQueryKey(snap.query, snap.platform));
           setTabCache({
             [snap.tab]: {
@@ -606,6 +610,7 @@ export default function App() {
       stopInspectListeners();
       setActiveView('studio');
       setInspectError(null);
+      setLoadedFromSnapshotAt(null);
       setInspectLoading(true);
       setPlatform(targetPlatform);
       setQuery(trimmed);
@@ -736,19 +741,21 @@ export default function App() {
             setInspectLoading(false);
 
             if (finalJob.status === 'done') {
+              setLoadedFromSnapshotAt(null);
               const nextProfile = finalJob.profile || profile;
               if (nextProfile) setProfile(nextProfile);
 
+              let savedItems = finalJob.items;
               if (opts?.appendOnly) {
-                setItems((prev) => {
-                  const seen = new Set(prev.map((i) => i.id));
-                  const merged = [...prev, ...finalJob.items.filter((i) => !seen.has(i.id))];
-                  setTabCache((tc) => ({
-                    ...tc,
-                    [finalJob.tab]: { profile: nextProfile, items: merged, hasMore: finalJob.hasMore },
-                  }));
-                  return merged;
-                });
+                const current = itemsRef.current;
+                const seen = new Set(current.map((i) => i.id));
+                const merged = [...current, ...finalJob.items.filter((i) => !seen.has(i.id))];
+                savedItems = merged;
+                setItems(merged);
+                setTabCache((tc) => ({
+                  ...tc,
+                  [finalJob.tab]: { profile: nextProfile, items: merged, hasMore: finalJob.hasMore },
+                }));
               } else {
                 setItems(finalJob.items);
                 setHasMore(finalJob.hasMore);
@@ -775,7 +782,7 @@ export default function App() {
                 username: nextProfile?.username,
                 fullName: nextProfile?.fullName,
                 avatarUrl: nextProfile?.profilePicUrl,
-                itemCount: finalJob.items.length,
+                itemCount: savedItems.length,
                 lastFetchedAt: Date.now(),
               };
               void upsertHistoryEntry(entry).then(setHistory);
@@ -784,12 +791,12 @@ export default function App() {
                 query: trimmed,
                 tab: finalJob.tab,
                 profile: nextProfile,
-                items: finalJob.items,
+                items: savedItems,
                 hasMore: finalJob.hasMore,
                 fetchedAt: entry.lastFetchedAt,
               });
               void refreshSystemStatus();
-              addToast(`Loaded ${finalJob.items.length} ${finalJob.platform} items`, 'success');
+              addToast(`Loaded ${savedItems.length} ${finalJob.platform} items`, 'success');
             } else if (finalJob.status === 'error') {
               const msg = finalJob.error || 'Lookup failed.';
               setInspectError(msg);
@@ -894,6 +901,85 @@ export default function App() {
     ]
   );
 
+  const handleLoadSavedOrInspect = useCallback(
+    async (
+      targetQuery: string,
+      targetPlatform: PlatformType,
+      targetTab?: InspectTab,
+      cacheKey?: string,
+      opts?: { forceRefresh?: boolean }
+    ) => {
+      const trimmed = targetQuery.trim();
+      if (!trimmed) return;
+      const resolvedTab = targetTab || defaultTabForPlatform(targetPlatform);
+
+      if (!opts?.forceRefresh) {
+        const snap = await fetchCloudProfileSnapshot({
+          cacheKey,
+          platform: targetPlatform,
+          query: trimmed,
+          tab: resolvedTab,
+        });
+        if (snap && (snap.profile || snap.items.length > 0)) {
+          inspectSeqRef.current += 1;
+          if (activeInspectResolveRef.current) {
+            const prevResolve = activeInspectResolveRef.current;
+            activeInspectResolveRef.current = null;
+            prevResolve(null);
+          }
+          if (activeInspectJobIdRef.current) {
+            const prevJobId = activeInspectJobIdRef.current;
+            activeInspectJobIdRef.current = null;
+            void fetch(`/api/v1/inspect/${prevJobId}/cancel`, { method: 'POST' }).catch(() => {});
+          }
+          stopInspectListeners();
+          setInspectLoading(false);
+          setInspectError(null);
+          setPlatform(snap.platform);
+          setQuery(snap.query || trimmed);
+          setActiveTab(snap.tab);
+          setProfile(snap.profile);
+          setItems(snap.items);
+          setHasMore(snap.hasMore);
+          setLoadedFromSnapshotAt(snap.fetchedAt || Date.now());
+          setSelectedIds(new Set());
+          setSlideSelections({});
+          setCacheQueryKey(buildQueryKey(snap.query || trimmed, snap.platform));
+          setTabCache({
+            [snap.tab]: {
+              profile: snap.profile,
+              items: snap.items,
+              hasMore: snap.hasMore,
+            },
+          });
+          setActiveView('studio');
+          const slug =
+            snap.profile?.username?.replace(/^@/, '').toLowerCase() ||
+            cleanHandlePreview(snap.query || trimmed).toLowerCase() ||
+            trimmed.toLowerCase();
+          void upsertHistoryEntry({
+            id: snap.historyId || `${snap.platform}:${slug}`,
+            cacheKey: snap.cacheKey,
+            query: snap.query || trimmed,
+            platform: snap.platform,
+            tab: snap.tab,
+            username: snap.profile?.username,
+            fullName: snap.profile?.fullName,
+            avatarUrl: snap.profile?.profilePicUrl,
+            itemCount: snap.items.length,
+            lastFetchedAt: snap.fetchedAt || Date.now(),
+          }).then(setHistory);
+          addToast(`Restored ${snap.items.length} saved items from Supabase`, 'success');
+          return;
+        }
+      }
+
+      setLoadedFromSnapshotAt(null);
+      void runInspect(trimmed, targetPlatform, resolvedTab);
+    },
+    [addToast, runInspect, stopInspectListeners]
+  );
+
   // Deep-link launch on initial load (?jobId= from Extension or ?u=/?q= URL launch)
   useEffect(() => {
     if (deepLinkedRef.current) return;
@@ -916,6 +1002,7 @@ export default function App() {
           setProfile(job.profile);
           setItems(job.items || []);
           setHasMore(job.hasMore);
+          setLoadedFromSnapshotAt(null);
           if (job.profile?.username) {
             setQuery(`@${job.profile.username}`);
           } else if (job.items?.[0]?.url) {
@@ -944,9 +1031,9 @@ export default function App() {
     if (u && u.trim()) {
       deepLinkedRef.current = true;
       const detected = detectPlatformFromInput(u) || 'instagram';
-      void runInspect(u, detected, defaultTabForPlatform(detected));
+      void handleLoadSavedOrInspect(u, detected, defaultTabForPlatform(detected));
     }
-  }, [addToast, runInspect]);
+  }, [addToast, handleLoadSavedOrInspect]);
 
   const handleCancelInspect = useCallback(async () => {
     inspectSeqRef.current += 1;
@@ -1017,6 +1104,7 @@ export default function App() {
             if (snap.profile) setProfile(snap.profile);
             setItems(snap.items);
             setHasMore(snap.hasMore);
+            setLoadedFromSnapshotAt(snap.fetchedAt || Date.now());
             setTabCache((tc) => ({
               ...tc,
               [nextTab]: { profile: snap.profile, items: snap.items, hasMore: snap.hasMore },
@@ -1024,60 +1112,12 @@ export default function App() {
             addToast(`Restored ${snap.items.length} saved ${nextTab} from Supabase`, 'info');
             return;
           }
+          setLoadedFromSnapshotAt(null);
           void runInspect(query, platform, nextTab, { existingProfile: profile });
         });
       }
     },
     [addToast, platform, profile, query, runInspect, tabCache]
-  );
-
-  const handleLoadSavedOrInspect = useCallback(
-    async (targetQuery: string, targetPlatform: PlatformType, targetTab?: InspectTab, cacheKey?: string) => {
-      const resolvedTab = targetTab || defaultTabForPlatform(targetPlatform);
-      const snap = await fetchCloudProfileSnapshot({
-        cacheKey,
-        platform: targetPlatform,
-        query: targetQuery,
-        tab: resolvedTab,
-      });
-      if (snap && (snap.profile || snap.items.length > 0)) {
-        inspectSeqRef.current += 1;
-        if (activeInspectResolveRef.current) {
-          const prevResolve = activeInspectResolveRef.current;
-          activeInspectResolveRef.current = null;
-          prevResolve(null);
-        }
-        if (activeInspectJobIdRef.current) {
-          const prevJobId = activeInspectJobIdRef.current;
-          activeInspectJobIdRef.current = null;
-          void fetch(`/api/v1/inspect/${prevJobId}/cancel`, { method: 'POST' }).catch(() => {});
-        }
-        stopInspectListeners();
-        setInspectLoading(false);
-        setInspectError(null);
-        setPlatform(snap.platform);
-        setQuery(snap.query || targetQuery);
-        setActiveTab(snap.tab);
-        setProfile(snap.profile);
-        setItems(snap.items);
-        setHasMore(snap.hasMore);
-        setSelectedIds(new Set());
-        setSlideSelections({});
-        setCacheQueryKey(buildQueryKey(snap.query || targetQuery, snap.platform));
-        setTabCache({
-          [snap.tab]: {
-            profile: snap.profile,
-            items: snap.items,
-            hasMore: snap.hasMore,
-          },
-        });
-        setActiveView('studio');
-        addToast(`Restored ${snap.items.length} saved items from Supabase`, 'success');
-        return;
-      }
-      void runInspect(targetQuery, targetPlatform, resolvedTab);
-    },
-    [addToast, runInspect, stopInspectListeners]
   );
 
   const handleSubmitBatch = useCallback(
@@ -1340,6 +1380,17 @@ export default function App() {
             void recordDownloadedAndSync(succeeded, options.destination || 'zip', options.slideSelections).then(
               setDownloaded
             );
+          } else if (!options.metadataOnly) {
+            void fetchCloudBootstrap().then(async (cloud) => {
+              if (cloud && cloud.configured && cloud.connected) {
+                const merged = await mergeCloudStudioData({
+                  history: cloud.history,
+                  bookmarks: cloud.bookmarks,
+                  downloaded: cloud.downloaded,
+                });
+                setDownloaded(merged.downloaded);
+              }
+            });
           }
           const shouldAutoSave =
             Boolean(finalJob.downloadUrl) &&
@@ -1460,7 +1511,7 @@ export default function App() {
       }
 
       setExportDrawerOpen(false);
-      const effectiveOptions = options;
+      const effectiveOptions: DownloadOptions = { ...options, skipDuplicates };
 
       if (effectiveOptions.destination === 'folder') {
         let activeHandle: FileSystemDirectoryHandleLike | null = null;
@@ -1579,6 +1630,12 @@ export default function App() {
         autoSavedJobsRef.current.delete(job.jobId);
         setDownloadJobs((prev) => [job, ...prev]);
         setActiveView('queue');
+        if (job.skippedDuplicates && job.skippedDuplicates > 0) {
+          addToast(
+            `Skipped ${job.skippedDuplicates} already-downloaded items from Supabase.`,
+            'info'
+          );
+        }
         if (job.status === 'ready' && job.downloadUrl) {
           pendingAutoSaveRef.current.delete(job.jobId);
           autoSavedJobsRef.current.add(job.jobId);
@@ -1590,6 +1647,9 @@ export default function App() {
             false,
             true
           );
+        } else if (job.status === 'ready') {
+          pendingAutoSaveRef.current.delete(job.jobId);
+          addToast(job.currentLabel, 'info');
         } else {
           watchDownloadJob(job, targetItems, effectiveOptions);
         }
@@ -1991,7 +2051,7 @@ export default function App() {
                 onTogglePrefetch={() =>
                   updateSettings({ ...settings, prefetchMedia: !settings.prefetchMedia })
                 }
-                onSubmitSingle={() => void runInspect(query, platform, activeTab)}
+                onSubmitSingle={() => void handleLoadSavedOrInspect(query, platform, activeTab)}
                 onSubmitBatch={(lines) => void handleSubmitBatch(lines)}
                 onCancel={() => void handleCancelInspect()}
                 onPastedTextDetected={handlePastedTextDetected}
@@ -1999,7 +2059,11 @@ export default function App() {
                   setPlatform(link.platform);
                   setQuery(link.url);
                   if (!inspectLoading) {
-                    void runInspect(link.url, link.platform, defaultTabForPlatform(link.platform));
+                    void handleLoadSavedOrInspect(
+                      link.url,
+                      link.platform,
+                      defaultTabForPlatform(link.platform)
+                    );
                   }
                 }}
                 onRemoveRecentLink={(url) => setRecentPastedLinks(removeRecentPastedLink(url))}
@@ -2060,11 +2124,31 @@ export default function App() {
                         @{profile.username} · {formatCount(profile.subscribersCount ?? profile.followersCount)}{' '}
                         {profile.platform === 'youtube' ? 'subscribers' : 'followers'} ·{' '}
                         {formatCount(profile.postsCount || items.length)} items
+                        {loadedFromSnapshotAt ? ' · Saved in Supabase' : ''}
                       </p>
                     </div>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={inspectLoading}
+                      onClick={() =>
+                        void handleLoadSavedOrInspect(
+                          query || profile.channelUrl || `@${profile.username}`,
+                          profile.platform || platform,
+                          activeTab,
+                          undefined,
+                          { forceRefresh: true }
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+                      title="Fetch latest posts directly from source instead of cached snapshot"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${inspectLoading ? 'animate-spin' : ''}`} />
+                      <span>Refresh Live</span>
+                    </button>
+
                     <button
                       type="button"
                       onClick={() => void handleTogglePinProfile()}
@@ -2103,6 +2187,26 @@ export default function App() {
                       </a>
                     )}
                   </div>
+                </section>
+              )}
+
+              {!profile && items.length > 0 && loadedFromSnapshotAt && !inspectLoading && (
+                <section className="surface-card flex flex-wrap items-center justify-between gap-3 rounded-xl px-4 py-2.5 text-xs">
+                  <span className="text-[var(--text-secondary)]">
+                    Restored {items.length} saved items from Supabase cache.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleLoadSavedOrInspect(query, platform, activeTab, undefined, {
+                        forceRefresh: true,
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] px-3 py-1 font-medium text-[var(--text-primary)] hover:border-[var(--accent)]"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>Refresh Live</span>
+                  </button>
                 </section>
               )}
 
@@ -2159,13 +2263,17 @@ export default function App() {
                   onCopyUrl={(url) => void handleCopyText(url, 'URL')}
                   onQuickSearch={(q, p) => {
                     const targetP = p || 'instagram';
-                    void runInspect(q, targetP, defaultTabForPlatform(targetP));
+                    void handleLoadSavedOrInspect(q, targetP, defaultTabForPlatform(targetP));
                   }}
                   onSelectRecentLink={(link) => {
                     setPlatform(link.platform);
                     setQuery(link.url);
                     if (!inspectLoading) {
-                      void runInspect(link.url, link.platform, defaultTabForPlatform(link.platform));
+                      void handleLoadSavedOrInspect(
+                        link.url,
+                        link.platform,
+                        defaultTabForPlatform(link.platform)
+                      );
                     }
                   }}
                 />
@@ -2364,6 +2472,37 @@ export default function App() {
                 }
               }}
               syncBusy={syncBusy}
+              onSupabaseConnected={async () => {
+                setSyncBusy(true);
+                try {
+                  const cloud = await fetchCloudBootstrap();
+                  if (cloud && cloud.configured && cloud.connected) {
+                    const merged = await mergeCloudStudioData({
+                      history: cloud.history,
+                      bookmarks: cloud.bookmarks,
+                      downloaded: cloud.downloaded,
+                    });
+                    setHistory(merged.history);
+                    setBookmarks(merged.bookmarks);
+                    setDownloaded(merged.downloaded);
+                    setRecentPastedLinks((prev) => seedPastedLinksFromHistory(merged.history, prev));
+                    if (!profile && items.length === 0 && cloud.activeSnapshot) {
+                      const snap = cloud.activeSnapshot;
+                      setPlatform(snap.platform);
+                      setQuery(snap.query);
+                      setActiveTab(snap.tab);
+                      setProfile(snap.profile);
+                      setItems(snap.items);
+                      setHasMore(snap.hasMore);
+                      setLoadedFromSnapshotAt(snap.fetchedAt || Date.now());
+                    }
+                    addToast('Connected to Supabase and hydrated credentials & archive!', 'success');
+                  }
+                  await refreshSystemStatus();
+                } finally {
+                  setSyncBusy(false);
+                }
+              }}
               onSyncNow={async () => {
                 setSyncBusy(true);
                 try {
@@ -2400,6 +2539,7 @@ export default function App() {
                       setProfile(snap.profile);
                       setItems(snap.items);
                       setHasMore(snap.hasMore);
+                      setLoadedFromSnapshotAt(snap.fetchedAt || Date.now());
                     }
                     addToast('Synced local workspace with Supabase', 'success');
                   } else {

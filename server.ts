@@ -75,6 +75,7 @@ import {
   getSupabaseSyncStatus,
   isSupabaseConfigured,
   pullFullCloudBootstrap,
+  resetSupabaseClient,
   saveStudioStateInCloud,
   upsertBookmarkInCloud,
   upsertDownloadedInCloud,
@@ -395,7 +396,7 @@ async function startServer() {
       }
       for (const t of list) {
         if (typeof t === 'string' && t.trim()) {
-          apifyPool.addRuntimeToken(t.trim());
+          await apifyPool.addRuntimeToken(t.trim());
         }
       }
       const summary = apifyPool.getSummary();
@@ -414,6 +415,131 @@ async function startServer() {
     await apifyPool.initVault(true);
     apifyPool.reloadFromEnv();
     res.json({ ok: true, apify: apifyPool.getSummary() });
+  });
+
+  // One-step Supabase connection + automatic credential/schema hydration for fresh imports
+  app.post('/api/v1/system/connect-supabase', async (req, res) => {
+    try {
+      const {
+        managementToken,
+        projectName = 'Invitation-Homes',
+        supabaseUrl: rawUrl,
+        serviceRoleKey: rawKey,
+        schema: rawSchema,
+      } = (req.body || {}) as {
+        managementToken?: string;
+        projectName?: string;
+        supabaseUrl?: string;
+        serviceRoleKey?: string;
+        schema?: string;
+      };
+
+      const targetSchema = /^[a-z_][a-z0-9_]*$/i.test((rawSchema || '').trim())
+        ? rawSchema!.trim()
+        : (process.env.SUPABASE_SCHEMA || 'mba').trim();
+
+      let resolvedUrl = (rawUrl || '').trim();
+      let resolvedKey = (rawKey || '').trim();
+
+      if (managementToken && managementToken.trim()) {
+        const token = managementToken.trim();
+        const projectsRes = await fetch('https://api.supabase.com/v1/projects', {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (!projectsRes.ok) {
+          throw new Error(`Supabase API rejected access token (HTTP ${projectsRes.status})`);
+        }
+        const projects = (await projectsRes.json()) as Array<{
+          id: string;
+          name?: string;
+          status?: string;
+        }>;
+        if (!Array.isArray(projects) || projects.length === 0) {
+          throw new Error('No Supabase projects found for this access token.');
+        }
+        const preferredName = String(projectName || '').trim().toLowerCase();
+        const match =
+          projects.find((p) => (p.name || '').toLowerCase() === preferredName) ||
+          projects.find((p) => (p.name || '').toLowerCase().includes('invitation')) ||
+          projects.find((p) => String(p.status || '').toUpperCase().includes('ACTIVE')) ||
+          projects[0];
+
+        resolvedUrl = `https://${match.id}.supabase.co`;
+
+        const keysRes = await fetch(`https://api.supabase.com/v1/projects/${match.id}/api-keys`, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (!keysRes.ok) {
+          throw new Error(`Failed to fetch project API keys (HTTP ${keysRes.status})`);
+        }
+        const apiKeys = (await keysRes.json()) as Array<{ name?: string; api_key?: string }>;
+        const serviceRole = apiKeys.find((k) => k.name === 'service_role' && k.api_key);
+        if (!serviceRole?.api_key) {
+          throw new Error('Could not locate service_role key for selected Supabase project.');
+        }
+        resolvedKey = serviceRole.api_key;
+
+        // Ensure isolated `mba` schema & tables exist on the target database
+        const schemaPath = path.resolve(process.cwd(), 'supabase', 'mba_schema.sql');
+        if (fs.existsSync(schemaPath)) {
+          const sql = fs.readFileSync(schemaPath, 'utf8');
+          await fetch(`https://api.supabase.com/v1/projects/${match.id}/database/query`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ query: sql }),
+            signal: AbortSignal.timeout(20_000),
+          }).catch(() => {});
+        }
+      }
+
+      if (!/^https:\/\//i.test(resolvedUrl) || !resolvedKey) {
+        return res.status(400).json({
+          error: 'Provide a valid Supabase Access Token or both SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.',
+        });
+      }
+
+      process.env.SUPABASE_URL = resolvedUrl;
+      process.env.SUPABASE_SERVICE_ROLE_KEY = resolvedKey;
+      process.env.SUPABASE_SCHEMA = targetSchema;
+      resetSupabaseClient();
+
+      // Persist connection variables into gitignored .env for restarts
+      try {
+        const envPath = path.resolve(process.cwd(), '.env');
+        const existing = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
+        const keptLines = existing
+          .split(/\r?\n/)
+          .filter(
+            (l) =>
+              l.trim() &&
+              !l.startsWith('SUPABASE_URL=') &&
+              !l.startsWith('SUPABASE_SERVICE_ROLE_KEY=') &&
+              !l.startsWith('SUPABASE_SCHEMA=')
+          );
+        keptLines.push(`SUPABASE_URL=${resolvedUrl}`);
+        keptLines.push(`SUPABASE_SERVICE_ROLE_KEY=${resolvedKey}`);
+        keptLines.push(`SUPABASE_SCHEMA=${targetSchema}`);
+        fs.writeFileSync(envPath, `${keptLines.join('\n')}\n`, 'utf8');
+      } catch {
+        // ignore if filesystem is read-only
+      }
+
+      await apifyPool.initVault(true);
+      const [supabase, apify] = await Promise.all([
+        getSupabaseSyncStatus(),
+        Promise.resolve(apifyPool.getSummary()),
+      ]);
+      return res.json({ ok: true, supabase, apify });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to configure Supabase connection.',
+      });
+    }
   });
 
   // Non-blocking async inspect start (auto-detects Instagram vs YouTube vs TikTok)
@@ -473,7 +599,12 @@ async function startServer() {
               profile: updated.profile,
               items: updated.items,
               hasMore: updated.hasMore,
-            }).catch(() => {});
+            }).catch((err) => {
+              console.warn(
+                '[supabase] Failed to persist profile snapshot:',
+                err instanceof Error ? err.message : err
+              );
+            });
           } else if (updated.status !== 'running') {
             unsub();
           }
@@ -1323,7 +1454,7 @@ async function startServer() {
   });
 
   // Start unlimited bulk ZIP / CSV / JSON download job
-  const handleDownloadStart = (req: express.Request, res: express.Response) => {
+  const handleDownloadStart = async (req: express.Request, res: express.Response) => {
     try {
       const { items, options } = req.body as {
         items?: InstagramMediaItem[];
@@ -1352,10 +1483,11 @@ async function startServer() {
         includeSubtitles: Boolean(options?.includeSubtitles),
         tiktokAudioOnly: Boolean(options?.tiktokAudioOnly),
         includeSounds: Boolean(options?.includeSounds),
+        skipDuplicates: options?.skipDuplicates !== false,
         mastering: options?.mastering,
       };
 
-      const job = startDownloadJob(items, normalizedOptions);
+      const job = await startDownloadJob(items, normalizedOptions);
       return res.json(job);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to start download job.';

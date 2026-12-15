@@ -48,6 +48,7 @@ interface SettingsViewProps {
   onReloadPool: () => void;
   onClearCookies: (platform?: PlatformType) => Promise<void>;
   onSyncNow?: () => Promise<void>;
+  onSupabaseConnected?: () => Promise<void>;
   syncBusy?: boolean;
 }
 
@@ -69,6 +70,7 @@ export function SettingsView({
   onReloadPool,
   onClearCookies,
   onSyncNow,
+  onSupabaseConnected,
   syncBusy = false,
 }: SettingsViewProps) {
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -76,6 +78,55 @@ export function SettingsView({
   const [newTokenInput, setNewTokenInput] = useState('');
   const [savingToken, setSavingToken] = useState(false);
   const [tokenSaveMsg, setTokenSaveMsg] = useState<string | null>(null);
+  const [showSupabaseSetup, setShowSupabaseSetup] = useState(false);
+  const [sbMode, setSbMode] = useState<'token' | 'manual'>('token');
+  const [sbManagementToken, setSbManagementToken] = useState('');
+  const [sbProjectName, setSbProjectName] = useState('Invitation-Homes');
+  const [sbUrl, setSbUrl] = useState('https://poqgtsltsziuwvzskgth.supabase.co');
+  const [sbServiceKey, setSbServiceKey] = useState('');
+  const [sbConnecting, setSbConnecting] = useState(false);
+  const [sbMsg, setSbMsg] = useState<string | null>(null);
+
+  const handleConnectSupabase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSbConnecting(true);
+    setSbMsg(null);
+    try {
+      const payload =
+        sbMode === 'token'
+          ? { managementToken: sbManagementToken.trim(), projectName: sbProjectName.trim() || 'Invitation-Homes' }
+          : { supabaseUrl: sbUrl.trim(), serviceRoleKey: sbServiceKey.trim() };
+      const res = await fetch('/api/v1/system/connect-supabase', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        apify?: { activeTokens?: number; totalTokens?: number };
+        supabase?: { connected?: boolean; schema?: string; counts?: { profiles?: number } };
+      };
+      if (!res.ok) throw new Error(data.error || 'Failed to connect Supabase');
+      setSbManagementToken('');
+      setSbServiceKey('');
+      setShowSupabaseSetup(false);
+      const tokenCount = data.apify?.totalTokens ?? 0;
+      const profileCount = data.supabase?.counts?.profiles ?? 0;
+      setSbMsg(
+        `Connected! Auto-loaded ${tokenCount} Apify tokens and ${profileCount} saved profiles from Supabase.`
+      );
+      if (onSupabaseConnected) {
+        await onSupabaseConnected();
+      } else {
+        onRefreshStatus();
+      }
+      window.setTimeout(() => setSbMsg(null), 5000);
+    } catch (err) {
+      setSbMsg(err instanceof Error ? err.message : 'Failed to connect Supabase');
+    } finally {
+      setSbConnecting(false);
+    }
+  };
 
   const handleAddToken = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -228,8 +279,111 @@ export function SettingsView({
                 <span>Sync Now</span>
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setShowSupabaseSetup((v) => !v)}
+              className="rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+            >
+              {showSupabaseSetup ? 'Hide Setup' : systemStatus?.supabase?.connected ? 'Switch Project' : 'Connect'}
+            </button>
           </div>
         </div>
+
+        {sbMsg && (
+          <p
+            className={`text-xs font-medium ${
+              sbMsg.startsWith('Connected!') ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'
+            }`}
+          >
+            {sbMsg}
+          </p>
+        )}
+
+        {(showSupabaseSetup || !systemStatus?.supabase?.connected) && (
+          <form
+            onSubmit={handleConnectSupabase}
+            className="space-y-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="font-semibold text-[var(--text-primary)]">
+                Quick Connect Supabase (Auto-loads saved profiles, history &amp; Apify tokens)
+              </p>
+              <div className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setSbMode('token')}
+                  className={`rounded-md px-2.5 py-1 font-medium transition ${
+                    sbMode === 'token' ? 'accent-btn' : 'text-[var(--text-secondary)]'
+                  }`}
+                >
+                  Supabase Token
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSbMode('manual')}
+                  className={`rounded-md px-2.5 py-1 font-medium transition ${
+                    sbMode === 'manual' ? 'accent-btn' : 'text-[var(--text-secondary)]'
+                  }`}
+                >
+                  URL + Service Key
+                </button>
+              </div>
+            </div>
+
+            {sbMode === 'token' ? (
+              <div className="grid gap-2 sm:grid-cols-3">
+                <input
+                  type="password"
+                  placeholder="Supabase Personal Access Token (sbp_...)"
+                  value={sbManagementToken}
+                  onChange={(e) => setSbManagementToken(e.target.value)}
+                  className="sm:col-span-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
+                />
+                <input
+                  type="text"
+                  placeholder="Project name (Invitation-Homes)"
+                  value={sbProjectName}
+                  onChange={(e) => setSbProjectName(e.target.value)}
+                  className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
+                />
+              </div>
+            ) : (
+              <div className="grid gap-2 sm:grid-cols-2">
+                <input
+                  type="url"
+                  placeholder="https://your-project.supabase.co"
+                  value={sbUrl}
+                  onChange={(e) => setSbUrl(e.target.value)}
+                  className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
+                />
+                <input
+                  type="password"
+                  placeholder="SUPABASE_SERVICE_ROLE_KEY"
+                  value={sbServiceKey}
+                  onChange={(e) => setSbServiceKey(e.target.value)}
+                  className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
+                />
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[11px] text-[var(--text-muted)]">
+                Credentials are saved locally in .env and automatically hydrate your Apify pool + archived registry.
+              </p>
+              <button
+                type="submit"
+                disabled={
+                  sbConnecting ||
+                  (sbMode === 'token' ? !sbManagementToken.trim() : !sbUrl.trim() || !sbServiceKey.trim())
+                }
+                className="accent-btn inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold shadow-sm disabled:opacity-50"
+              >
+                {sbConnecting ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Cloud className="h-3.5 w-3.5" />}
+                <span>{sbConnecting ? 'Connecting…' : 'Connect & Auto-Hydrate'}</span>
+              </button>
+            </div>
+          </form>
+        )}
       </section>
 
       {/* Appearance */}
@@ -495,7 +649,7 @@ export function SettingsView({
               </h2>
               <p className="text-[11px] text-[var(--text-muted)] tabular-nums">
                 {systemStatus
-                  ? `${systemStatus.apify.activeTokens} active / ${systemStatus.apify.totalTokens} total tokens · Used only if direct extraction hits a login wall`
+                  ? `${systemStatus.apify.activeTokens} active / ${systemStatus.apify.totalTokens} total tokens · Auto-synced with Supabase across devices & fresh imports`
                   : 'Loading pool status…'}
               </p>
             </div>

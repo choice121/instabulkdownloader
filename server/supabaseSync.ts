@@ -115,6 +115,11 @@ export function isSupabaseConfigured(): boolean {
   return Boolean(url && key && /^https:\/\//i.test(url));
 }
 
+export function resetSupabaseClient(): void {
+  cachedClient = null;
+  cachedSignature = '';
+}
+
 function getSupabaseClient(): SupabaseClient<any, any, string> | null {
   if (!isSupabaseConfigured()) return null;
   const url = process.env.SUPABASE_URL!.trim();
@@ -136,6 +141,21 @@ function getSupabaseClient(): SupabaseClient<any, any, string> | null {
   return cachedClient;
 }
 
+const PROFILE_TAB_SEGMENTS = new Set([
+  'posts',
+  'reels',
+  'stories',
+  'highlights',
+  'videos',
+  'shorts',
+  'playlists',
+  'tiktoks',
+  'reposts',
+  'tagged',
+  'streams',
+  'featured',
+]);
+
 function normalizeHandleForKey(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
@@ -143,10 +163,14 @@ function normalizeHandleForKey(raw: string): string {
     try {
       const u = new URL(trimmed);
       const parts = u.pathname.split('/').filter(Boolean);
+      if (parts.length >= 2 && PROFILE_TAB_SEGMENTS.has(parts[parts.length - 1].toLowerCase())) {
+        parts.pop();
+      }
       if (parts.length === 1) {
         return parts[0].replace(/^@/, '').toLowerCase();
       }
-      return `${u.hostname.replace(/^www\./, '').toLowerCase()}${u.pathname.replace(/\/+$/, '').toLowerCase()}`;
+      const cleanPath = parts.length > 0 ? `/${parts.join('/')}` : '';
+      return `${u.hostname.replace(/^www\./, '').toLowerCase()}${cleanPath.toLowerCase()}`;
     } catch {
       return trimmed.toLowerCase();
     }
@@ -370,6 +394,7 @@ export async function getFetchedProfileSnapshot(params: {
 
   if (params.platform && params.query) {
     const tab = params.tab;
+    const slug = normalizeHandleForKey(params.query);
     if (tab) {
       const candidateKey = buildCloudCacheKey(params.platform, params.query, tab);
       const { data, error } = await client
@@ -379,6 +404,22 @@ export async function getFetchedProfileSnapshot(params: {
         .maybeSingle();
       if (error) throw new Error(error.message);
       if (data) return rowToSnapshot(data as FetchedProfileRow);
+
+      // Fallback match by username + platform + tab when input was a non-canonical URL or handle
+      if (slug && !slug.includes('/')) {
+        const { data: byUser, error: uErr } = await client
+          .from('fetched_profiles')
+          .select('*')
+          .eq('platform', params.platform)
+          .eq('tab', tab)
+          .ilike('username', slug)
+          .order('fetched_at', { ascending: false })
+          .limit(1);
+        if (uErr) throw new Error(uErr.message);
+        if (Array.isArray(byUser) && byUser.length > 0) {
+          return rowToSnapshot(byUser[0] as FetchedProfileRow);
+        }
+      }
     }
 
     const prefix = `${buildHistoryEntryId(params.platform, params.query)}:%`;
@@ -391,6 +432,19 @@ export async function getFetchedProfileSnapshot(params: {
     if (error) throw new Error(error.message);
     if (Array.isArray(data) && data.length > 0) {
       return rowToSnapshot(data[0] as FetchedProfileRow);
+    }
+
+    // Final fallback by exact query string
+    const { data: byQuery, error: qErr } = await client
+      .from('fetched_profiles')
+      .select('*')
+      .eq('platform', params.platform)
+      .eq('query', params.query.trim())
+      .order('fetched_at', { ascending: false })
+      .limit(1);
+    if (qErr) throw new Error(qErr.message);
+    if (Array.isArray(byQuery) && byQuery.length > 0) {
+      return rowToSnapshot(byQuery[0] as FetchedProfileRow);
     }
   }
 
@@ -457,8 +511,108 @@ export async function upsertDownloadedInCloud(records: DownloadedRecord[]): Prom
     downloaded_at: r.downloadedAt || Date.now(),
     destination: r.destination,
   }));
-  const { error } = await client.from('downloaded').upsert(rows, { onConflict: 'key' });
-  if (error) throw new Error(error.message);
+  const BATCH_SIZE = 500;
+  for (let i = 0; i < rows.length; i += BATCH_SIZE) {
+    const chunk = rows.slice(i, i + BATCH_SIZE);
+    const { error } = await client.from('downloaded').upsert(chunk, { onConflict: 'key' });
+    if (error) throw new Error(error.message);
+  }
+}
+
+export async function recordDownloadedItemsInCloud(
+  items: InstagramMediaItem[],
+  destination: DownloadedRecord['destination'],
+  slideSelections?: Record<string, number[]>
+): Promise<void> {
+  if (!isSupabaseConfigured() || items.length === 0) return;
+  const now = Date.now();
+  const records: DownloadedRecord[] = items.map((item) => {
+    const platform = (item.platform || 'instagram') as PlatformType;
+    return {
+      key: `${platform}:${item.id}`,
+      platform,
+      itemId: item.id,
+      shortcode: item.shortcode || item.id,
+      owner: item.channelName || item.ownerUsername || platform || 'media',
+      title: item.title || item.caption?.slice(0, 80) || item.shortcode || item.id,
+      type: item.type || 'video',
+      url: item.url || '',
+      slidesDownloaded: slideSelections?.[item.id],
+      downloadedAt: now,
+      destination,
+    };
+  });
+  await upsertDownloadedInCloud(records);
+}
+
+export async function getDownloadedKeySetFromCloud(): Promise<Set<string>> {
+  const keys = new Set<string>();
+  const client = getSupabaseClient();
+  if (!client) return keys;
+
+  const PAGE_SIZE = 1000;
+  for (let offset = 0; offset < 20_000; offset += PAGE_SIZE) {
+    const { data, error } = await client
+      .from('downloaded')
+      .select('key')
+      .order('downloaded_at', { ascending: false })
+      .range(offset, offset + PAGE_SIZE - 1);
+    if (error) {
+      throw new Error(error.message);
+    }
+    const rows = (data as Array<{ key: string }> | null) || [];
+    for (const row of rows) {
+      if (row.key) keys.add(row.key);
+    }
+    if (rows.length < PAGE_SIZE) break;
+  }
+  return keys;
+}
+
+export async function getCloudCredential<T = unknown>(key: string): Promise<T | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  const { data, error } = await client
+    .from('credentials')
+    .select('value_json')
+    .eq('key', key)
+    .maybeSingle();
+  if (error) {
+    // Gracefully return null if credentials table hasn't been created yet
+    if (error.message.includes('credentials') || error.code === '42P01' || error.code === 'PGRST205') {
+      return null;
+    }
+    throw new Error(error.message);
+  }
+  return ((data as { value_json?: T } | null)?.value_json ?? null) as T | null;
+}
+
+export async function setCloudCredential(key: string, value: unknown): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client) return;
+  const { error } = await client
+    .from('credentials')
+    .upsert({ key, value_json: value, updated_at: new Date().toISOString() }, { onConflict: 'key' });
+  if (error) {
+    throw new Error(error.message);
+  }
+}
+
+export async function loadApifyTokensFromCloud(): Promise<string[]> {
+  try {
+    const val = await getCloudCredential<{ tokens?: unknown } | string[]>('apify_tokens');
+    if (!val) return [];
+    const list = Array.isArray(val) ? val : Array.isArray(val.tokens) ? val.tokens : [];
+    return list.map((t) => String(t || '').trim()).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+export async function saveApifyTokensToCloud(tokens: string[]): Promise<void> {
+  const clean = Array.from(new Set(tokens.map((t) => String(t || '').trim()).filter(Boolean)));
+  if (clean.length === 0 || !isSupabaseConfigured()) return;
+  await setCloudCredential('apify_tokens', { tokens: clean });
 }
 
 export async function deleteDownloadedInCloud(key: string): Promise<void> {
@@ -527,25 +681,40 @@ export async function pullFullCloudBootstrap(): Promise<{
   }
 
   try {
-    const [profilesRes, bookmarksRes, downloadedRes, stateRes] = await Promise.all([
+    const [profilesRes, bookmarksRes, stateRes] = await Promise.all([
       client
         .from('fetched_profiles')
         .select('cache_key, platform, query, tab, username, full_name, avatar_url, item_count, fetched_at')
         .order('fetched_at', { ascending: false })
-        .limit(80),
-      client.from('bookmarks').select('*').order('pinned_at', { ascending: false }).limit(200),
-      client.from('downloaded').select('*').order('downloaded_at', { ascending: false }).limit(2000),
+        .limit(300),
+      client.from('bookmarks').select('*').order('pinned_at', { ascending: false }).limit(300),
       client.from('studio_state').select('*').eq('id', 'default').maybeSingle(),
     ]);
 
-    const firstErr = profilesRes.error || bookmarksRes.error || downloadedRes.error || stateRes.error;
+    const firstErr = profilesRes.error || bookmarksRes.error || stateRes.error;
     if (firstErr) {
       throw new Error(firstErr.message);
     }
 
+    const allDownloadedRows: DownloadedRow[] = [];
+    const PAGE_SIZE = 1000;
+    for (let offset = 0; offset < 10_000; offset += PAGE_SIZE) {
+      const dlRes = await client
+        .from('downloaded')
+        .select('*')
+        .order('downloaded_at', { ascending: false })
+        .range(offset, offset + PAGE_SIZE - 1);
+      if (dlRes.error) {
+        throw new Error(dlRes.error.message);
+      }
+      const rows = (dlRes.data as DownloadedRow[] | null) || [];
+      allDownloadedRows.push(...rows);
+      if (rows.length < PAGE_SIZE) break;
+    }
+
     const history = ((profilesRes.data as FetchedProfileRow[] | null) || []).map(rowToHistoryEntry);
     const bookmarks = ((bookmarksRes.data as BookmarkRow[] | null) || []).map(rowToBookmark);
-    const downloaded = ((downloadedRes.data as DownloadedRow[] | null) || []).map(rowToDownloaded);
+    const downloaded = allDownloadedRows.map(rowToDownloaded);
     const stateRow = stateRes.data as StudioStateRow | null;
     const workspaceMeta = stateRow?.workspace_meta_json || null;
 

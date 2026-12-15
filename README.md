@@ -21,11 +21,14 @@ When this repository is imported into a new Google AI Studio project or Node.js 
    - This installs runtime/dev dependencies (`tsx`, `typescript`, `vite`, `express`, `archiver`, etc.) **plus** bundled fallback binaries (`ffmpeg-static` and `ffprobe-static`).
    - `postinstall` automatically runs `node scripts/bootstrap.mjs --quiet` to verify Node.js, FFmpeg/FFprobe (prefers full system binaries when installed, otherwise falls back to `ffmpeg-static`/`ffprobe-static`), overlay fonts, and env configuration.
    - To also pre-download `yt-dlp` into `os.tmpdir()/mba-bin/`, run `npm run setup`.
-2. **Environment & Secrets (Optional for YouTube/TikTok; Required for Apify-backed Instagram lookups):**
-   - Set `APIFY_API_TOKENS` (or `APIFY_API_TOKEN` / encrypted Vault env vars: `VAULT_PASSPHRASE` + `APIFY_VAULT_GIST_ID` + `GITHUB_GIST_TOKEN`, or `VAULT_PASSPHRASE` + `APIFY_VAULT_DATA`) in **Settings → Secrets**.
-   - Optional overrides: `FFMPEG_PATH`, `FFPROBE_PATH`, `OVERLAY_FONT_PATH`.
-   - **Never** hardcode or commit API keys, GitHub tokens, or passphrases into source files or `.env`.
-   - To create an encrypted private Gist vault from the terminal, run `npm run vault:create`.
+2. **Supabase Cloud Sync & Automatic Credentials (Fresh Imports / Cross-Device):**
+   - Connect once via **Settings → Cross-Device Cloud Sync (Supabase)** (paste your Supabase Personal Access Token or `SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY`) or set them in Secrets / `.env` (`SUPABASE_SCHEMA=mba`).
+   - Once connected, the server automatically:
+     - Hydrates the shared **Apify token pool** (`mba.credentials`) with zero manual token entry.
+     - Restores **saved profile & channel snapshots** (`mba.fetched_profiles`) so already-loaded profiles never need to be re-scraped across devices or new environments (use **Refresh Live** when you want fresh posts).
+     - Enforces **server-side duplicate skipping** (`mba.downloaded`) and logs finished background ZIP downloads directly to Supabase even if the browser is closed.
+   - Optional overrides: `APIFY_API_TOKENS`, `FFMPEG_PATH`, `FFPROBE_PATH`, `OVERLAY_FONT_PATH`.
+   - **Never** hardcode or commit API keys, service role keys, or personal access tokens into tracked source files.
 3. **Verify Types, Build & Processing Engine:**
    - Run `npm run lint` (`tsc --noEmit`).
    - Run `npm run build` (`vite build`).
@@ -34,7 +37,7 @@ When this repository is imported into a new Google AI Studio project or Node.js 
    - Start/restart with `npm run dev` (`tsx server.ts` listening on `0.0.0.0:3000`).
    - `vite.config.ts` includes `allowedHosts: true` so cloud preview proxy hostnames work out of the box.
 5. **Smoke-Test Health:**
-   - Verify `GET /api/v1/system/status` returns `{"ok":true,"unlimited":true,...}` including `ffmpeg.available: true`, `ytdlp.available: true`, and `processing.ffmpegAvailable: true`.
+   - Verify `GET /api/v1/system/status` returns `{"ok":true,"unlimited":true,...}` including `ffmpeg.available: true`, `ytdlp.available: true`, `supabase.connected: true`, and `processing.ffmpegAvailable: true`.
    - Verify `GET /api/v1/processing/capabilities` returns live compiled encoder/filter availability and worker pool limits.
 
 ---

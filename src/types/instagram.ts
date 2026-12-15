@@ -307,6 +307,7 @@ export interface DownloadOptions {
   includeSubtitles?: boolean;
   tiktokAudioOnly?: boolean;
   includeSounds?: boolean;
+  skipDuplicates?: boolean;
   mastering?: MasteringOptions;
 }
 
@@ -337,6 +338,7 @@ export interface DownloadJobStatus {
   totalFiles: number;
   processedFiles: number;
   failedFiles: number;
+  skippedDuplicates?: number;
   failures?: FailedFileEntry[];
   readyFiles?: StagedReadyFile[];
   cacheHits?: number;

@@ -139,16 +139,37 @@ async function main() {
 
   await ensureYtdlp();
 
+  let envText = '';
+  try {
+    const envPath = path.resolve(process.cwd(), '.env');
+    if (fs.existsSync(envPath)) {
+      envText = fs.readFileSync(envPath, 'utf8');
+    }
+  } catch {
+    // ignore
+  }
+
+  const hasSupabaseUrl = Boolean(process.env.SUPABASE_URL || /^SUPABASE_URL=\S+/m.test(envText));
+  const hasSupabaseKey = Boolean(
+    process.env.SUPABASE_SERVICE_ROLE_KEY || /^SUPABASE_SERVICE_ROLE_KEY=\S+/m.test(envText)
+  );
+  if (hasSupabaseUrl && hasSupabaseKey) {
+    log('Supabase cloud sync configured — Apify tokens, saved profiles & download dedup will auto-hydrate.');
+  } else {
+    log('Supabase service key not yet set; add SUPABASE_SERVICE_ROLE_KEY in .env or connect in Settings -> Cross-Device Cloud Sync.');
+  }
+
   const hasApifyEnv = Boolean(
     process.env.APIFY_API_TOKENS ||
       process.env.APIFY_API_TOKEN ||
       process.env.APIFY_TOKEN ||
-      process.env.VAULT_PASSPHRASE
+      process.env.VAULT_PASSPHRASE ||
+      /^APIFY_API_TOKENS=\S+/m.test(envText)
   );
   log(
     hasApifyEnv
       ? 'Apify credentials/vault env vars detected.'
-      : 'No Apify env vars detected (direct yt-dlp/TikTok/YouTube engine still works; add APIFY_API_TOKENS for Instagram).'
+      : 'No local Apify env vars detected (will auto-load from Supabase `mba.credentials` when connected, or use direct yt-dlp).'
   );
 }
 

@@ -1,3 +1,10 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  isSupabaseConfigured,
+  loadApifyTokensFromCloud,
+  saveApifyTokensToCloud,
+} from './supabaseSync';
 import { loadTokensFromRemoteVault, parseTokenList } from './tokenVault';
 
 export type TokenStatus = 'active' | 'exhausted' | 'cooldown' | 'invalid';
@@ -106,6 +113,7 @@ function classifyApifyError(
 class ApifyTokenPool {
   private states: PoolTokenState[] = [];
   private vaultTokens: string[] = [];
+  private cloudTokens: string[] = [];
   private runtimeTokens: string[] = [];
   private vaultLoaded = false;
   private vaultError: string | null = null;
@@ -115,11 +123,31 @@ class ApifyTokenPool {
     this.reloadFromEnv();
   }
 
-  addRuntimeToken(token: string): void {
+  private persistTokensLocally(tokens: string[]): void {
+    try {
+      const envPath = path.resolve(process.cwd(), '.env');
+      const existing = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
+      const lines = existing
+        .split(/\r?\n/)
+        .filter((l) => l.trim() && !l.startsWith('APIFY_API_TOKENS='));
+      lines.push(`APIFY_API_TOKENS=${tokens.join(',')}`);
+      fs.writeFileSync(envPath, `${lines.join('\n')}\n`, 'utf8');
+      process.env.APIFY_API_TOKENS = tokens.join(',');
+    } catch {
+      // ignore if filesystem is read-only
+    }
+  }
+
+  async addRuntimeToken(token: string): Promise<void> {
     const trimmed = String(token || '').trim();
     if (trimmed && !this.runtimeTokens.includes(trimmed)) {
       this.runtimeTokens.push(trimmed);
       this.reloadFromEnv();
+      const all = this.states.map((s) => s.token);
+      this.persistTokensLocally(all);
+      if (isSupabaseConfigured()) {
+        await saveApifyTokensToCloud(all).catch(() => {});
+      }
     }
   }
 
@@ -131,15 +159,39 @@ class ApifyTokenPool {
       if (unlocked.length > 0) {
         this.vaultTokens = unlocked;
         this.vaultError = null;
-        this.reloadFromEnv();
       }
     } catch (err) {
       this.vaultError = err instanceof Error ? err.message : 'Failed to unlock encrypted vault.';
     }
+
+    if (isSupabaseConfigured()) {
+      try {
+        const fromCloud = await loadApifyTokensFromCloud();
+        if (fromCloud.length > 0) {
+          this.cloudTokens = fromCloud;
+        }
+        this.reloadFromEnv();
+        const mergedAll = this.states.map((s) => s.token);
+        const cloudSet = new Set(fromCloud);
+        const hasNewLocalTokens = mergedAll.some((t) => !cloudSet.has(t));
+        if (mergedAll.length > 0 && hasNewLocalTokens) {
+          await saveApifyTokensToCloud(mergedAll);
+        }
+        return;
+      } catch {
+        // non-fatal if Supabase is temporarily unreachable
+      }
+    }
+
+    this.reloadFromEnv();
   }
 
   reloadFromEnv(): void {
-    const tokens = collectTokensFromEnv([...this.vaultTokens, ...this.runtimeTokens]);
+    const tokens = collectTokensFromEnv([
+      ...this.vaultTokens,
+      ...this.cloudTokens,
+      ...this.runtimeTokens,
+    ]);
     const existingMap = new Map(this.states.map((s) => [s.token, s]));
     this.states = tokens.map((token, idx) => {
       const prev = existingMap.get(token);

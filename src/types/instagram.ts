@@ -114,6 +114,8 @@ export type CtaStyle = 'auto' | 'frosted-dark' | 'crisp-light' | 'midnight-accen
 export type BrandWatermarkPosition = 'top-right' | 'top-left' | 'bottom-left' | 'bottom-right';
 
 export interface MasteringOptions {
+  /** Explicit opt-in gate: false/undefined = processing inactive (100% original video copy, optional audio drop) */
+  enabled?: boolean;
   profile: MasteringProfile;
   aspectRatio: MasteringAspectRatio;
   framingMode: MasteringFramingMode;

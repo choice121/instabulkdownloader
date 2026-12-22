@@ -7,12 +7,14 @@ import {
   FileSpreadsheet,
   FolderOpen,
   HardDrive,
+  ShieldCheck,
   VolumeX,
   X,
   Zap,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { MasteringControls } from './MasteringControls';
+import { normalizeClientMastering } from '../lib/storage';
 import { buildArchiveRelativePath, PATH_TEMPLATE_PRESETS } from '../lib/templates';
 import type {
   DownloadOptions,
@@ -70,7 +72,7 @@ export function ExportDrawer({
   const [includeMetadata, setIncludeMetadata] = useState(settings.includeMetadata);
   const [includeCsv, setIncludeCsv] = useState(settings.includeCsv);
   const [skipDuplicates, setSkipDuplicates] = useState(settings.skipDuplicates);
-  const [mastering, setMastering] = useState<MasteringOptions>(settings.mastering);
+  const [mastering, setMastering] = useState<MasteringOptions>(() => normalizeClientMastering(settings.mastering));
   const [showAdvancedOutput, setShowAdvancedOutput] = useState(false);
 
   useEffect(() => {
@@ -89,7 +91,7 @@ export function ExportDrawer({
       setIncludeMetadata(settings.includeMetadata);
       setIncludeCsv(settings.includeCsv);
       setSkipDuplicates(settings.skipDuplicates);
-      setMastering(settings.mastering);
+      setMastering(normalizeClientMastering(settings.mastering));
       setShowAdvancedOutput(false);
     }
   }, [open, defaultZipName, settings]);
@@ -117,23 +119,29 @@ export function ExportDrawer({
     ? Math.max(0, selectedItems.length - alreadyDownloadedCount)
     : selectedItems.length;
 
+  const isProcessingActive = mastering.enabled === true;
+
   const isDataSaverActive =
+    isProcessingActive &&
     mastering.codec === 'h265' &&
-    (mastering.maxResolutionHeight ?? 1080) <= 720 &&
+    (mastering.maxResolutionHeight ?? 9999) <= 720 &&
     mastering.crf >= 24;
 
   const toggleMobileDataSaver = () => {
     if (isDataSaverActive) {
       setMastering((prev) => ({
         ...prev,
+        enabled: true,
         codec: 'h264',
-        maxResolutionHeight: 1080,
-        crf: 23,
+        maxResolutionHeight: null,
+        crf: 18,
         preset: 'veryfast',
       }));
     } else {
       setMastering((prev) => ({
         ...prev,
+        enabled: true,
+        profile: prev.profile === 'passthrough' ? 'remaster' : prev.profile,
         codec: 'h265',
         maxResolutionHeight: 720,
         crf: 25,
@@ -149,8 +157,8 @@ export function ExportDrawer({
       .filter((i) => i.type === 'video' || i.type === 'short' || i.platform === 'tiktok' || i.platform === 'youtube')
       .length;
     const photoCount = Math.max(0, effectiveCount - videoCount);
-    const perVideoMb = isDataSaverActive ? 2.4 : 4.8;
-    const perPhotoMb = 0.35;
+    const perVideoMb = isDataSaverActive ? 2.4 : 6.5;
+    const perPhotoMb = 0.45;
     return Math.max(0, Math.round((videoCount * perVideoMb + photoCount * perPhotoMb) * 10) / 10);
   })();
 
@@ -199,7 +207,7 @@ export function ExportDrawer({
       className="fixed inset-0 z-50 flex justify-end bg-black/50 backdrop-blur-xs"
       role="dialog"
       aria-modal="true"
-      aria-label="Edit overlay text and save"
+      aria-label="Download and export options"
       onClick={onClose}
     >
       <div
@@ -209,7 +217,7 @@ export function ExportDrawer({
         <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-4">
           <div>
             <h2 className="font-display text-base font-bold text-[var(--text-primary)]">
-              Overlay Text &amp; Auto-Save
+              Download &amp; Export Options
             </h2>
             <p className="text-xs text-[var(--text-muted)] tabular-nums">
               {selectedItems.length} selected · {effectiveCount} new ready to export
@@ -226,18 +234,26 @@ export function ExportDrawer({
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4 text-xs">
-          {/* Primary Editable Section: Watermark & CTA Text Content */}
+          {/* Opt-in Video Processing / Remastering Toggle (OFF by default) */}
           {destination !== 'metadata' && (
             <MasteringControls value={mastering} onChange={setMastering} />
           )}
 
-          {/* Mobile Data & Delivery Optimization */}
+          {/* Quality & Delivery Summary */}
           {destination !== 'metadata' && (
             <div className="space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 p-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
-                  <Zap className="h-3.5 w-3.5 accent-text" />
-                  <span>Unified Low-Data Pipeline</span>
+                  {isProcessingActive ? (
+                    <Zap className="h-3.5 w-3.5 accent-text" />
+                  ) : (
+                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                  )}
+                  <span>
+                    {isProcessingActive
+                      ? 'Active Processing Pipeline'
+                      : '100/100 Original Quality Delivery'}
+                  </span>
                 </div>
                 <span className="font-mono text-[11px] font-semibold text-[var(--text-secondary)] tabular-nums">
                   Est. ~{estimatedMb} MB ({effectiveCount} items)
@@ -247,21 +263,23 @@ export function ExportDrawer({
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                 <span className="inline-flex items-center gap-1 text-[var(--text-secondary)]">
                   <VolumeX className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                  {mastering.audioMode === 'mute'
-                    ? 'Audio dropped (-an) before save · saves bandwidth'
+                  {mastering.audioMode !== 'original'
+                    ? 'Voice/Audio dropped (-an) · original video preserved'
                     : 'Original audio kept'}
                 </span>
-                <button
-                  type="button"
-                  onClick={toggleMobileDataSaver}
-                  className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition ${
-                    isDataSaverActive
-                      ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                      : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--accent)]'
-                  }`}
-                >
-                  {isDataSaverActive ? 'Mobile Data Saver: ON (H.265 · 720p)' : 'Enable Mobile Data Saver (H.265 · 720p)'}
-                </button>
+                {isProcessingActive && (
+                  <button
+                    type="button"
+                    onClick={toggleMobileDataSaver}
+                    className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition ${
+                      isDataSaverActive
+                        ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                        : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--accent)]'
+                    }`}
+                  >
+                    {isDataSaverActive ? 'Mobile Data Saver: ON (H.265 · 720p)' : 'Compact 720p (H.265)'}
+                  </button>
+                )}
               </div>
 
               <div className="grid grid-cols-2 gap-2 pt-0.5">
@@ -599,7 +617,7 @@ export function ExportDrawer({
             className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] px-3 py-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
           >
             <Check className="h-3.5 w-3.5" />
-            Save Texts as Default
+            Save as Default
           </button>
 
           <button
@@ -614,7 +632,9 @@ export function ExportDrawer({
                 ? `Auto-Save (${effectiveCount})`
                 : destination === 'metadata'
                   ? `Export ${effectiveCount} Rows`
-                  : `Auto-Save ZIP (${effectiveCount})`}
+                  : isProcessingActive
+                    ? `Process & ZIP (${effectiveCount})`
+                    : `Original ZIP (${effectiveCount})`}
             </span>
           </button>
         </div>

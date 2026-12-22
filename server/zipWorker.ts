@@ -1187,7 +1187,8 @@ async function processZipJob(
 
     ensureStageDir(job.jobId);
     const masteringActive = isMasteringRequired(options.mastering);
-    const concurrency = masteringActive ? Math.max(2, Math.min(4, os.cpus().length)) : 5;
+    const fullProcessingActive = Boolean(options.mastering?.enabled === true);
+    const concurrency = fullProcessingActive ? Math.max(2, Math.min(4, os.cpus().length)) : 5;
     let cursor = 0;
 
     const worker = async () => {
@@ -1196,6 +1197,12 @@ async function processZipJob(
         const myIndex = remainingIndices[cursor++];
         const task = tasks[myIndex];
         const safeExt = task.ext.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'bin';
+        const isImageOrAudioExt = ['jpg', 'jpeg', 'png', 'webp', 'mp3', 'm4a', 'aac', 'wav', 'ogg', 'flac'].includes(
+          safeExt
+        );
+        const shouldRunMasterForTask = Boolean(
+          masteringActive && options.mastering && (fullProcessingActive || !isImageOrAudioExt)
+        );
         const stagePath = getTaskStagePath(job.jobId, myIndex, safeExt);
         const partPath = `${stagePath}.part`;
         const masteredPath = `${stagePath}.master.${safeExt}`;
@@ -1205,7 +1212,9 @@ async function processZipJob(
           const cacheKey = buildMasterCacheKey({
             url: task.remoteUrl,
             ext: safeExt,
-            mastering: masteringActive ? options.mastering : { profile: 'passthrough', audioMode: 'original', maxResolutionHeight: null },
+            mastering: shouldRunMasterForTask
+              ? options.mastering
+              : { enabled: false, profile: 'passthrough', audioMode: 'original', maxResolutionHeight: null },
             subtitlesText: task.subtitlesText,
           });
           const cached = await getCachedMasterFile(cacheKey, safeExt);
@@ -1232,8 +1241,10 @@ async function processZipJob(
             });
             if (controller.signal.aborted) return;
 
-            if (masteringActive && options.mastering) {
-              job.currentLabel = `Mastering ${task.label}`;
+            if (shouldRunMasterForTask && options.mastering) {
+              job.currentLabel = fullProcessingActive
+                ? `Mastering ${task.label}`
+                : `Removing audio (original video) · ${task.label}`;
               throttledEmit(true);
               await masterMediaFile(
                 partPath,
@@ -1715,5 +1726,123 @@ export function getDownloadJobStagedFile(
     archivePath: task.archivePath,
   };
 }
+
+export interface ZipPartMeta {
+  index: number;
+  totalParts: number;
+  fileName: string;
+  entryIndices: number[];
+  entryCount: number;
+  estimatedSize: number;
+}
+
+export function listDownloadJobParts(
+  jobId: string,
+  maxPartBytes = 25 * 1024 * 1024
+): ZipPartMeta[] | null {
+  const fileInfo = getDownloadJobFile(jobId);
+  if (!fileInfo || !fileInfo.fileName.toLowerCase().endsWith('.zip')) return null;
+  const entries = listDownloadJobEntries(jobId);
+  if (!entries) return null;
+
+  const storeEntries = entries.filter((e) => e.compressMethod === 0);
+  if (storeEntries.length === 0) return [];
+
+  const groups: Array<{ entryIndices: number[]; estimatedSize: number }> = [];
+  let currentIndices: number[] = [];
+  let currentBytes = 0;
+
+  for (const entry of storeEntries) {
+    const entrySize = Math.max(0, entry.size);
+    if (currentIndices.length > 0 && currentBytes + entrySize > maxPartBytes) {
+      groups.push({ entryIndices: currentIndices, estimatedSize: currentBytes });
+      currentIndices = [];
+      currentBytes = 0;
+    }
+    currentIndices.push(entry.index);
+    currentBytes += entrySize;
+  }
+  if (currentIndices.length > 0) {
+    groups.push({ entryIndices: currentIndices, estimatedSize: currentBytes });
+  }
+
+  const baseName = fileInfo.fileName.replace(/\.zip$/i, '');
+  const totalParts = groups.length;
+  return groups.map((g, idx) => ({
+    index: idx,
+    totalParts,
+    fileName: `${baseName}_part${idx + 1}of${totalParts}.zip`,
+    entryIndices: g.entryIndices,
+    entryCount: g.entryIndices.length,
+    estimatedSize: g.estimatedSize,
+  }));
+}
+
+const partBuildLocks = new Map<string, Promise<{ filePath: string; fileName: string; size: number } | null>>();
+
+export async function buildOrGetDownloadJobPartFile(
+  jobId: string,
+  partIndex: number,
+  maxPartBytes = 25 * 1024 * 1024
+): Promise<{ filePath: string; fileName: string; size: number } | null> {
+  if (!isSafeJobId(jobId) || !Number.isInteger(partIndex) || partIndex < 0) return null;
+  const parts = listDownloadJobParts(jobId, maxPartBytes);
+  if (!parts || partIndex >= parts.length) return null;
+  const part = parts[partIndex];
+
+  const partsDir = path.join(getJobStageDir(jobId), 'parts');
+  const targetPath = path.join(partsDir, `part_${partIndex}.zip`);
+  if (fs.existsSync(targetPath)) {
+    const stat = fs.statSync(targetPath);
+    if (stat.isFile() && stat.size > 22) {
+      return { filePath: targetPath, fileName: part.fileName, size: stat.size };
+    }
+  }
+
+  const lockKey = `${jobId}:${partIndex}`;
+  const existingLock = partBuildLocks.get(lockKey);
+  if (existingLock) return existingLock;
+
+  const buildPromise = (async () => {
+    try {
+      await fs.promises.mkdir(partsDir, { recursive: true });
+      const tmpPath = `${targetPath}.${Date.now()}.tmp`;
+      const output = fs.createWriteStream(tmpPath);
+      const archive = new ZipArchive({ store: true });
+
+      const finishPromise = new Promise<void>((resolve, reject) => {
+        output.on('close', () => resolve());
+        output.on('error', (err: Error) => reject(err));
+        archive.on('error', (err: Error) => reject(err));
+      });
+      finishPromise.catch(() => {});
+      archive.pipe(output);
+
+      for (const entryIdx of part.entryIndices) {
+        const loc = getDownloadJobEntryLocation(jobId, entryIdx);
+        if (!loc || loc.entry.compressMethod !== 0 || loc.entry.size <= 0) continue;
+        const stream = fs.createReadStream(loc.zipPath, {
+          start: loc.dataOffset,
+          end: loc.dataOffset + loc.entry.size - 1,
+        });
+        archive.append(stream, { name: loc.entry.name });
+      }
+
+      archive.finalize();
+      await finishPromise;
+      await fs.promises.rename(tmpPath, targetPath);
+      const stat = await fs.promises.stat(targetPath);
+      return { filePath: targetPath, fileName: part.fileName, size: stat.size };
+    } catch {
+      return null;
+    } finally {
+      partBuildLocks.delete(lockKey);
+    }
+  })();
+
+  partBuildLocks.set(lockKey, buildPromise);
+  return buildPromise;
+}
+
 
 

@@ -66,6 +66,7 @@ import {
   loadStudioData,
   loadWorkspaceState,
   mergeCloudStudioData,
+  normalizeClientMastering,
   recordDownloadedItems,
   removeDownloadedRecord,
   saveDirectoryHandle,
@@ -308,9 +309,13 @@ export default function App() {
         setDownloaded(merged.downloaded);
         setRecentPastedLinks((prev) => seedPastedLinksFromHistory(merged.history, prev));
 
-        if (cloud.settings && !localStorage.getItem('mba-studio-settings-v7')) {
-          setSettings(cloud.settings);
-          saveSettingsSync(cloud.settings);
+        if (cloud.settings && !localStorage.getItem('mba-studio-settings-v9')) {
+          const normalizedCloudSettings: StudioSettings = {
+            ...cloud.settings,
+            mastering: normalizeClientMastering(cloud.settings.mastering),
+          };
+          setSettings(normalizedCloudSettings);
+          saveSettingsSync(normalizedCloudSettings);
         }
 
         if (!hasDeepLink && !hadLocalWorkspace && cloud.activeSnapshot) {
@@ -1690,17 +1695,25 @@ export default function App() {
 
   const saveResolvedMediaWithMastering = useCallback(
     async (item: InstagramMediaItem, finalUrl: string, filename: string, ext: string) => {
-      const masteringActive =
-        settings.mastering.profile !== 'passthrough' ||
-        (settings.mastering.audioMode !== undefined && settings.mastering.audioMode !== 'original') ||
-        Boolean(settings.mastering.maxResolutionHeight) ||
-        Boolean(settings.mastering.brandWatermarkEnabled && settings.mastering.brandWatermarkText?.trim()) ||
-        Boolean(settings.mastering.ctaEnabled && (settings.mastering.ctaLine1?.trim() || settings.mastering.ctaLine2?.trim())) ||
-        Boolean(settings.mastering.overlayText?.trim());
+      const cleanExt = ext.replace(/^\.+/, '').toLowerCase();
+      const isImageOrAudio = ['jpg', 'jpeg', 'png', 'webp', 'mp3', 'm4a', 'aac', 'wav', 'ogg', 'flac'].includes(
+        cleanExt
+      );
+      const fullProcessingActive = settings.mastering.enabled === true;
+      const masteringActive = fullProcessingActive
+        ? true
+        : !isImageOrAudio &&
+          settings.mastering.audioMode !== undefined &&
+          settings.mastering.audioMode !== 'original';
 
       let mediaResponse: Response | null = null;
       if (masteringActive) {
-        addToast(`Mastering ${filename}…`, 'info');
+        addToast(
+          fullProcessingActive
+            ? `Mastering ${filename}…`
+            : `Removing voice (100% original video) · ${filename}…`,
+          'info'
+        );
         mediaResponse = await fetchVerifiedNonHtmlResponse('/api/v1/media/master', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

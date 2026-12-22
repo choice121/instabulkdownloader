@@ -26,6 +26,15 @@ interface ArchiveEntry {
   url: string;
 }
 
+interface ArchivePart {
+  index: number;
+  totalParts: number;
+  fileName: string;
+  entryCount: number;
+  estimatedSize: number;
+  url: string;
+}
+
 interface QueueViewProps {
   downloadJobs: DownloadJobStatus[];
   batchQueue: BatchIntakeItem[];
@@ -72,6 +81,10 @@ export function QueueView({
   const [entriesByJob, setEntriesByJob] = useState<Record<string, ArchiveEntry[]>>({});
   const [loadingEntries, setLoadingEntries] = useState<Record<string, boolean>>({});
   const [entryListErrors, setEntryListErrors] = useState<Record<string, string>>({});
+  const [expandedParts, setExpandedParts] = useState<Record<string, boolean>>({});
+  const [partsByJob, setPartsByJob] = useState<Record<string, ArchivePart[]>>({});
+  const [loadingParts, setLoadingParts] = useState<Record<string, boolean>>({});
+  const [partListErrors, setPartListErrors] = useState<Record<string, string>>({});
   const [copiedJobId, setCopiedJobId] = useState<string | null>(null);
   const batchRunning = batchQueue.some((b) => b.status === 'running' || b.status === 'queued');
 
@@ -97,6 +110,32 @@ export function QueueView({
         }));
       } finally {
         setLoadingEntries((prev) => ({ ...prev, [jobId]: false }));
+      }
+    }
+  };
+
+  const toggleParts = async (jobId: string) => {
+    const nextOpen = !expandedParts[jobId];
+    setExpandedParts((prev) => ({ ...prev, [jobId]: nextOpen }));
+    if (nextOpen && !partsByJob[jobId] && !loadingParts[jobId]) {
+      setLoadingParts((prev) => ({ ...prev, [jobId]: true }));
+      setPartListErrors((prev) => {
+        const next = { ...prev };
+        delete next[jobId];
+        return next;
+      });
+      try {
+        const res = await fetch(`/api/v1/download/${jobId}/parts`, { credentials: 'include' });
+        const data = (await res.json()) as { parts?: ArchivePart[]; error?: string };
+        if (!res.ok) throw new Error(data.error || 'Could not split archive into parts.');
+        setPartsByJob((prev) => ({ ...prev, [jobId]: data.parts || [] }));
+      } catch (err) {
+        setPartListErrors((prev) => ({
+          ...prev,
+          [jobId]: err instanceof Error ? err.message : 'Failed to load archive parts.',
+        }));
+      } finally {
+        setLoadingParts((prev) => ({ ...prev, [jobId]: false }));
       }
     }
   };
@@ -140,6 +179,8 @@ export function QueueView({
               const showFailures = Boolean(expandedFailures[job.jobId]);
               const showEntries = Boolean(expandedEntries[job.jobId]);
               const entries = entriesByJob[job.jobId] || [];
+              const showParts = Boolean(expandedParts[job.jobId]);
+              const parts = partsByJob[job.jobId] || [];
               const zipProg = dlProgress[job.jobId];
               const zipCached = cachedProgress[job.jobId];
               const isSaved = Boolean(dlSavedKeys[job.jobId]);
@@ -156,7 +197,7 @@ export function QueueView({
                 ((job.status === 'error' && Boolean(job.canResume)) ||
                   (job.status === 'ready' && (job.canResume || failures.length > 0)) ||
                   failures.length > 0);
-              const jobErrorMsg = dlErrors[job.jobId] || entryListErrors[job.jobId];
+              const jobErrorMsg = dlErrors[job.jobId] || entryListErrors[job.jobId] || partListErrors[job.jobId];
 
               return (
                 <div key={job.jobId} className="surface-card space-y-3 rounded-xl p-4">
@@ -253,14 +294,30 @@ export function QueueView({
                                   </span>
                                 </button>
                               ) : (
-                                <a
-                                  href={job.downloadUrl}
-                                  download={job.fileName}
-                                  className="accent-btn inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold"
+                                <button
+                                  type="button"
+                                  disabled={Boolean(zipProg)}
+                                  onClick={() =>
+                                    onStartChunkedSave(
+                                      job.jobId,
+                                      job.downloadUrl!,
+                                      job.fileName,
+                                      job.bytesDownloaded || undefined
+                                    )
+                                  }
+                                  className="accent-btn inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold disabled:opacity-70"
                                 >
-                                  <Download className="h-3.5 w-3.5" />
-                                  <span>Download Full ZIP ({formatBytes(job.bytesDownloaded)})</span>
-                                </a>
+                                  {zipProg ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <Download className="h-3.5 w-3.5" />
+                                  )}
+                                  <span>
+                                    {zipProg
+                                      ? `Saving ${zipPct}% (${formatBytes(zipProg.loaded)})`
+                                      : `Download Full ZIP (${formatBytes(job.bytesDownloaded)})`}
+                                  </span>
+                                </button>
                               )}
 
                               {zipProg && (
@@ -275,23 +332,24 @@ export function QueueView({
                               )}
 
                               {!zipProg && zipCached && (
-                                <>
-                                  <a
-                                    href={job.downloadUrl}
-                                    download={job.fileName}
-                                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent)]"
-                                  >
-                                    <Download className="h-3.5 w-3.5" />
-                                    Direct Stream
-                                  </a>
-                                  <button
-                                    type="button"
-                                    onClick={() => onClearCachedDownload(job.jobId, job.downloadUrl!)}
-                                    className="rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
-                                  >
-                                    Restart
-                                  </button>
-                                </>
+                                <button
+                                  type="button"
+                                  onClick={() => onClearCachedDownload(job.jobId, job.downloadUrl!)}
+                                  className="rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                                >
+                                  Restart
+                                </button>
+                              )}
+
+                              {job.fileName.toLowerCase().endsWith('.zip') && job.bytesDownloaded > 25 * 1024 * 1024 && (
+                                <button
+                                  type="button"
+                                  onClick={() => void toggleParts(job.jobId)}
+                                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent)]"
+                                >
+                                  <FolderOpen className="h-3.5 w-3.5" />
+                                  <span>{showParts ? 'Hide ZIP Parts' : 'ZIP Parts (~25 MB)'}</span>
+                                </button>
                               )}
 
                               {job.fileName.toLowerCase().endsWith('.zip') && (
@@ -393,7 +451,7 @@ export function QueueView({
                     </div>
                   )}
 
-                  {job.status === 'ready' && job.bytesDownloaded > 50 * 1024 * 1024 && (
+                  {job.status === 'ready' && job.bytesDownloaded > 32 * 1024 * 1024 && (
                     <div className="rounded-lg border border-sky-200 bg-sky-50/80 p-3 text-xs text-sky-950 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-200">
                       <div className="flex items-start gap-2">
                         <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
@@ -403,22 +461,62 @@ export function QueueView({
                           </p>
                           <div className="text-[11px] leading-relaxed text-sky-900 dark:text-sky-200 space-y-1">
                             <p>
-                              <strong>Why Chrome shows &quot;Download failed and cannot be retried&quot;:</strong> iOS automatically suspends Chrome whenever your screen locks or when switching apps mid-download.
+                              <strong>Saving on iPhone:</strong> Tap <strong>Download Full ZIP</strong> above (streams safely in 8 MB chunks inside your session), or use <strong>ZIP Parts (~25 MB)</strong> / <strong>Save Individually</strong> for smaller, instant downloads into iPhone Files.
                             </p>
-                            <p>
-                              <strong>Two easy fixes:</strong>
-                            </p>
-                            <ul className="list-disc pl-4 space-y-0.5">
-                              <li>
-                                <strong>Best on iPhone:</strong> Tap <strong>Copy Link</strong> above, open <strong>Safari</strong>, and paste it into the search/address bar. Safari downloads in the background even if your screen turns off.
-                              </li>
-                              <li>
-                                <strong>Save Individually:</strong> Tap <strong>Save Individually ({job.processedFiles || job.totalFiles} Videos)</strong> below to download individual videos directly in 2 seconds each.
-                              </li>
-                            </ul>
                           </div>
                         </div>
                       </div>
+                    </div>
+                  )}
+
+                  {showParts && (
+                    <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 p-2.5">
+                      {loadingParts[job.jobId] ? (
+                        <p className="flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          Preparing ~25 MB ZIP parts…
+                        </p>
+                      ) : parts.length === 0 ? (
+                        <p className="text-xs text-[var(--text-muted)]">No ZIP parts available.</p>
+                      ) : (
+                        <ul className="max-h-72 space-y-1.5 overflow-y-auto">
+                          {parts.map((part) => {
+                            const pKey = `${job.jobId}:part:${part.index}`;
+                            const pProg = dlProgress[pKey];
+                            const pSaved = Boolean(dlSavedKeys[pKey]);
+                            const pPct =
+                              pProg && pProg.total > 0 ? Math.round((pProg.loaded / pProg.total) * 100) : 0;
+                            return (
+                              <li
+                                key={pKey}
+                                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-2 text-xs"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <p className="truncate font-medium text-[var(--text-primary)]">{part.fileName}</p>
+                                  <p className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                                    Part {part.index + 1}/{part.totalParts} · {part.entryCount} videos · ~{formatBytes(part.estimatedSize)}
+                                    {pSaved ? ' · Saved' : ''}
+                                    {dlErrors[pKey] ? ` · ${dlErrors[pKey]}` : ''}
+                                  </p>
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={Boolean(pProg)}
+                                  onClick={() => onStartChunkedSave(pKey, part.url, part.fileName)}
+                                  className="accent-btn inline-flex shrink-0 items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-semibold disabled:opacity-70"
+                                >
+                                  {pProg ? (
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                  ) : (
+                                    <Download className="h-3 w-3" />
+                                  )}
+                                  <span>{pProg ? `Saving ${pPct}%` : pSaved ? 'Save Again' : 'Save Part'}</span>
+                                </button>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
                     </div>
                   )}
 
@@ -436,6 +534,7 @@ export function QueueView({
                           {entries.map((entry) => {
                             const eKey = `${job.jobId}:${entry.index}`;
                             const eProg = dlProgress[eKey];
+                            const eSaved = Boolean(dlSavedKeys[eKey]);
                             const ePct =
                               eProg && eProg.total > 0 ? Math.round((eProg.loaded / eProg.total) * 100) : 0;
                             return (
@@ -447,21 +546,26 @@ export function QueueView({
                                   <p className="truncate font-medium text-[var(--text-primary)]">{entry.fileName}</p>
                                   <p className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
                                     {formatBytes(entry.size)}
+                                    {eSaved ? ' · Saved' : ''}
                                     {dlErrors[eKey] ? ` · ${dlErrors[eKey]}` : ''}
                                   </p>
                                 </div>
                                 <div className="flex items-center gap-1.5">
-                                  <a
-                                    href={entry.url}
-                                    download={entry.fileName}
-                                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)]"
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(eProg)}
+                                    onClick={() =>
+                                      onStartChunkedSave(eKey, entry.url, entry.fileName, entry.size)
+                                    }
+                                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)] disabled:opacity-70"
                                   >
-                                    <Download className="h-3 w-3" />
-                                    <span>Save Video</span>
-                                  </a>
-                                  {eProg && (
-                                    <span className="font-mono text-[11px] text-[var(--accent)]">{ePct}%</span>
-                                  )}
+                                    {eProg ? (
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                    ) : (
+                                      <Download className="h-3 w-3" />
+                                    )}
+                                    <span>{eProg ? `${ePct}%` : eSaved ? 'Save Again' : 'Save Video'}</span>
+                                  </button>
                                 </div>
                               </li>
                             );

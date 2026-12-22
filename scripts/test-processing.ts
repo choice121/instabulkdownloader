@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,6 +15,7 @@ import {
   getWorkerPoolStats,
   masterMediaFile,
   normalizeMasteringOptions,
+  ORIGINAL_MUTE_DEFAULTS,
   PROFESSIONAL_REMASTER_DEFAULTS,
 } from '../server/mediaMaster';
 
@@ -21,6 +23,24 @@ const execFileAsync = promisify(execFile);
 
 async function runFfmpeg(args: string[]) {
   await execFileAsync(FFMPEG_BIN, ['-y', '-hide_banner', '-loglevel', 'error', ...args]);
+}
+
+async function getVideoStreamMd5(filePath: string): Promise<string> {
+  const { stdout } = await execFileAsync(FFMPEG_BIN, [
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-i',
+    filePath,
+    '-map',
+    '0:v:0',
+    '-c:v',
+    'copy',
+    '-f',
+    'md5',
+    '-',
+  ]);
+  return stdout.trim();
 }
 
 async function main() {
@@ -311,7 +331,57 @@ async function main() {
       wmSizeBytes: muteWmRes.qa?.fileSizeBytes,
     });
 
-    console.log('\nALL 11 PROCESSING ENGINE TESTS PASSED!');
+    // 12. Opt-in gate (Processing OFF): even if stale remaster/watermark/scale options are supplied,
+    // enabled:false forces 100/100 bit-exact video stream copy + audio stripped (-an), and byte-identical image copy.
+    const disabledNormalized = normalizeMasteringOptions({
+      enabled: false,
+      profile: 'remaster',
+      brandWatermarkEnabled: true,
+      brandWatermarkText: 'Should Be Ignored',
+      maxResolutionHeight: 720,
+      colorGrade: 'vivid',
+      audioMode: 'mute',
+    });
+    assert.equal(disabledNormalized.enabled, false);
+    assert.equal(disabledNormalized.profile, 'passthrough');
+    assert.equal(disabledNormalized.brandWatermarkEnabled, false);
+    assert.equal(disabledNormalized.maxResolutionHeight, null);
+
+    const optOutOut = path.join(dir, 'opt_out_original_mute.mp4');
+    const optOutRes = await masterMediaFile(clean720p, optOutOut, {
+      ext: 'mp4',
+      mastering: { ...ORIGINAL_MUTE_DEFAULTS, runQa: true },
+    });
+    assert.equal(optOutRes.effectiveProfile, 'passthrough');
+    assert.equal(optOutRes.videoStreamCopied, true);
+    assert.equal(optOutRes.codecUsed, 'copy');
+    assert.equal(optOutRes.qa?.passed, true);
+    assert.equal(optOutRes.qa?.output.hasAudio, false, 'Processing OFF must drop audio track (-an)');
+
+    const [srcVideoMd5, outVideoMd5] = await Promise.all([
+      getVideoStreamMd5(clean720p),
+      getVideoStreamMd5(optOutOut),
+    ]);
+    assert.equal(outVideoMd5, srcVideoMd5, 'Video elementary stream MD5 must be 100% bit-for-bit identical');
+
+    const imgOptOut = path.join(dir, 'sample_opt_out.jpg');
+    await masterMediaFile(sampleImg, imgOptOut, {
+      ext: 'jpg',
+      mastering: disabledNormalized,
+    });
+    const [srcImgSha, outImgSha] = await Promise.all([
+      fs.promises.readFile(sampleImg).then((b) => crypto.createHash('sha256').update(b).digest('hex')),
+      fs.promises.readFile(imgOptOut).then((b) => crypto.createHash('sha256').update(b).digest('hex')),
+    ]);
+    assert.equal(outImgSha, srcImgSha, 'Images with processing OFF must be byte-for-byte identical');
+
+    console.log('PASS 12: Processing OFF 100/100 bit-exact video copy (-c:v copy -an) + byte-exact image verified ->', {
+      videoStreamMd5Match: outVideoMd5 === srcVideoMd5,
+      hasAudio: optOutRes.qa?.output.hasAudio,
+      imageByteMatch: outImgSha === srcImgSha,
+    });
+
+    console.log('\nALL 12 PROCESSING ENGINE TESTS PASSED!');
   } finally {
     await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
   }

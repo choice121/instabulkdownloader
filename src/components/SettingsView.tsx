@@ -450,10 +450,10 @@ export function SettingsView({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="font-display text-sm font-bold text-[var(--text-primary)]">
-              Video Processing Engine
+              Video Processing Engine (Opt-In)
             </h2>
             <p className="text-[var(--text-muted)]">
-              Choose a processing profile, adaptive analysis, audio loudness, and optional overlays applied after each download.
+              Inactive by default so all media downloads at 100/100 original quality with voice/audio stripped (-an). Enable only when you explicitly want remastering or overlays.
             </p>
           </div>
           {systemStatus?.ffmpeg && (

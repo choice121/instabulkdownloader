@@ -30,6 +30,7 @@ import {
   getWorkerPoolStats,
   masterMediaFile,
   normalizeMasteringOptions,
+  ORIGINAL_MUTE_DEFAULTS,
   PROFESSIONAL_REMASTER_DEFAULTS,
 } from './server/mediaMaster';
 import {
@@ -46,12 +47,14 @@ import {
 } from './server/processingJobs';
 import {
   abortDownloadJob,
+  buildOrGetDownloadJobPartFile,
   deleteDownloadJob,
   getDownloadJob,
   getDownloadJobEntryLocation,
   getDownloadJobFile,
   getDownloadJobStagedFile,
   listDownloadJobEntries,
+  listDownloadJobParts,
   listDownloadJobs,
   resumeDownloadJob,
   startDownloadJob,
@@ -335,7 +338,8 @@ async function startServer() {
             mastering: shouldRemaster
               ? PROFESSIONAL_REMASTER_DEFAULTS
               : {
-                  ...PROFESSIONAL_REMASTER_DEFAULTS,
+                  ...ORIGINAL_MUTE_DEFAULTS,
+                  enabled: false,
                   profile: 'passthrough',
                   audioMode: 'mute',
                   maxResolutionHeight: null,
@@ -415,6 +419,29 @@ async function startServer() {
     await apifyPool.initVault(true);
     apifyPool.reloadFromEnv();
     res.json({ ok: true, apify: apifyPool.getSummary() });
+  });
+
+  app.post('/api/v1/system/cookies', async (req, res) => {
+    const { platform, netscapeText } = (req.body || {}) as {
+      platform?: PlatformType;
+      netscapeText?: string;
+    };
+    const validPlatform: PlatformType =
+      platform === 'youtube' || platform === 'tiktok' ? platform : 'instagram';
+    const result = setPlatformSessionCookies(validPlatform, String(netscapeText || ''));
+    const ytdlp = await getYtdlpStatus();
+    res.json({ ok: true, ...result, ytdlp });
+  });
+
+  app.delete('/api/v1/system/cookies', async (req, res) => {
+    const rawPlatform = typeof req.query.platform === 'string' ? req.query.platform : undefined;
+    const validPlatform: PlatformType | undefined =
+      rawPlatform === 'youtube' || rawPlatform === 'tiktok' || rawPlatform === 'instagram'
+        ? rawPlatform
+        : undefined;
+    clearPlatformSessionCookies(validPlatform);
+    const ytdlp = await getYtdlpStatus();
+    res.json({ ok: true, ytdlp });
   });
 
   // One-step Supabase connection + automatic credential/schema hydration for fresh imports
@@ -1342,10 +1369,20 @@ async function startServer() {
           .toLowerCase()
           .slice(0, 8) || 'mp4';
       const parsed = isAllowedInstagramMediaUrl(rawTarget);
+      const shouldRemaster = req.query.remaster === '1' || req.query.remaster === 'true';
+      const keepAudio = req.query.keepAudio === '1' || req.query.keepAudio === 'true';
+      const targetMastering = shouldRemaster
+        ? PROFESSIONAL_REMASTER_DEFAULTS
+        : {
+            ...ORIGINAL_MUTE_DEFAULTS,
+            enabled: false,
+            profile: 'passthrough' as const,
+            audioMode: keepAudio ? ('original' as const) : ('mute' as const),
+          };
       const cacheKey = buildMasterCacheKey({
         url: parsed.toString(),
         ext: safeExt,
-        mastering: PROFESSIONAL_REMASTER_DEFAULTS,
+        mastering: targetMastering,
       });
 
       const mimeMap: Record<string, string> = {
@@ -1415,7 +1452,7 @@ async function startServer() {
         outPath,
         {
           ext: safeExt,
-          mastering: PROFESSIONAL_REMASTER_DEFAULTS,
+          mastering: targetMastering,
           seedIndex: Math.floor(Math.random() * 10_000),
         },
         controller.signal
@@ -1587,6 +1624,60 @@ async function startServer() {
         url: `/api/v1/download/${req.params.jobId}/entry/${e.index}`,
       })),
     });
+  });
+
+  app.get('/api/v1/download/:jobId/parts', (req, res) => {
+    const parts = listDownloadJobParts(req.params.jobId);
+    if (!parts) {
+      return res.status(404).json({ error: 'Archive not found or unreadable.' });
+    }
+    return res.json({
+      parts: parts.map((p) => ({
+        index: p.index,
+        totalParts: p.totalParts,
+        fileName: p.fileName,
+        entryCount: p.entryCount,
+        estimatedSize: p.estimatedSize,
+        url: `/api/v1/download/${req.params.jobId}/part/${p.index}`,
+      })),
+    });
+  });
+
+  app.get('/api/v1/download/:jobId/part/:partIndex', async (req, res) => {
+    const partIdx = Number.parseInt(req.params.partIndex, 10);
+    if (!Number.isFinite(partIdx) || partIdx < 0) {
+      return res.status(400).json({ error: 'Invalid part index.' });
+    }
+    const partInfo = await buildOrGetDownloadJobPartFile(req.params.jobId, partIdx);
+    if (!partInfo) {
+      return res.status(404).json({ error: 'Archive part not found or unreadable.' });
+    }
+    const safeName = partInfo.fileName.replace(/["\\\r\n]/g, '_');
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    res.setHeader('Cache-Control', 'private, max-age=0, must-revalidate');
+    res.setHeader('Accept-Ranges', 'bytes');
+
+    const total = partInfo.size;
+    const rangeHeader = req.headers.range;
+    if (rangeHeader) {
+      const m = rangeHeader.match(/bytes=(\d*)-(\d*)/);
+      if (m) {
+        const start = m[1] ? Number.parseInt(m[1], 10) : 0;
+        const end = m[2] ? Math.min(total - 1, Number.parseInt(m[2], 10)) : total - 1;
+        if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end >= start && start < total) {
+          res.status(206);
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+          res.setHeader('Content-Length', String(end - start + 1));
+          return fs.createReadStream(partInfo.filePath, { start, end }).pipe(res);
+        }
+      }
+      res.setHeader('Content-Range', `bytes */${total}`);
+      return res.status(416).end();
+    }
+
+    res.setHeader('Content-Length', String(total));
+    return fs.createReadStream(partInfo.filePath).pipe(res);
   });
 
   // Progressive staged individual file download (available immediately as each video finishes mastering!)

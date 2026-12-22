@@ -418,16 +418,17 @@ async function writeRelativeFile(
   }
 }
 
-function isClientMasteringActive(mastering?: DownloadOptions['mastering']): boolean {
+function isClientMasteringActive(mastering?: DownloadOptions['mastering'], ext?: string): boolean {
   if (!mastering) return false;
-  return (
-    mastering.profile !== 'passthrough' ||
-    (mastering.audioMode !== undefined && mastering.audioMode !== 'original') ||
-    Boolean(mastering.maxResolutionHeight) ||
-    Boolean(mastering.brandWatermarkEnabled && mastering.brandWatermarkText?.trim()) ||
-    Boolean(mastering.ctaEnabled && (mastering.ctaLine1?.trim() || mastering.ctaLine2?.trim())) ||
-    Boolean(mastering.overlayText?.trim())
+  const cleanExt = (ext || '').replace(/^\.+/, '').toLowerCase();
+  const isImageOrAudio = ['jpg', 'jpeg', 'png', 'webp', 'mp3', 'm4a', 'aac', 'wav', 'ogg', 'flac'].includes(
+    cleanExt
   );
+  if (mastering.enabled !== true) {
+    if (isImageOrAudio) return false;
+    return mastering.audioMode !== undefined && mastering.audioMode !== 'original';
+  }
+  return true;
 }
 
 export async function runDirectFolderSave(
@@ -521,8 +522,8 @@ export async function runDirectFolderSave(
   callbacks.onUpdate({ ...status });
 
   const succeededItemIndices = new Set<number>();
-  const masteringActive = isClientMasteringActive(options.mastering);
-  const concurrency = masteringActive ? 3 : 4;
+  const fullProcessingActive = Boolean(options.mastering?.enabled === true);
+  const concurrency = fullProcessingActive ? 3 : 4;
   let cursor = 0;
 
   const worker = async () => {
@@ -530,7 +531,12 @@ export async function runDirectFolderSave(
       if (callbacks.signal.aborted) return;
       const idx = cursor++;
       const task = tasks[idx];
-      status.currentLabel = masteringActive ? `Mastering & writing ${task.label}` : `Writing ${task.label}`;
+      const taskNeedsMaster = isClientMasteringActive(options.mastering, task.ext);
+      status.currentLabel = taskNeedsMaster
+        ? fullProcessingActive
+          ? `Mastering & writing ${task.label}`
+          : `Removing audio (original) · ${task.label}`
+        : `Writing ${task.label}`;
       callbacks.onUpdate({ ...status });
 
       try {
@@ -539,7 +545,7 @@ export async function runDirectFolderSave(
             status.bytesDownloaded += bytes;
           });
         } else if (task.remoteUrl) {
-          const mediaRes = masteringActive
+          const mediaRes = taskNeedsMaster
             ? await fetchVerifiedNonHtmlResponse('/api/v1/media/master', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -960,7 +966,7 @@ export async function downloadFileChunked(
       total = firstBuf.byteLength;
     }
 
-    if (total > 80 * 1024 * 1024 && !resumed) {
+    if (total > 350 * 1024 * 1024 && !resumed) {
       triggerBrowserDirectDownload(url, fileName);
       opts?.onProgress?.(total, total, false);
       return;
@@ -1180,7 +1186,7 @@ export async function runDirectBrowserDownloads(
   callbacks.onUpdate({ ...status });
 
   const succeededItemIndices = new Set<number>();
-  const masteringActive = isClientMasteringActive(options.mastering);
+  const fullProcessingActive = Boolean(options.mastering?.enabled === true);
 
   // Serialize browser download triggers gently without blocking the encoding workers
   let downloadTriggerChain = Promise.resolve();
@@ -1196,7 +1202,7 @@ export async function runDirectBrowserDownloads(
     );
   };
 
-  const concurrency = masteringActive ? 3 : 4;
+  const concurrency = fullProcessingActive ? 3 : 4;
   let cursor = 0;
 
   const worker = async () => {
@@ -1206,8 +1212,13 @@ export async function runDirectBrowserDownloads(
       const task = tasks[idx];
       const item = task.itemIndex >= 0 ? workingItems[task.itemIndex] : undefined;
       const downloadName = item ? buildDirectDownloadFilename(item, task) : task.label;
+      const taskNeedsMaster = isClientMasteringActive(options.mastering, task.ext);
 
-      status.currentLabel = masteringActive ? `Mastering & saving ${downloadName}` : `Saving ${downloadName}`;
+      status.currentLabel = taskNeedsMaster
+        ? fullProcessingActive
+          ? `Mastering & saving ${downloadName}`
+          : `Removing audio (original) · ${downloadName}`
+        : `Saving ${downloadName}`;
       callbacks.onUpdate({ ...status });
 
       try {
@@ -1216,7 +1227,7 @@ export async function runDirectBrowserDownloads(
           status.bytesDownloaded += blob.size;
           enqueueSave(blob, downloadName);
         } else if (task.remoteUrl) {
-          const mediaRes = masteringActive
+          const mediaRes = taskNeedsMaster
             ? await fetchVerifiedNonHtmlResponse('/api/v1/media/master', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },

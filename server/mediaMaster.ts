@@ -93,8 +93,15 @@ export function resolveCanonicalProfile(profile?: MasteringProfile): CanonicalPr
 
 export function isMasteringRequired(mastering?: MasteringOptions): boolean {
   if (!mastering) return false;
+  if (mastering.enabled === false) {
+    return mastering.audioMode !== undefined && mastering.audioMode !== 'original';
+  }
   const canonical = resolveCanonicalProfile(mastering.profile);
+  if (mastering.enabled === undefined && canonical === 'passthrough') {
+    return mastering.audioMode !== undefined && mastering.audioMode !== 'original';
+  }
   return (
+    mastering.enabled === true ||
     canonical !== 'passthrough' ||
     mastering.audioMode === 'mute' ||
     (mastering.audioMode !== undefined && mastering.audioMode !== 'original') ||
@@ -105,8 +112,9 @@ export function isMasteringRequired(mastering?: MasteringOptions): boolean {
   );
 }
 
-export const PROFESSIONAL_REMASTER_DEFAULTS: MasteringOptions = {
-  profile: 'remaster',
+export const ORIGINAL_MUTE_DEFAULTS: MasteringOptions = {
+  enabled: false,
+  profile: 'passthrough',
   aspectRatio: 'original',
   framingMode: 'blur-pad',
   colorGrade: 'none',
@@ -116,7 +124,7 @@ export const PROFESSIONAL_REMASTER_DEFAULTS: MasteringOptions = {
   audioMode: 'mute',
   burnSubtitles: false,
   overlayText: '',
-  crf: 23,
+  crf: 18,
   brandWatermarkEnabled: false,
   brandWatermarkText: '',
   brandWatermarkOpacity: 0.45,
@@ -139,8 +147,16 @@ export const PROFESSIONAL_REMASTER_DEFAULTS: MasteringOptions = {
   preserveChronology: true,
   transitionStyle: 'none',
   targetFps: null,
-  maxResolutionHeight: 1080,
+  maxResolutionHeight: null,
   runQa: false,
+};
+
+export const PROFESSIONAL_REMASTER_DEFAULTS: MasteringOptions = {
+  ...ORIGINAL_MUTE_DEFAULTS,
+  enabled: true,
+  profile: 'remaster',
+  crf: 23,
+  maxResolutionHeight: null,
 };
 
 // Backwards-compatible alias for existing callers
@@ -196,11 +212,9 @@ export function normalizeMasteringOptions(raw?: Partial<MasteringOptions>): Mast
       : null;
 
   const maxHeightRaw: number | null =
-    input.maxResolutionHeight === undefined
-      ? (PROFESSIONAL_REMASTER_DEFAULTS.maxResolutionHeight ?? null)
-      : input.maxResolutionHeight === null
-        ? null
-        : Number(input.maxResolutionHeight);
+    input.maxResolutionHeight === undefined || input.maxResolutionHeight === null
+      ? null
+      : Number(input.maxResolutionHeight);
   const safeMaxHeight =
     maxHeightRaw !== null && Number.isFinite(maxHeightRaw) && maxHeightRaw >= 360 && maxHeightRaw <= 4320
       ? Math.round(maxHeightRaw / 2) * 2
@@ -217,7 +231,29 @@ export function normalizeMasteringOptions(raw?: Partial<MasteringOptions>): Mast
       ? 'auto'
       : 'off';
 
+  const resolvedAudioMode: MasteringAudioMode = validAudioModes.includes(input.audioMode as MasteringAudioMode)
+    ? (input.audioMode as MasteringAudioMode)
+    : 'mute';
+
+  // Explicit opt-in gate:
+  // If enabled === false OR (enabled === undefined && (!input.profile || input.profile === 'passthrough')),
+  // force pure passthrough with zero video modifications, zero overlays, zero scaling, zero re-encoding.
+  const isExplicitlyDisabled =
+    input.enabled === false ||
+    (input.enabled === undefined && (!input.profile || input.profile === 'passthrough'));
+
+  if (isExplicitlyDisabled) {
+    return {
+      ...ORIGINAL_MUTE_DEFAULTS,
+      enabled: false,
+      profile: 'passthrough',
+      audioMode: resolvedAudioMode === 'original' ? 'original' : 'mute',
+      runQa: input.runQa === true,
+    };
+  }
+
   return {
+    enabled: true,
     profile: validProfiles.includes(input.profile as MasteringProfile)
       ? (input.profile as MasteringProfile)
       : 'remaster',
@@ -233,9 +269,7 @@ export function normalizeMasteringOptions(raw?: Partial<MasteringOptions>): Mast
     normalizeLoudness,
     stabilize: Boolean(input.stabilize),
     trimEdgesSec: safeTrim,
-    audioMode: validAudioModes.includes(input.audioMode as MasteringAudioMode)
-      ? (input.audioMode as MasteringAudioMode)
-      : 'mute',
+    audioMode: resolvedAudioMode,
     burnSubtitles: Boolean(input.burnSubtitles),
     overlayText: cleanText(input.overlayText, 120),
     crf: safeCrf,
@@ -651,12 +685,24 @@ export async function masterMediaFile(
   try {
     // === IMAGE PIPELINE ===
     if (isImage) {
+      if (canonical === 'passthrough' || mastering.enabled === false) {
+        await fs.promises.copyFile(inputPath, outputPath);
+        operationsApplied.push('image-passthrough-copy');
+        return {
+          effectiveProfile: 'passthrough',
+          videoStreamCopied: true,
+          audioStreamCopied: false,
+          codecUsed: 'copy',
+          operationsApplied,
+          operationsSkipped: ['image-processing-disabled'],
+          analysis: null,
+          qa: null,
+          processingMs: Date.now() - startedAt,
+        };
+      }
       ctx.onStage?.('processing', 'Processing image', 45);
       const probe = await probeMediaDetailed(inputPath, signal);
-      const dims =
-        canonical !== 'sanitize' && canonical !== 'passthrough'
-          ? resolveTargetDimensions(mastering.aspectRatio)
-          : null;
+      const dims = canonical !== 'sanitize' ? resolveTargetDimensions(mastering.aspectRatio) : null;
       const effectiveDims = dims || (probe.width > 0 && probe.height > 0 ? { w: probe.width, h: probe.height } : null);
       const filters: string[] = [];
 
@@ -867,11 +913,28 @@ export async function masterMediaFile(
       mastering.maxResolutionHeight && sourceProbe.height > mastering.maxResolutionHeight && sourceProbe.width > 0
     );
 
-    // Tier 1: Fast lossless stream copy for passthrough (when muting/capping) or sanitize (no overlay)
+    // Tier 1: Fast lossless stream copy for passthrough (100% original video quality, optionally strip audio) or sanitize (no overlay)
     if ((canonical === 'sanitize' || canonical === 'passthrough') && !hasOverlayActive && !needsDownscale) {
+      // If processing is OFF (passthrough) and either audio is already absent or not muted, do a pure byte-for-byte copy!
+      if (canonical === 'passthrough' && (!muteAudio || !sourceProbe.hasAudio)) {
+        await fs.promises.copyFile(inputPath, outputPath);
+        operationsApplied.push('video-passthrough-copy');
+        return {
+          effectiveProfile: 'passthrough',
+          videoStreamCopied: true,
+          audioStreamCopied: sourceProbe.hasAudio,
+          codecUsed: 'copy',
+          operationsApplied,
+          operationsSkipped: ['video-reencode-unnecessary'],
+          analysis: null,
+          qa: null,
+          processingMs: Date.now() - startedAt,
+        };
+      }
+
       ctx.onStage?.(
         'processing',
-        muteAudio ? 'Stripping audio track & remuxing cleanly' : 'Stripping container metadata (lossless copy)',
+        muteAudio ? 'Stripping audio track losslessly (-c:v copy -an)' : 'Stripping container metadata (lossless copy)',
         50
       );
       const args = ['-y', '-i', inputPath];
@@ -879,13 +942,17 @@ export async function masterMediaFile(
         args.push('-map_metadata', '-1', '-map_chapters', '-1');
         operationsApplied.push('metadata-strip');
       }
-      args.push('-c:v', 'copy');
+      if (sourceProbe.hasVideo) {
+        args.push('-map', '0:v:0', '-c:v', 'copy', '-sn', '-dn');
+      } else {
+        args.push('-c:v', 'copy');
+      }
       operationsApplied.push('video-stream-copy');
       if (muteAudio) {
         args.push('-an');
         if (sourceProbe.hasAudio) operationsApplied.push('audio-muted');
       } else if (sourceProbe.hasAudio) {
-        args.push('-c:a', 'copy');
+        args.push('-map', '0:a:0', '-c:a', 'copy');
         operationsApplied.push('audio-stream-copy');
       }
       if (!isWebm) args.push('-movflags', '+faststart');

@@ -134,6 +134,19 @@ function normalizeMediaItem(
   defaultSource: ContentSource,
   fallbackUsername?: string
 ): InstagramMediaItem | null {
+function pickHighestMediaUrl(list: unknown): string | undefined {
+  if (!Array.isArray(list) || list.length === 0) return undefined;
+  const sorted = [...list]
+    .filter((entry): entry is { url?: string; width?: number; height?: number } => Boolean(entry && typeof entry === 'object' && (entry as { url?: unknown }).url))
+    .sort((a, b) => {
+      const areaA = (Number(a.width) || 0) * (Number(a.height) || 0);
+      const areaB = (Number(b.width) || 0) * (Number(b.height) || 0);
+      if (areaB !== areaA) return areaB - areaA;
+      return (Number(b.width) || 0) - (Number(a.width) || 0);
+    });
+  return sorted[0]?.url ? String(sorted[0].url) : undefined;
+}
+
   const childPosts: any[] = Array.isArray(raw.childPosts)
     ? raw.childPosts
     : Array.isArray(raw.carouselMedia)
@@ -146,23 +159,23 @@ function normalizeMediaItem(
     raw.displayUrl ||
       raw.thumbnailUrl ||
       raw.imageUrl ||
-      raw.image_versions2?.candidates?.[0]?.url ||
+      pickHighestMediaUrl(raw.image_versions2?.candidates) ||
       raw.thumbnail_src ||
       ''
   );
 
-  const videoUrl = raw.videoUrl || raw.video_versions?.[0]?.url || undefined;
+  const videoUrl = raw.videoUrl || pickHighestMediaUrl(raw.video_versions) || undefined;
   const rawType = String(raw.type || raw.mediaType || raw.productType || '').toLowerCase();
 
   const slides: MediaSlide[] = [];
   if (childPosts.length > 0) {
     childPosts.forEach((child, index) => {
-      const childVideo = child.videoUrl || child.video_versions?.[0]?.url || undefined;
+      const childVideo = child.videoUrl || pickHighestMediaUrl(child.video_versions) || undefined;
       const childDisplay = String(
         child.displayUrl ||
           child.thumbnailUrl ||
           child.imageUrl ||
-          child.image_versions2?.candidates?.[0]?.url ||
+          pickHighestMediaUrl(child.image_versions2?.candidates) ||
           displayUrl
       );
       if (childDisplay || childVideo) {

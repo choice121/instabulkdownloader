@@ -317,15 +317,18 @@ export async function runYtdlpJson<T = Record<string, any>>(
   return parsed;
 }
 
-export function buildYtdlpFormatSelector(quality: YouTubeQuality = '1080p', format: YouTubeFormat = 'mp4'): string {
-  const maxHeight = parseInt(quality.replace('p', ''), 10) || 1080;
+export function buildYtdlpFormatSelector(quality: YouTubeQuality = '2160p', format: YouTubeFormat = 'mp4'): string {
+  const maxHeight = parseInt(quality.replace('p', ''), 10) || 2160;
   if (format === 'mp3' || format === 'm4a') {
     return 'bestaudio/best';
   }
   if (format === 'webm') {
     return `bestvideo[height<=${maxHeight}][ext=webm]+bestaudio[ext=webm]/bestvideo[height<=${maxHeight}]+bestaudio/best[height<=${maxHeight}]/best`;
   }
-  // Prefer H.264/AVC + AAC MP4 for universal playback + fast stream-copy muxing
+  // Pick true highest resolution stream up to maxHeight (supports 4K/1440p/1080p original quality)
+  if (maxHeight > 1080) {
+    return `bestvideo[height<=${maxHeight}]+bestaudio/bestvideo[height<=${maxHeight}][ext=mp4]+bestaudio[ext=m4a]/best[height<=${maxHeight}]/best`;
+  }
   return `bestvideo[height<=${maxHeight}][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=${maxHeight}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=${maxHeight}]+bestaudio/best[height<=${maxHeight}]/best`;
 }
 

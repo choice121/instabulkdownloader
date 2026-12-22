@@ -15,17 +15,19 @@ import type {
 
 const DB_NAME = 'mba_studio_db';
 const DB_VERSION = 3;
-const SETTINGS_STORAGE_KEY = 'mba-studio-settings-v8';
+const SETTINGS_STORAGE_KEY = 'mba-studio-settings-v9';
+const LEGACY_V8_KEY = 'mba-studio-settings-v8';
 const LEGACY_V7_KEY = 'mba-studio-settings-v7';
 const LEGACY_V6_KEY = 'mba-studio-settings-v6';
 const LEGACY_V5_KEY = 'mba-studio-settings-v5';
 
-export const DEFAULT_BRAND_TEXT = 'choice properties';
+export const DEFAULT_BRAND_TEXT = '';
 export const DEFAULT_CTA_LINE_1 = '';
 export const DEFAULT_CTA_LINE_2 = '';
 
 export const DEFAULT_MASTERING_OPTIONS: MasteringOptions = {
-  profile: 'remaster',
+  enabled: false,
+  profile: 'passthrough',
   aspectRatio: 'original',
   framingMode: 'blur-pad',
   colorGrade: 'none',
@@ -35,10 +37,10 @@ export const DEFAULT_MASTERING_OPTIONS: MasteringOptions = {
   audioMode: 'mute',
   burnSubtitles: false,
   overlayText: '',
-  crf: 23,
-  brandWatermarkEnabled: true,
-  brandWatermarkText: 'choice properties',
-  brandWatermarkOpacity: 0.48,
+  crf: 18,
+  brandWatermarkEnabled: false,
+  brandWatermarkText: '',
+  brandWatermarkOpacity: 0.45,
   brandWatermarkPosition: 'bottom-left',
   ctaEnabled: false,
   ctaLine1: '',
@@ -58,7 +60,7 @@ export const DEFAULT_MASTERING_OPTIONS: MasteringOptions = {
   preserveChronology: true,
   transitionStyle: 'none',
   targetFps: null,
-  maxResolutionHeight: 1080,
+  maxResolutionHeight: null,
   runQa: false,
 };
 
@@ -69,7 +71,7 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
   pathTemplate: DEFAULT_PATH_TEMPLATE,
   organizeFolders: true,
   ytFormat: 'mp4',
-  ytQuality: '1080p',
+  ytQuality: '2160p',
   tiktokAudioOnly: false,
   includeSounds: false,
   includeThumbnails: false,
@@ -82,6 +84,35 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
   mastering: DEFAULT_MASTERING_OPTIONS,
 };
 
+export function normalizeClientMastering(raw?: Partial<MasteringOptions> | null): MasteringOptions {
+  const input = raw || {};
+  const enabled = input.enabled === true;
+  if (!enabled) {
+    return {
+      ...DEFAULT_MASTERING_OPTIONS,
+      ...input,
+      enabled: false,
+      profile: 'passthrough',
+      aspectRatio: 'original',
+      colorGrade: 'none',
+      normalizeLoudness: false,
+      stabilize: false,
+      trimEdgesSec: 0,
+      burnSubtitles: false,
+      maxResolutionHeight: null,
+      brandWatermarkEnabled: false,
+      ctaEnabled: false,
+      audioMode: input.audioMode === 'original' ? 'original' : 'mute',
+    };
+  }
+  return {
+    ...DEFAULT_MASTERING_OPTIONS,
+    ...input,
+    enabled: true,
+    profile: input.profile && input.profile !== 'passthrough' ? input.profile : 'remaster',
+  };
+}
+
 export function loadSettingsSync(): StudioSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
@@ -90,48 +121,38 @@ export function loadSettingsSync(): StudioSettings {
       return {
         ...DEFAULT_STUDIO_SETTINGS,
         ...parsed,
-        mastering: {
-          ...DEFAULT_MASTERING_OPTIONS,
-          ...(parsed.mastering || {}),
-        },
+        mastering: normalizeClientMastering(parsed.mastering),
       };
     }
 
     const legacyRaw =
+      localStorage.getItem(LEGACY_V8_KEY) ||
       localStorage.getItem(LEGACY_V7_KEY) ||
       localStorage.getItem(LEGACY_V6_KEY) ||
       localStorage.getItem(LEGACY_V5_KEY);
     if (legacyRaw) {
       const legacy = JSON.parse(legacyRaw) as Partial<StudioSettings>;
       const legacyMastering = legacy.mastering || ({} as Partial<MasteringOptions>);
-      const hasLegacyWatermark = Boolean(legacyMastering.brandWatermarkText?.trim());
       const migrated: StudioSettings = {
         ...DEFAULT_STUDIO_SETTINGS,
         ...legacy,
+        ytQuality: legacy.ytQuality && legacy.ytQuality !== '1080p' ? legacy.ytQuality : '2160p',
         mastering: {
           ...DEFAULT_MASTERING_OPTIONS,
           ...legacyMastering,
-          // Enforce audio drop & compact low-data defaults on upgrade
+          // Processing must always be explicit opt-in (OFF by default) + original quality + audio dropped
+          enabled: false,
+          profile: 'passthrough',
           audioMode: 'mute',
           normalizeLoudness: false,
           audioNormMode: 'off',
           adaptiveAnalysis: false,
-          crf: 23,
-          preset: 'veryfast',
-          maxResolutionHeight: legacyMastering.maxResolutionHeight ?? 1080,
+          maxResolutionHeight: null,
           denoise: 'off',
           sharpen: 'off',
           runQa: false,
-          brandWatermarkEnabled: hasLegacyWatermark
-            ? Boolean(legacyMastering.brandWatermarkEnabled)
-            : true,
-          brandWatermarkText: hasLegacyWatermark
-            ? legacyMastering.brandWatermarkText
-            : DEFAULT_MASTERING_OPTIONS.brandWatermarkText,
-          brandWatermarkOpacity: hasLegacyWatermark
-            ? legacyMastering.brandWatermarkOpacity
-            : DEFAULT_MASTERING_OPTIONS.brandWatermarkOpacity,
-          brandWatermarkPosition: legacyMastering.brandWatermarkPosition || 'bottom-left',
+          brandWatermarkEnabled: false,
+          ctaEnabled: false,
         },
       };
       localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(migrated));

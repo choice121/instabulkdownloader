@@ -925,7 +925,7 @@ export function startInspectJob(
         : ytParsed.kind === 'playlist' || tab === 'playlists'
           ? 'playlists'
           : 'videos';
-    const desiredLimit = Math.max(1, Math.min(Number(limit) || 50, 500));
+    const desiredLimit = Math.max(1, Math.min(Number(limit) || 50, 2500));
 
     const jobId = crypto.randomUUID();
     const job: InspectJobStatus = {

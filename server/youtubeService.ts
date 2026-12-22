@@ -363,7 +363,7 @@ async function scrapeYouTubeDirect(
   const rawList = await runYtdlpJson<Record<string, any>>(
     fetchTarget,
     ['--flat-playlist', '--playlist-items', `1:${safeLimit}`],
-    { platform: 'youtube', signal, timeoutMs: 45_000 }
+    { platform: 'youtube', signal, timeoutMs: safeLimit > 500 ? 120_000 : 45_000 }
   );
 
   const entries: Record<string, any>[] = Array.isArray(rawList.entries) ? rawList.entries : [rawList];
@@ -395,11 +395,16 @@ async function scrapeYouTubeDirect(
           channelUrl,
         };
 
+  const baseEpoch = Math.floor(Date.now() / 1000);
   const items = entries
-    .map((entry) => {
+    .map((entry, idx) => {
+      const hasTimestamp = Boolean(
+        entry.timestamp || entry.release_timestamp || entry.upload_date || entry.date || entry.uploadDate || entry.publishedAt
+      );
       const normalized = normalizeYouTubeItem(
         {
           ...entry,
+          timestamp: hasTimestamp ? entry.timestamp : baseEpoch - idx,
           channel: entry.channel || entry.uploader || profile?.fullName,
           channel_url: entry.channel_url || entry.uploader_url || channelUrl,
           isShort: tab === 'shorts' || String(entry.url || '').includes('/shorts/'),
@@ -432,7 +437,7 @@ export async function scrapeYouTubeTarget(
     onRunStart?: (info: RunStartInfo) => void;
   } = {}
 ): Promise<{ profile: InstagramProfile | null; items: InstagramMediaItem[]; hasMore: boolean }> {
-  const safeLimit = Math.max(1, Math.min(limit || 50, 500));
+  const safeLimit = Math.max(1, Math.min(limit || 50, 2500));
 
   // Tier 1: Ultra-fast zero-Apify direct yt-dlp engine (~1-2s)
   try {

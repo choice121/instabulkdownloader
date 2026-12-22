@@ -477,7 +477,7 @@ class ApifyTokenPool {
     signal?.addEventListener('abort', onAbort, { once: true });
 
     try {
-      const deadline = Date.now() + timeoutSecs * 1000;
+      const deadline = Date.now() + (timeoutSecs + 30) * 1000;
       let lastCount = 0;
 
       const fetchDatasetItems = async (): Promise<T[]> => {
@@ -548,6 +548,20 @@ class ApifyTokenPool {
 
       if (run.status === 'ABORTED' || run.status === 'ABORTING') {
         throw createAbortError('Run aborted');
+      }
+
+      if (run.status === 'TIMED-OUT') {
+        try {
+          const partialOnTimeout = await fetchDatasetItems();
+          if (partialOnTimeout.length > 0) {
+            if (onItems && partialOnTimeout.length > lastCount) {
+              onItems(partialOnTimeout);
+            }
+            return partialOnTimeout;
+          }
+        } catch {
+          // fall through to error
+        }
       }
 
       if (run.status !== 'SUCCEEDED') {

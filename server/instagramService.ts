@@ -327,6 +327,8 @@ export async function fetchMediaByTab(
   options: { signal?: AbortSignal; onRunStart?: (info: RunStartInfo) => void } = {}
 ): Promise<FetchResult> {
   const safeLimit = Math.max(1, Math.min(limit || 50, 1000));
+  const dynamicTimeoutSecs = safeLimit > 300 ? 600 : safeLimit > 120 ? 360 : 180;
+  const dynamicMemoryMbytes = safeLimit > 200 ? 2048 : 1024;
 
   if (tab === 'reels') {
     try {
@@ -338,7 +340,8 @@ export async function fetchMediaByTab(
           includeDownloadedVideo: false,
         },
         {
-          timeoutSecs: 150,
+          timeoutSecs: dynamicTimeoutSecs,
+          memoryMbytes: dynamicMemoryMbytes,
           signal: options.signal,
           onRunStart: options.onRunStart,
           onItems: (partial) => {
@@ -376,7 +379,8 @@ export async function fetchMediaByTab(
         resultsLimit: safeLimit,
       },
       {
-        timeoutSecs: 150,
+        timeoutSecs: dynamicTimeoutSecs,
+        memoryMbytes: dynamicMemoryMbytes,
         signal: options.signal,
         onRunStart: options.onRunStart,
         onItems: (partial) => {
@@ -473,7 +477,8 @@ export async function fetchMediaByTab(
       resultsLimit: safeLimit,
     },
     {
-      timeoutSecs: 180,
+      timeoutSecs: dynamicTimeoutSecs,
+      memoryMbytes: dynamicMemoryMbytes,
       signal: options.signal,
       onRunStart: options.onRunStart,
       onItems: (partial) => {

@@ -294,8 +294,6 @@ export default function App() {
         }
         if (saved.filters) setFilters({ ...DEFAULT_FILTERS, ...saved.filters });
       }
-      workspaceHydratedRef.current = true;
-
       // Hydrate from Supabase cloud (`mba` schema) if configured
       const cloud = await fetchCloudBootstrap();
       if (cloud && cloud.configured && cloud.connected) {
@@ -318,7 +316,9 @@ export default function App() {
           saveSettingsSync(normalizedCloudSettings);
         }
 
-        if (!hasDeepLink && !hadLocalWorkspace && cloud.activeSnapshot) {
+        const cloudNewerThanLocal =
+          (cloud.workspaceMeta?.savedAt ?? 0) > (saved?.savedAt ?? 0) + 5000;
+        if (!hasDeepLink && cloud.activeSnapshot && (!hadLocalWorkspace || cloudNewerThanLocal)) {
           const snap = cloud.activeSnapshot;
           setPlatform(snap.platform);
           setQuery(snap.query);
@@ -349,6 +349,7 @@ export default function App() {
           }
         }
       }
+      workspaceHydratedRef.current = true;
     });
     void fetch('/api/v1/downloads')
       .then((r) => (r.ok ? r.json() : null))

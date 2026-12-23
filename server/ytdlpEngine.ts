@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { FFMPEG_BIN } from './mediaAnalyzer';
 import type { PlatformType, YouTubeFormat, YouTubeQuality } from '../src/types/instagram';
 
 const execFileAsync = promisify(execFile);
@@ -213,12 +214,39 @@ export function validateExternalMediaTargetUrl(rawUrl: string): string {
   return parsed.toString();
 }
 
+const MAX_STDOUT_BYTES = 32 * 1024 * 1024; // 32 MB cap
+
+function killProcessTree(proc: ReturnType<typeof spawn>): void {
+  const pid = proc.pid;
+  if (pid && process.platform !== 'win32') {
+    try {
+      process.kill(-pid, 'SIGKILL');
+      return;
+    } catch {
+      // fall through to direct kill
+    }
+  }
+  try {
+    proc.kill('SIGKILL');
+  } catch {
+    // ignore
+  }
+}
+
+export interface YtdlpProgressInfo {
+  downloadedBytes: number;
+  totalBytes: number;
+  speedBps: number;
+}
+
 export async function runYtdlpCommand(
   args: string[],
   options: {
     platform?: PlatformType;
     signal?: AbortSignal;
     timeoutMs?: number;
+    stallTimeoutMs?: number;
+    onProgress?: (info: YtdlpProgressInfo) => void;
   } = {}
 ): Promise<{ stdout: string; stderr: string }> {
   const bin = await ensureYtdlpBinary();
@@ -230,7 +258,17 @@ export async function runYtdlpCommand(
   }
 
   return withTempCookieFile(options.platform, (cookiePath) => {
-    const finalArgs = [...bin.prefixArgs, '--no-warnings', '--no-call-home', '--no-progress'];
+    const finalArgs = [...bin.prefixArgs, '--no-warnings', '--no-call-home'];
+    if (options.onProgress) {
+      finalArgs.push(
+        '--newline',
+        '--progress',
+        '--progress-template',
+        'download:MBA_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s'
+      );
+    } else {
+      finalArgs.push('--no-progress');
+    }
     if (cookiePath) {
       finalArgs.push('--cookies', cookiePath);
     }
@@ -239,52 +277,135 @@ export async function runYtdlpCommand(
     return new Promise((resolve, reject) => {
       const proc = spawn(bin.cmd, finalArgs, {
         stdio: ['ignore', 'pipe', 'pipe'],
+        detached: process.platform !== 'win32',
       });
 
       const stdoutChunks: Buffer[] = [];
+      let stdoutBytes = 0;
+      let stdoutOverflow = false;
+      let lineCarry = '';
       let stderrText = '';
-      proc.stdout?.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
-      proc.stderr?.on('data', (chunk: Buffer) => {
-        stderrText = (stderrText + chunk.toString('utf8')).slice(-4000);
-      });
+      let settled = false;
+
+      const finish = (err?: Error, result?: { stdout: string; stderr: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (stallTimer) clearTimeout(stallTimer);
+        options.signal?.removeEventListener('abort', onAbort);
+        if (err) reject(err);
+        else resolve(result!);
+      };
 
       const timeoutMs = options.timeoutMs ?? 60_000;
+      const stallTimeoutMs = options.stallTimeoutMs ?? (options.onProgress ? 60_000 : 0);
+
+      let stallTimer: NodeJS.Timeout | null = null;
+      const resetStallTimer = () => {
+        if (!stallTimeoutMs) return;
+        if (stallTimer) clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => {
+          killProcessTree(proc);
+          finish(new Error(`yt-dlp stalled (no progress for ${Math.round(stallTimeoutMs / 1000)}s)`));
+        }, stallTimeoutMs);
+      };
+      resetStallTimer();
+
       const timer = setTimeout(() => {
-        try {
-          proc.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-        reject(new Error('yt-dlp timed out'));
+        killProcessTree(proc);
+        finish(new Error('yt-dlp timed out'));
       }, timeoutMs);
 
       const onAbort = () => {
-        try {
-          proc.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-        clearTimeout(timer);
-        reject(createAbortError());
+        killProcessTree(proc);
+        finish(createAbortError());
       };
       options.signal?.addEventListener('abort', onAbort, { once: true });
 
+      const parseProgressLine = (line: string) => {
+        if (!options.onProgress) return false;
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('MBA_PROG|')) return false;
+        const parts = trimmed.split('|');
+        const dl = Number.parseFloat(parts[1] || '0');
+        const totRaw = Number.parseFloat(parts[2] || '0');
+        const estRaw = Number.parseFloat(parts[3] || '0');
+        const spd = Number.parseFloat(parts[4] || '0');
+        const downloadedBytes = Number.isFinite(dl) && dl > 0 ? Math.round(dl) : 0;
+        const totalBytes =
+          Number.isFinite(totRaw) && totRaw > 0
+            ? Math.round(totRaw)
+            : Number.isFinite(estRaw) && estRaw > 0
+              ? Math.round(estRaw)
+              : 0;
+        const speedBps = Number.isFinite(spd) && spd > 0 ? Math.round(spd) : 0;
+        resetStallTimer();
+        options.onProgress({ downloadedBytes, totalBytes, speedBps });
+        return true;
+      };
+
+      proc.stdout?.on('data', (chunk: Buffer) => {
+        resetStallTimer();
+        if (options.onProgress) {
+          const text = lineCarry + chunk.toString('utf8');
+          const lines = text.split(/\r?\n/);
+          lineCarry = lines.pop() || '';
+          const nonProgress: string[] = [];
+          for (const line of lines) {
+            if (!parseProgressLine(line)) {
+              nonProgress.push(line);
+            }
+          }
+          if (nonProgress.length > 0 && !stdoutOverflow) {
+            const buf = Buffer.from(`${nonProgress.join('\n')}\n`, 'utf8');
+            stdoutBytes += buf.length;
+            if (stdoutBytes > MAX_STDOUT_BYTES) {
+              stdoutOverflow = true;
+              killProcessTree(proc);
+              finish(new Error('yt-dlp output exceeded maximum buffer limit (32 MB).'));
+              return;
+            }
+            stdoutChunks.push(buf);
+          }
+          return;
+        }
+
+        if (stdoutOverflow) return;
+        stdoutBytes += chunk.length;
+        if (stdoutBytes > MAX_STDOUT_BYTES) {
+          stdoutOverflow = true;
+          killProcessTree(proc);
+          finish(new Error('yt-dlp output exceeded maximum buffer limit (32 MB).'));
+          return;
+        }
+        stdoutChunks.push(chunk);
+      });
+
+      proc.stderr?.on('data', (chunk: Buffer) => {
+        const text = chunk.toString('utf8');
+        // Keep stall watchdog alive while ffmpeg is actively muxing/extracting
+        if (/frame=|Merging|\[ExtractAudio\]|\[Merger\]|\[download\]/i.test(text)) {
+          resetStallTimer();
+        }
+        stderrText = (stderrText + text).slice(-4000);
+      });
+
       proc.on('error', (err) => {
-        clearTimeout(timer);
-        options.signal?.removeEventListener('abort', onAbort);
-        reject(err);
+        finish(err);
       });
 
       proc.on('close', (code) => {
-        clearTimeout(timer);
-        options.signal?.removeEventListener('abort', onAbort);
+        if (lineCarry && options.onProgress) {
+          parseProgressLine(lineCarry);
+        }
         if (options.signal?.aborted) {
-          reject(createAbortError());
+          finish(createAbortError());
           return;
         }
+        if (stdoutOverflow) return;
         const stdoutText = Buffer.concat(stdoutChunks).toString('utf8');
         if (code === 0) {
-          resolve({ stdout: stdoutText, stderr: stderrText });
+          finish(undefined, { stdout: stdoutText, stderr: stderrText });
         } else {
           const reason =
             stderrText
@@ -293,7 +414,7 @@ export async function runYtdlpCommand(
               .filter(Boolean)
               .slice(-2)
               .join(' | ') || `yt-dlp exit code ${code}`;
-          reject(new Error(reason));
+          finish(new Error(reason));
         }
       });
     });
@@ -341,6 +462,8 @@ export async function downloadWithYtdlpToFile(
     format?: YouTubeFormat;
     signal?: AbortSignal;
     timeoutMs?: number;
+    stallTimeoutMs?: number;
+    onProgress?: (info: YtdlpProgressInfo) => void;
   } = {}
 ): Promise<string> {
   const safeUrl = validateExternalMediaTargetUrl(targetUrl);
@@ -348,17 +471,28 @@ export async function downloadWithYtdlpToFile(
   const quality = options.quality || '1080p';
   const selector = buildYtdlpFormatSelector(quality, format);
 
+  // Avoid passing a `.part` suffix directly to yt-dlp (yt-dlp treats `.part` as its own temp extension).
+  const dir = path.dirname(destPath);
+  const rawName = path.basename(destPath);
+  const strippedPart = rawName.endsWith('.part') ? rawName.slice(0, -5) : rawName;
+  const stem = path.basename(strippedPart, path.extname(strippedPart));
+  const ytdlpOutBase = path.join(dir, `${stem}.ytdlp_${process.pid}_${Math.random().toString(36).slice(2, 6)}`);
+  const ytdlpOutTemplate = `${ytdlpOutBase}.%(ext)s`;
+
   const args: string[] = [
     '-f',
     selector,
-    '--ffmpeg-location',
-    '/usr/bin',
     '--no-playlist',
     '--concurrent-fragments',
     '4',
     '-o',
-    destPath,
+    ytdlpOutTemplate,
   ];
+
+  // Use dynamically resolved FFmpeg binary (supports system /usr/bin/ffmpeg AND bundled ffmpeg-static)
+  if (FFMPEG_BIN) {
+    args.push('--ffmpeg-location', FFMPEG_BIN);
+  }
 
   if (options.platform === 'youtube') {
     args.push('--extractor-args', 'youtube:player_client=ios,android,web');
@@ -372,18 +506,47 @@ export async function downloadWithYtdlpToFile(
 
   args.push(safeUrl);
 
-  await runYtdlpCommand(args, {
-    platform: options.platform,
-    signal: options.signal,
-    timeoutMs: options.timeoutMs ?? 4 * 60 * 1000,
-  });
+  const prefix = path.basename(ytdlpOutBase);
+  const cleanupStrayTemp = () => {
+    try {
+      for (const f of fs.readdirSync(dir)) {
+        if (f.startsWith(`${prefix}.`) && (f.endsWith('.part') || f.endsWith('.ytdl'))) {
+          fs.unlink(path.join(dir, f), () => {});
+        }
+      }
+    } catch {
+      // ignore cleanup errors
+    }
+  };
 
-  if (fs.existsSync(destPath)) return destPath;
-  // yt-dlp may append extension when audio-extracting
-  const dir = path.dirname(destPath);
-  const base = path.basename(destPath, path.extname(destPath));
-  const candidate = path.join(dir, `${base}.${format}`);
-  if (fs.existsSync(candidate)) return candidate;
+  try {
+    await runYtdlpCommand(args, {
+      platform: options.platform,
+      signal: options.signal,
+      timeoutMs: options.timeoutMs ?? 4 * 60 * 1000,
+      stallTimeoutMs: options.stallTimeoutMs ?? 60_000,
+      onProgress: options.onProgress,
+    });
 
-  throw new Error('yt-dlp did not produce an output file.');
+    const preferred = `${ytdlpOutBase}.${format}`;
+    if (fs.existsSync(preferred)) {
+      await fs.promises.rename(preferred, destPath);
+      return destPath;
+    }
+
+    // Fallback: pick any non-temp file produced with our unique prefix
+    const produced = fs
+      .readdirSync(dir)
+      .filter((f) => f.startsWith(`${prefix}.`) && !f.endsWith('.part') && !f.endsWith('.ytdl') && !f.endsWith('.temp'));
+    if (produced.length > 0) {
+      const picked = path.join(dir, produced[0]);
+      await fs.promises.rename(picked, destPath);
+      return destPath;
+    }
+
+    if (fs.existsSync(destPath)) return destPath;
+    throw new Error('yt-dlp did not produce an output file.');
+  } finally {
+    cleanupStrayTemp();
+  }
 }

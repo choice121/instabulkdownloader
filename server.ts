@@ -57,8 +57,10 @@ import {
   listDownloadJobParts,
   listDownloadJobs,
   resumeDownloadJob,
+  SAFE_DEFAULT_PART_BYTES,
   startDownloadJob,
   subscribeDownloadJob,
+  verifyDownloadJobArchive,
 } from './server/zipWorker';
 import { resolveTikTokNoWatermarkUrls } from './server/tiktokService';
 import { resolveYouTubeMediaUrls } from './server/youtubeService';
@@ -449,7 +451,7 @@ async function startServer() {
     try {
       const {
         managementToken,
-        projectName = 'Invitation-Homes',
+        projectName = process.env.SUPABASE_PROJECT_NAME || '',
         supabaseUrl: rawUrl,
         serviceRoleKey: rawKey,
         schema: rawSchema,
@@ -487,8 +489,8 @@ async function startServer() {
         }
         const preferredName = String(projectName || '').trim().toLowerCase();
         const match =
-          projects.find((p) => (p.name || '').toLowerCase() === preferredName) ||
-          projects.find((p) => (p.name || '').toLowerCase().includes('invitation')) ||
+          (preferredName ? projects.find((p) => (p.name || '').toLowerCase() === preferredName) : undefined) ||
+          (preferredName ? projects.find((p) => (p.name || '').toLowerCase().includes(preferredName)) : undefined) ||
           projects.find((p) => String(p.status || '').toUpperCase().includes('ACTIVE')) ||
           projects[0];
 
@@ -1147,34 +1149,16 @@ async function startServer() {
       webp: 'image/webp',
     };
     const contentType = mimeMap[info.ext] || 'application/octet-stream';
-    res.setHeader('Content-Type', contentType);
-    res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader('Cache-Control', 'no-store');
-    if (req.query.download === '1') {
-      const safeName = info.fileName.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 96);
-      res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
-    }
-
-    const range = req.headers.range;
-    if (range) {
-      const match = /^bytes=(\d*)-(\d*)$/.exec(String(range));
-      if (!match) {
-        return res.status(416).setHeader('Content-Range', `bytes */${stat.size}`).end();
-      }
-      const start = match[1] ? Number(match[1]) : 0;
-      const end = match[2] ? Math.min(stat.size - 1, Number(match[2])) : stat.size - 1;
-      if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= stat.size) {
-        return res.status(416).setHeader('Content-Range', `bytes */${stat.size}`).end();
-      }
-      res.status(206);
-      res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
-      res.setHeader('Content-Length', String(end - start + 1));
-      fs.createReadStream(info.filePath, { start, end }).pipe(res);
-      return;
-    }
-
-    res.setHeader('Content-Length', String(stat.size));
-    fs.createReadStream(info.filePath).pipe(res);
+    const isDownload = req.query.download === '1';
+    return streamFileSliceWithRange(req, res, {
+      filePath: info.filePath,
+      fileName: info.fileName,
+      contentType,
+      totalSize: stat.size,
+      etag: `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`,
+      lastModified: stat.mtime.toUTCString(),
+      extraHeaders: isDownload ? {} : { 'Content-Disposition': 'inline' },
+    });
   });
 
   // Server-side FFmpeg single-file mastering endpoint (used by Direct Folder Save & 1-click mastered downloads)
@@ -1626,19 +1610,162 @@ async function startServer() {
     });
   });
 
+  const buildContentDisposition = (rawName: string): string => {
+    const clean = String(rawName || 'download').replace(/[\r\n]/g, '_');
+    const ascii = clean
+      .normalize('NFKD')
+      .replace(/[^\x20-\x7E]/g, '_')
+      .replace(/["\\]/g, '_')
+      .slice(0, 120) || 'download';
+    const utf8 = encodeURIComponent(clean).replace(/['()*]/g, (c) =>
+      `%${c.charCodeAt(0).toString(16).toUpperCase()}`
+    );
+    return `attachment; filename="${ascii}"; filename*=UTF-8''${utf8}`;
+  };
+
+  const streamFileSliceWithRange = (
+    req: express.Request,
+    res: express.Response,
+    opts: {
+      filePath: string;
+      fileName: string;
+      contentType: string;
+      baseOffset?: number;
+      totalSize: number;
+      etag?: string;
+      lastModified?: string;
+      extraHeaders?: Record<string, string>;
+    }
+  ) => {
+    const baseOffset = opts.baseOffset ?? 0;
+    const total = Math.max(0, opts.totalSize);
+
+    res.setHeader('Content-Type', opts.contentType);
+    res.setHeader('Content-Disposition', buildContentDisposition(opts.fileName));
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Accept-Ranges', 'bytes');
+    // Private, must-revalidate enables resumeData on WebKit/iOS while blocking shared proxy caching
+    res.setHeader('Cache-Control', 'private, max-age=0, must-revalidate');
+    if (opts.etag) res.setHeader('ETag', opts.etag);
+    if (opts.lastModified) res.setHeader('Last-Modified', opts.lastModified);
+    if (opts.extraHeaders) {
+      for (const [k, v] of Object.entries(opts.extraHeaders)) {
+        res.setHeader(k, v);
+      }
+    }
+
+    if (total === 0) {
+      res.setHeader('Content-Length', '0');
+      return res.end();
+    }
+
+    const pipeSlice = (start: number, end: number) => {
+      if (req.method === 'HEAD') {
+        return res.end();
+      }
+      const stream = fs.createReadStream(opts.filePath, {
+        start: baseOffset + start,
+        end: baseOffset + end,
+        highWaterMark: 256 * 1024,
+      });
+      const cleanupStream = () => {
+        if (!stream.destroyed) stream.destroy();
+      };
+      res.on('close', cleanupStream);
+      stream.on('error', () => {
+        cleanupStream();
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'Stream read error.' });
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      });
+      return stream.pipe(res);
+    };
+
+    const rangeHeader = req.headers.range;
+    if (rangeHeader) {
+      const m = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHeader).trim());
+      if (m && (m[1] !== '' || m[2] !== '')) {
+        let start: number;
+        let end: number;
+        if (m[1] === '' && m[2] !== '') {
+          // Suffix byte range: bytes=-N
+          const suffix = Number.parseInt(m[2], 10);
+          if (!Number.isFinite(suffix) || suffix <= 0) {
+            res.setHeader('Content-Range', `bytes */${total}`);
+            return res.status(416).end();
+          }
+          start = Math.max(0, total - suffix);
+          end = total - 1;
+        } else {
+          start = Number.parseInt(m[1], 10);
+          end = m[2] !== '' ? Math.min(total - 1, Number.parseInt(m[2], 10)) : total - 1;
+        }
+        if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end >= start && start < total) {
+          res.status(206);
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+          res.setHeader('Content-Length', String(end - start + 1));
+          return pipeSlice(start, end);
+        }
+      }
+      res.setHeader('Content-Range', `bytes */${total}`);
+      return res.status(416).end();
+    }
+
+    res.setHeader('Content-Length', String(total));
+    return pipeSlice(0, total - 1);
+  };
+
+  const resolveMaxPartBytes = (rawMaxMb: unknown): number => {
+    if (typeof rawMaxMb !== 'string' || !rawMaxMb.trim()) return SAFE_DEFAULT_PART_BYTES;
+    const mb = Number.parseFloat(rawMaxMb);
+    if (!Number.isFinite(mb)) return SAFE_DEFAULT_PART_BYTES;
+    const clampedMb = Math.max(5, Math.min(50, Math.round(mb)));
+    return clampedMb * 1024 * 1024;
+  };
+
+  const ARCHIVE_MIME_MAP: Record<string, string> = {
+    '.zip': 'application/zip',
+    '.mp4': 'video/mp4',
+    '.mov': 'video/quicktime',
+    '.webm': 'video/webm',
+    '.mp3': 'audio/mpeg',
+    '.m4a': 'audio/mp4',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.png': 'image/png',
+    '.webp': 'image/webp',
+    '.json': 'application/json',
+    '.csv': 'text/csv; charset=utf-8',
+    '.srt': 'text/plain; charset=utf-8',
+    '.txt': 'text/plain; charset=utf-8',
+  };
+
+  app.get('/api/v1/download/:jobId/verify', (req, res) => {
+    const result = verifyDownloadJobArchive(req.params.jobId);
+    if (!result) {
+      return res.status(404).json({ error: 'Archive not found or not a ZIP.' });
+    }
+    return res.json(result);
+  });
+
   app.get('/api/v1/download/:jobId/parts', (req, res) => {
-    const parts = listDownloadJobParts(req.params.jobId);
+    const maxPartBytes = resolveMaxPartBytes(req.query.maxMb);
+    const maxMb = Math.round(maxPartBytes / (1024 * 1024));
+    const parts = listDownloadJobParts(req.params.jobId, maxPartBytes);
     if (!parts) {
       return res.status(404).json({ error: 'Archive not found or unreadable.' });
     }
     return res.json({
+      maxPartBytes,
       parts: parts.map((p) => ({
         index: p.index,
         totalParts: p.totalParts,
         fileName: p.fileName,
         entryCount: p.entryCount,
         estimatedSize: p.estimatedSize,
-        url: `/api/v1/download/${req.params.jobId}/part/${p.index}`,
+        url: `/api/v1/download/${req.params.jobId}/part/${p.index}?maxMb=${maxMb}`,
       })),
     });
   });
@@ -1648,36 +1775,21 @@ async function startServer() {
     if (!Number.isFinite(partIdx) || partIdx < 0) {
       return res.status(400).json({ error: 'Invalid part index.' });
     }
-    const partInfo = await buildOrGetDownloadJobPartFile(req.params.jobId, partIdx);
+    const maxPartBytes = resolveMaxPartBytes(req.query.maxMb);
+    const partInfo = await buildOrGetDownloadJobPartFile(req.params.jobId, partIdx, maxPartBytes);
     if (!partInfo) {
       return res.status(404).json({ error: 'Archive part not found or unreadable.' });
     }
-    const safeName = partInfo.fileName.replace(/["\\\r\n]/g, '_');
-    res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
-    res.setHeader('Cache-Control', 'private, max-age=0, must-revalidate');
-    res.setHeader('Accept-Ranges', 'bytes');
-
-    const total = partInfo.size;
-    const rangeHeader = req.headers.range;
-    if (rangeHeader) {
-      const m = rangeHeader.match(/bytes=(\d*)-(\d*)/);
-      if (m) {
-        const start = m[1] ? Number.parseInt(m[1], 10) : 0;
-        const end = m[2] ? Math.min(total - 1, Number.parseInt(m[2], 10)) : total - 1;
-        if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end >= start && start < total) {
-          res.status(206);
-          res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
-          res.setHeader('Content-Length', String(end - start + 1));
-          return fs.createReadStream(partInfo.filePath, { start, end }).pipe(res);
-        }
-      }
-      res.setHeader('Content-Range', `bytes */${total}`);
-      return res.status(416).end();
-    }
-
-    res.setHeader('Content-Length', String(total));
-    return fs.createReadStream(partInfo.filePath).pipe(res);
+    const stat = fs.statSync(partInfo.filePath);
+    return streamFileSliceWithRange(req, res, {
+      filePath: partInfo.filePath,
+      fileName: partInfo.fileName,
+      contentType: 'application/zip',
+      totalSize: partInfo.size,
+      etag: `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`,
+      lastModified: stat.mtime.toUTCString(),
+      extraHeaders: { 'X-Archive-Verified': '1' },
+    });
   });
 
   // Progressive staged individual file download (available immediately as each video finishes mastering!)
@@ -1687,56 +1799,26 @@ async function startServer() {
       return res.status(400).json({ error: 'Invalid staged index.' });
     }
 
-    const mimeMap: Record<string, string> = {
-      '.mp4': 'video/mp4',
-      '.mov': 'video/quicktime',
-      '.webm': 'video/webm',
-      '.mp3': 'audio/mpeg',
-      '.m4a': 'audio/mp4',
-      '.jpg': 'image/jpeg',
-      '.jpeg': 'image/jpeg',
-      '.png': 'image/png',
-      '.webp': 'image/webp',
-    };
-
     const staged = getDownloadJobStagedFile(req.params.jobId, idx);
     if (staged) {
-      const safeName = staged.fileName.replace(/["\\\r\n]/g, '_');
-      res.setHeader('Content-Type', mimeMap[`.${staged.ext}`] || 'application/octet-stream');
-      res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
-      res.setHeader('Cache-Control', 'private, max-age=0, must-revalidate');
-      res.setHeader('Accept-Ranges', 'bytes');
-
-      const total = staged.size;
-      const rangeHeader = req.headers.range;
-      if (rangeHeader) {
-        const m = rangeHeader.match(/bytes=(\d*)-(\d*)/);
-        if (m) {
-          const start = m[1] ? Number.parseInt(m[1], 10) : 0;
-          const end = m[2] ? Math.min(total - 1, Number.parseInt(m[2], 10)) : total - 1;
-          if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end >= start && start < total) {
-            res.status(206);
-            res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
-            res.setHeader('Content-Length', String(end - start + 1));
-            return fs.createReadStream(staged.filePath, { start, end }).pipe(res);
-          }
-        }
-        res.setHeader('Content-Range', `bytes */${total}`);
-        return res.status(416).end();
-      }
-      res.setHeader('Content-Length', String(total));
-      return fs.createReadStream(staged.filePath).pipe(res);
+      return streamFileSliceWithRange(req, res, {
+        filePath: staged.filePath,
+        fileName: staged.fileName,
+        contentType: ARCHIVE_MIME_MAP[`.${staged.ext}`] || 'application/octet-stream',
+        totalSize: staged.size,
+      });
     }
 
     // Fallback: if stage folder was cleaned up after ZIP completion, serve from the completed ZIP entry
     const entries = listDownloadJobEntries(req.params.jobId);
     const job = getDownloadJob(req.params.jobId);
     const readyMatch = job?.readyFiles?.find((f) => f.index === idx);
-    const matchedEntry = entries?.find(
-      (e) =>
-        (readyMatch && e.name === readyMatch.archivePath) ||
-        (readyMatch && e.fileName === readyMatch.fileName)
-    ) || entries?.[idx];
+    const matchedEntry =
+      entries?.find(
+        (e) =>
+          (readyMatch && e.name === readyMatch.archivePath) ||
+          (readyMatch && e.fileName === readyMatch.fileName)
+      ) || entries?.[idx];
 
     if (!matchedEntry) {
       return res.status(404).json({ error: 'Staged file not ready or expired.' });
@@ -1746,31 +1828,13 @@ async function startServer() {
       return res.status(404).json({ error: 'Archive entry not found.' });
     }
     const ext = path.extname(loc.entry.fileName).toLowerCase();
-    const safeName = loc.entry.fileName.replace(/["\\\r\n]/g, '_');
-    res.setHeader('Content-Type', mimeMap[ext] || 'application/octet-stream');
-    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
-    res.setHeader('Cache-Control', 'private, max-age=0, must-revalidate');
-    res.setHeader('Accept-Ranges', 'bytes');
-
-    const total = loc.entry.size;
-    const rangeHeader = req.headers.range;
-    if (rangeHeader) {
-      const m = rangeHeader.match(/bytes=(\d*)-(\d*)/);
-      if (m) {
-        const start = m[1] ? Number.parseInt(m[1], 10) : 0;
-        const end = m[2] ? Math.min(total - 1, Number.parseInt(m[2], 10)) : total - 1;
-        if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end >= start && start < total) {
-          res.status(206);
-          res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
-          res.setHeader('Content-Length', String(end - start + 1));
-          return fs.createReadStream(loc.zipPath, { start: loc.dataOffset + start, end: loc.dataOffset + end }).pipe(res);
-        }
-      }
-      res.setHeader('Content-Range', `bytes */${total}`);
-      return res.status(416).end();
-    }
-    res.setHeader('Content-Length', String(total));
-    return fs.createReadStream(loc.zipPath, { start: loc.dataOffset, end: loc.dataOffset + total - 1 }).pipe(res);
+    return streamFileSliceWithRange(req, res, {
+      filePath: loc.zipPath,
+      fileName: loc.entry.fileName,
+      contentType: ARCHIVE_MIME_MAP[ext] || 'application/octet-stream',
+      baseOffset: loc.dataOffset,
+      totalSize: loc.entry.size,
+    });
   });
 
   app.get('/api/v1/download/:jobId/entry/:index', (req, res) => {
@@ -1783,52 +1847,17 @@ async function startServer() {
       return res.status(404).json({ error: 'Archive entry not found.' });
     }
     const { zipPath, entry, dataOffset } = loc;
-    const ext = path.extname(entry.fileName).toLowerCase();
-    const mimeMap: Record<string, string> = {
-      '.mp4': 'video/mp4',
-      '.mov': 'video/quicktime',
-      '.webm': 'video/webm',
-      '.mp3': 'audio/mpeg',
-      '.m4a': 'audio/mp4',
-      '.jpg': 'image/jpeg',
-      '.jpeg': 'image/jpeg',
-      '.png': 'image/png',
-      '.webp': 'image/webp',
-      '.json': 'application/json',
-      '.csv': 'text/csv',
-      '.srt': 'text/plain; charset=utf-8',
-      '.txt': 'text/plain; charset=utf-8',
-    };
-    const safeName = entry.fileName.replace(/["\\\r\n]/g, '_');
-    res.setHeader('Content-Type', mimeMap[ext] || 'application/octet-stream');
-    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
-    res.setHeader('Cache-Control', 'private, max-age=0, must-revalidate');
-
     if (entry.compressMethod !== 0) {
       return res.status(415).json({ error: 'Compressed entry streaming unsupported; download the ZIP.' });
     }
-
-    const total = entry.size;
-    res.setHeader('Accept-Ranges', 'bytes');
-    const rangeHeader = req.headers.range;
-    if (rangeHeader) {
-      const m = rangeHeader.match(/bytes=(\d*)-(\d*)/);
-      if (m) {
-        const start = m[1] ? Number.parseInt(m[1], 10) : 0;
-        const end = m[2] ? Math.min(total - 1, Number.parseInt(m[2], 10)) : total - 1;
-        if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end >= start && start < total) {
-          res.status(206);
-          res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
-          res.setHeader('Content-Length', String(end - start + 1));
-          return fs.createReadStream(zipPath, { start: dataOffset + start, end: dataOffset + end }).pipe(res);
-        }
-      }
-      res.setHeader('Content-Range', `bytes */${total}`);
-      return res.status(416).end();
-    }
-
-    res.setHeader('Content-Length', String(total));
-    return fs.createReadStream(zipPath, { start: dataOffset, end: dataOffset + total - 1 }).pipe(res);
+    const ext = path.extname(entry.fileName).toLowerCase();
+    return streamFileSliceWithRange(req, res, {
+      filePath: zipPath,
+      fileName: entry.fileName,
+      contentType: ARCHIVE_MIME_MAP[ext] || 'application/octet-stream',
+      baseOffset: dataOffset,
+      totalSize: entry.size,
+    });
   });
 
   app.get(['/api/v1/download/:jobId/file', '/api/v1/instagram/download/:jobId/file'], (req, res) => {
@@ -1836,26 +1865,31 @@ async function startServer() {
     if (!fileInfo) {
       return res.status(404).json({ error: 'Archive file not ready or expired.' });
     }
+    const job = getDownloadJob(req.params.jobId);
     const ext = path.extname(fileInfo.fileName).toLowerCase();
-    if (ext === '.zip') {
-      res.setHeader('Content-Type', 'application/zip');
-    }
-    res.setHeader('Accept-Ranges', 'bytes');
-    // Using private, must-revalidate allows WebKit and Chrome iOS to generate resumeData
-    // while preventing intermediate shared proxies from caching user data
-    res.setHeader('Cache-Control', 'private, max-age=0, must-revalidate');
+    let stat: fs.Stats;
     try {
-      const stat = fs.statSync(fileInfo.filePath);
-      const strongEtag = `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
-      res.setHeader('ETag', strongEtag);
-      res.setHeader('Last-Modified', stat.mtime.toUTCString());
+      stat = fs.statSync(fileInfo.filePath);
     } catch {
-      // fallback if stat fails
+      return res.status(404).json({ error: 'Archive file missing on disk.' });
     }
-    return res.download(fileInfo.filePath, fileInfo.fileName, {
-      acceptRanges: true,
-      etag: false,
-      lastModified: false,
+    const extraHeaders: Record<string, string> = {
+      'X-Archive-Size': String(stat.size),
+    };
+    if (job?.zipVerified) {
+      extraHeaders['X-Archive-Verified'] = '1';
+    }
+    if (typeof job?.zipEntryCount === 'number') {
+      extraHeaders['X-Archive-Entries'] = String(job.zipEntryCount);
+    }
+    return streamFileSliceWithRange(req, res, {
+      filePath: fileInfo.filePath,
+      fileName: fileInfo.fileName,
+      contentType: ARCHIVE_MIME_MAP[ext] || 'application/octet-stream',
+      totalSize: stat.size,
+      etag: `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`,
+      lastModified: stat.mtime.toUTCString(),
+      extraHeaders,
     });
   });
 

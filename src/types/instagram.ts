@@ -355,6 +355,9 @@ export interface DownloadJobStatus {
   createdAt: number;
   canResume?: boolean;
   resumedFromFiles?: number;
+  zipEntryCount?: number;
+  zipVerified?: boolean;
+  zipSha256?: string;
 }
 
 export type ThemeId = 'indigo' | 'sunset' | 'ocean' | 'emerald' | 'violet' | 'amber';

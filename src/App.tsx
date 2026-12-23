@@ -8,7 +8,7 @@ import { HistoryView } from './components/HistoryView';
 import { InspectorModal } from './components/InspectorModal';
 import { MediaGrid } from './components/MediaGrid';
 import { MediaTable } from './components/MediaTable';
-import { QueueView } from './components/QueueView';
+import { QueueView, type ArchiveEntry, type ArchivePart } from './components/QueueView';
 import { SettingsView } from './components/SettingsView';
 import { StudioSidebar } from './components/StudioSidebar';
 import { useThemeState } from './components/ThemeControls';
@@ -24,14 +24,19 @@ import {
   assertNonHtmlBlob,
   clearCachedDownload,
   downloadFileChunked,
+  downloadViaSaveFilePicker,
+  downloadZipPartsSequentially,
   ensureDirectoryPermission,
   fetchVerifiedNonHtmlResponse,
   getCachedDownloadProgress,
   isDirectoryPickerBlockedError,
   isFileSystemAccessSupported,
+  isMobileDevice,
   pickLocalDirectory,
+  pruneExpiredCachedChunks,
   runDirectBrowserDownloads,
   runDirectFolderSave,
+  shareBlobIfSupported,
   triggerBrowserBlobDownload,
   writeBlobOrResponseToFolder,
   type FileSystemDirectoryHandleLike,
@@ -190,13 +195,14 @@ export default function App() {
   // Jobs & Batch Queue
   const [downloadJobs, setDownloadJobs] = useState<DownloadJobStatus[]>([]);
   const [dlProgress, setDlProgress] = useState<
-    Record<string, { loaded: number; total: number; resumed?: boolean }>
+    Record<string, { loaded: number; total: number; resumed?: boolean; speedBps?: number }>
   >({});
   const [cachedProgress, setCachedProgress] = useState<
     Record<string, { loaded: number; total: number }>
   >({});
   const [dlErrors, setDlErrors] = useState<Record<string, string>>({});
   const [dlSavedKeys, setDlSavedKeys] = useState<Record<string, boolean>>({});
+  const [readyShareKeys, setReadyShareKeys] = useState<Record<string, boolean>>({});
   const [batchQueue, setBatchQueue] = useState<BatchIntakeItem[]>([]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
@@ -211,6 +217,7 @@ export default function App() {
   const downloadEsMapRef = useRef<Map<string, EventSource>>(new Map());
   const downloadWatcherActiveRef = useRef<Set<string>>(new Set());
   const dlControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const preparedSharesRef = useRef<Map<string, { blob: Blob; fileName: string }>>(new Map());
   const pendingAutoSaveRef = useRef<Set<string>>(new Set());
   const autoSavedJobsRef = useRef<Set<string>>(new Set());
   const folderAbortMapRef = useRef<Map<string, AbortController>>(new Map());
@@ -222,6 +229,10 @@ export default function App() {
   const workspaceHydratedRef = useRef<boolean>(false);
   const itemsRef = useRef<InstagramMediaItem[]>(items);
   itemsRef.current = items;
+
+  useEffect(() => {
+    void pruneExpiredCachedChunks();
+  }, []);
 
   const addToast = useCallback((text: string, tone: 'info' | 'success' | 'error' = 'info') => {
     const id = Date.now() + Math.floor(Math.random() * 10000);
@@ -1309,8 +1320,8 @@ export default function App() {
           expectedSize,
           signal: ctrl.signal,
           freshStart,
-          onProgress: (loaded, total, resumed) => {
-            setDlProgress((prev) => ({ ...prev, [key]: { loaded, total, resumed } }));
+          onProgress: (loaded, total, resumed, speedBps) => {
+            setDlProgress((prev) => ({ ...prev, [key]: { loaded, total, resumed, speedBps } }));
             if (loaded > 0 && loaded < total) {
               setCachedProgress((prev) => ({ ...prev, [key]: { loaded, total } }));
             }
@@ -1325,7 +1336,8 @@ export default function App() {
         addToast(`Saved ${fileName} to your Files / Downloads!`, 'success');
       } catch (err) {
         const isPaused = err instanceof Error && err.name === 'AbortError';
-        if (isPaused) {
+        const isNetworkDrop = err instanceof Error && err.name === 'NetworkRetryError';
+        if (isPaused || isNetworkDrop) {
           const cached = await getCachedDownloadProgress(url);
           if (cached && cached.loaded > 0) {
             setCachedProgress((prev) => ({
@@ -1333,10 +1345,11 @@ export default function App() {
               [key]: { loaded: cached.loaded, total: cached.total },
             }));
           }
-          setDlErrors((prev) => ({
-            ...prev,
-            [key]: 'Paused — tap Resume ZIP to continue from where it stopped.',
-          }));
+          const msg = isNetworkDrop
+            ? `${err.message} Progress saved — tap Resume ZIP to continue.`
+            : 'Paused — tap Resume ZIP to continue from where it stopped.';
+          setDlErrors((prev) => ({ ...prev, [key]: msg }));
+          if (isNetworkDrop) addToast(msg, 'error');
         } else {
           const msg =
             err instanceof Error
@@ -1355,6 +1368,244 @@ export default function App() {
       }
     },
     [addToast, cachedProgress]
+  );
+
+  const runShareFile = useCallback(
+    async (key: string, url: string, fileName: string, expectedSize?: number) => {
+      // Step 2: If already downloaded & verified, invoke navigator.share synchronously inside this fresh user tap
+      const prepared = preparedSharesRef.current.get(key);
+      if (prepared) {
+        const shareResult = await shareBlobIfSupported(prepared.blob, prepared.fileName);
+        if (shareResult === 'shared') {
+          preparedSharesRef.current.delete(key);
+          setReadyShareKeys((prev) => {
+            const next = { ...prev };
+            delete next[key];
+            return next;
+          });
+          setDlSavedKeys((prev) => ({ ...prev, [key]: true }));
+          addToast(`Shared ${prepared.fileName} to Files!`, 'success');
+        } else if (shareResult === 'cancelled') {
+          addToast('Share cancelled — tap again anytime or use Download Full ZIP.', 'info');
+        } else {
+          preparedSharesRef.current.delete(key);
+          setReadyShareKeys((prev) => {
+            const next = { ...prev };
+            delete next[key];
+            return next;
+          });
+          triggerBrowserBlobDownload(prepared.blob, prepared.fileName);
+          setDlSavedKeys((prev) => ({ ...prev, [key]: true }));
+          addToast(`Saved ${prepared.fileName} to Downloads`, 'success');
+        }
+        return;
+      }
+
+      // Step 1: Download & verify in phone-safe chunks first so user activation never expires mid-fetch
+      if (dlControllersRef.current.has(key)) return;
+      const ctrl = new AbortController();
+      dlControllersRef.current.set(key, ctrl);
+
+      setDlErrors((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      setDlProgress((prev) => ({
+        ...prev,
+        [key]: { loaded: 0, total: expectedSize || 0, resumed: false, speedBps: 0 },
+      }));
+
+      try {
+        const blob = await downloadFileChunked(url, fileName, {
+          expectedSize,
+          signal: ctrl.signal,
+          returnBlob: true,
+          onProgress: (loaded, total, resumed, speedBps) => {
+            setDlProgress((prev) => ({ ...prev, [key]: { loaded, total, resumed, speedBps } }));
+          },
+        });
+        if (!blob) return;
+        preparedSharesRef.current.set(key, { blob, fileName });
+        setReadyShareKeys((prev) => ({ ...prev, [key]: true }));
+        addToast(`Ready! Tap "Tap to Open Share Sheet" to save ${fileName} to Files.`, 'success');
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          addToast('Share paused — progress saved.', 'info');
+        } else {
+          const msg = err instanceof Error ? err.message : 'Could not prepare file to share.';
+          setDlErrors((prev) => ({ ...prev, [key]: msg }));
+          addToast(msg, 'error');
+        }
+      } finally {
+        dlControllersRef.current.delete(key);
+        setDlProgress((prev) => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }
+    },
+    [addToast]
+  );
+
+  const runSaveToDiskPicker = useCallback(
+    async (key: string, url: string, fileName: string, expectedSize?: number) => {
+      if (dlControllersRef.current.has(key)) return;
+      const ctrl = new AbortController();
+      dlControllersRef.current.set(key, ctrl);
+
+      setDlErrors((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      setDlProgress((prev) => ({
+        ...prev,
+        [key]: { loaded: 0, total: expectedSize || 0, resumed: false, speedBps: 0 },
+      }));
+
+      try {
+        const saved = await downloadViaSaveFilePicker(url, fileName, {
+          expectedSize,
+          signal: ctrl.signal,
+          onProgress: (loaded, total, resumed, speedBps) => {
+            setDlProgress((prev) => ({ ...prev, [key]: { loaded, total, resumed, speedBps } }));
+          },
+        });
+        if (saved) {
+          setDlSavedKeys((prev) => ({ ...prev, [key]: true }));
+          addToast(`Saved ${fileName} directly to disk!`, 'success');
+        }
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          return;
+        }
+        const msg = err instanceof Error ? err.message : 'Direct disk save failed.';
+        setDlErrors((prev) => ({ ...prev, [key]: msg }));
+        addToast(msg, 'error');
+      } finally {
+        dlControllersRef.current.delete(key);
+        setDlProgress((prev) => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }
+    },
+    [addToast]
+  );
+
+  const runSaveAllParts = useCallback(
+    async (jobId: string, parts: ArchivePart[]) => {
+      if (parts.length === 0) return;
+      const ctrl = new AbortController();
+      addToast(`Saving ${parts.length} verified ZIP parts sequentially…`, 'info');
+      const result = await downloadZipPartsSequentially(
+        parts.map((part) => ({
+          key: `${jobId}:part:${part.index}`,
+          url: part.url,
+          fileName: part.fileName,
+          expectedSize: part.estimatedSize || undefined,
+        })),
+        {
+          signal: ctrl.signal,
+          onItemStart: (item) => {
+            setDlErrors((prev) => {
+              const next = { ...prev };
+              delete next[item.key];
+              return next;
+            });
+            setDlProgress((prev) => ({
+              ...prev,
+              [item.key]: { loaded: 0, total: item.expectedSize || 0, resumed: false, speedBps: 0 },
+            }));
+          },
+          onItemProgress: (item, loaded, total, speedBps) => {
+            setDlProgress((prev) => ({ ...prev, [item.key]: { loaded, total, resumed: false, speedBps } }));
+          },
+          onItemSaved: (item) => {
+            setDlSavedKeys((prev) => ({ ...prev, [item.key]: true }));
+            setDlProgress((prev) => {
+              const next = { ...prev };
+              delete next[item.key];
+              return next;
+            });
+          },
+          onItemError: (item, message) => {
+            setDlErrors((prev) => ({ ...prev, [item.key]: message }));
+            setDlProgress((prev) => {
+              const next = { ...prev };
+              delete next[item.key];
+              return next;
+            });
+          },
+        }
+      );
+      addToast(
+        result.failed > 0
+          ? `Saved ${result.saved}/${parts.length} ZIP parts (${result.failed} failed — retry individually).`
+          : `Saved all ${result.saved} ZIP parts to Files / Downloads!`,
+        result.failed > 0 ? 'info' : 'success'
+      );
+    },
+    [addToast]
+  );
+
+  const runSaveAllEntries = useCallback(
+    async (jobId: string, entries: ArchiveEntry[]) => {
+      if (entries.length === 0) return;
+      const ctrl = new AbortController();
+      addToast(`Saving ${entries.length} videos sequentially…`, 'info');
+      const result = await downloadZipPartsSequentially(
+        entries.map((entry) => ({
+          key: `${jobId}:${entry.index}`,
+          url: entry.url,
+          fileName: entry.fileName,
+          expectedSize: entry.size || undefined,
+        })),
+        {
+          signal: ctrl.signal,
+          onItemStart: (item) => {
+            setDlErrors((prev) => {
+              const next = { ...prev };
+              delete next[item.key];
+              return next;
+            });
+            setDlProgress((prev) => ({
+              ...prev,
+              [item.key]: { loaded: 0, total: item.expectedSize || 0, resumed: false, speedBps: 0 },
+            }));
+          },
+          onItemProgress: (item, loaded, total, speedBps) => {
+            setDlProgress((prev) => ({ ...prev, [item.key]: { loaded, total, resumed: false, speedBps } }));
+          },
+          onItemSaved: (item) => {
+            setDlSavedKeys((prev) => ({ ...prev, [item.key]: true }));
+            setDlProgress((prev) => {
+              const next = { ...prev };
+              delete next[item.key];
+              return next;
+            });
+          },
+          onItemError: (item, message) => {
+            setDlErrors((prev) => ({ ...prev, [item.key]: message }));
+            setDlProgress((prev) => {
+              const next = { ...prev };
+              delete next[item.key];
+              return next;
+            });
+          },
+        }
+      );
+      addToast(
+        result.failed > 0
+          ? `Saved ${result.saved}/${entries.length} videos (${result.failed} failed — retry individually).`
+          : `Saved all ${result.saved} videos to Files / Downloads!`,
+        result.failed > 0 ? 'info' : 'success'
+      );
+    },
+    [addToast]
   );
 
   // Subscribe to Server ZIP SSE and auto-save directly to phone/computer Files as soon as ready
@@ -1405,14 +1656,25 @@ export default function App() {
           if (shouldAutoSave) {
             pendingAutoSaveRef.current.delete(finalJob.jobId);
             autoSavedJobsRef.current.add(finalJob.jobId);
-            void runChunkedSave(
-              finalJob.jobId,
-              finalJob.downloadUrl!,
-              finalJob.fileName,
-              finalJob.bytesDownloaded || undefined,
-              false,
-              true
-            );
+            if (isMobileDevice()) {
+              // On iOS/Android, async anchor clicks after SSE lose the user gesture and get blocked.
+              // Prompt the user to tap the one-tap Save button inside the Queue instead.
+              addToast(
+                finalJob.bytesDownloaded > 20 * 1024 * 1024
+                  ? `${finalJob.fileName} verified & ready! Tap Open ~20 MB ZIP Parts or Download Full ZIP to save to Files.`
+                  : `${finalJob.fileName} verified & ready! Tap Download Full ZIP or Share to Files.`,
+                'success'
+              );
+            } else {
+              void runChunkedSave(
+                finalJob.jobId,
+                finalJob.downloadUrl!,
+                finalJob.fileName,
+                finalJob.bytesDownloaded || undefined,
+                false,
+                true
+              );
+            }
           } else {
             addToast(
               finalJob.failedFiles > 0
@@ -1645,14 +1907,18 @@ export default function App() {
         if (job.status === 'ready' && job.downloadUrl) {
           pendingAutoSaveRef.current.delete(job.jobId);
           autoSavedJobsRef.current.add(job.jobId);
-          void runChunkedSave(
-            job.jobId,
-            job.downloadUrl,
-            job.fileName,
-            job.bytesDownloaded || undefined,
-            false,
-            true
-          );
+          if (isMobileDevice()) {
+            addToast(`${job.fileName} ready — tap Download ZIP or Share to Files.`, 'success');
+          } else {
+            void runChunkedSave(
+              job.jobId,
+              job.downloadUrl,
+              job.fileName,
+              job.bytesDownloaded || undefined,
+              false,
+              true
+            );
+          }
         } else if (job.status === 'ready') {
           pendingAutoSaveRef.current.delete(job.jobId);
           addToast(job.currentLabel, 'info');
@@ -2321,15 +2587,31 @@ export default function App() {
               cachedProgress={cachedProgress}
               dlErrors={dlErrors}
               dlSavedKeys={dlSavedKeys}
+              readyShareKeys={readyShareKeys}
               onStartChunkedSave={(key, url, fileName, expectedSize, freshStart) =>
                 void runChunkedSave(key, url, fileName, expectedSize, freshStart, false)
               }
+              onShareFile={(key, url, fileName, expectedSize) =>
+                void runShareFile(key, url, fileName, expectedSize)
+              }
+              onSaveToDiskPicker={(key, url, fileName, expectedSize) =>
+                void runSaveToDiskPicker(key, url, fileName, expectedSize)
+              }
+              onSaveAllParts={(jobId, parts) => void runSaveAllParts(jobId, parts)}
+              onSaveAllEntries={(jobId, entries) => void runSaveAllEntries(jobId, entries)}
               onPauseChunkedSave={pauseChunkedSave}
               onClearCachedDownload={(key, url) => void clearCachedForJob(key, url)}
               onCancelDownload={(jobId) => void handleCancelDownload(jobId)}
               onRetryFailed={handleRetryFailed}
               onRemoveJob={(jobId) => {
                 pauseChunkedSave(jobId);
+                preparedSharesRef.current.delete(jobId);
+                setReadyShareKeys((prev) => {
+                  if (!prev[jobId]) return prev;
+                  const next = { ...prev };
+                  delete next[jobId];
+                  return next;
+                });
                 const target = downloadJobs.find((j) => j.jobId === jobId);
                 if (target?.downloadUrl) {
                   void clearCachedForJob(jobId, target.downloadUrl);

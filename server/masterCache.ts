@@ -17,6 +17,108 @@ function ensureCacheDirSync(): void {
   }
 }
 
+const VOLATILE_QUERY_PARAMS = new Set([
+  'oh',
+  'oe',
+  'signature',
+  'sig',
+  'lsig',
+  'lsparams',
+  'expire',
+  'expires',
+  'exp',
+  'token',
+  'tk',
+  'ts',
+  'policy',
+  'key-pair-id',
+  'hdnea',
+  'efg',
+  'ccb',
+  'vs',
+  'hash',
+  'mac',
+  'x-amz-algorithm',
+  'x-amz-credential',
+  'x-amz-date',
+  'x-amz-expires',
+  'x-amz-security-token',
+  'x-amz-signature',
+  'x-amz-signedheaders',
+  'x-goog-algorithm',
+  'x-goog-credential',
+  'x-goog-date',
+  'x-goog-expires',
+  'x-goog-signature',
+  'x-goog-signedheaders',
+  '_nc_ht',
+  '_nc_cat',
+  '_nc_oc',
+  '_nc_ohc',
+  '_nc_gid',
+  '_nc_sid',
+  '_nc_ss',
+  '_nc_zt',
+  '_nc_eui2',
+  '_nc_ad',
+  '_nc_pt',
+  'bytestart',
+  'byteend',
+  'range',
+  'rn',
+  'rbuf',
+  'btag',
+  'a',
+  'l',
+  'rc',
+  'sp',
+  'sv',
+  'sr',
+  'se',
+  'st',
+]);
+
+/**
+ * Strips rotating signed CDN query parameters so identical media files keep a stable
+ * cache key even after URL tokens expire and refresh. Internal `/api/v1/ytdlp/stream`
+ * URLs preserve all parameters because they identify video, quality, and format.
+ */
+export function canonicalizeMediaCacheUrl(rawUrl: string): string {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('/api/v1/ytdlp/stream?')) {
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const kept: Array<[string, string]> = [];
+    for (const [key, value] of parsed.searchParams.entries()) {
+      const lower = key.toLowerCase();
+      if (VOLATILE_QUERY_PARAMS.has(lower)) continue;
+      if (lower.startsWith('x-amz-') || lower.startsWith('x-goog-') || lower.startsWith('_nc_')) continue;
+      kept.push([key, value]);
+    }
+    kept.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+    const cleanParams = new URLSearchParams();
+    for (const [k, v] of kept) cleanParams.append(k, v);
+    const qs = cleanParams.toString();
+    return `${parsed.protocol}//${parsed.hostname.toLowerCase()}${parsed.pathname}${qs ? `?${qs}` : ''}`;
+  } catch {
+    return trimmed;
+  }
+}
+
+export async function linkOrCopyFile(srcPath: string, destPath: string): Promise<void> {
+  if (fs.existsSync(destPath)) {
+    await fs.promises.unlink(destPath).catch(() => {});
+  }
+  try {
+    await fs.promises.link(srcPath, destPath);
+  } catch {
+    await fs.promises.copyFile(srcPath, destPath);
+  }
+}
+
 export function buildMasterCacheKey(input: {
   url: string;
   ext: string;
@@ -29,8 +131,8 @@ export function buildMasterCacheKey(input: {
     ? crypto.createHash('sha1').update(input.subtitlesText).digest('hex').slice(0, 16)
     : '';
   const payload = JSON.stringify({
-    v: 1,
-    url: input.url,
+    v: 2,
+    url: canonicalizeMediaCacheUrl(input.url),
     ext: safeExt,
     mastering: normalized,
     subHash,
@@ -125,7 +227,7 @@ export async function storeMasterCacheFile(
     if (fs.existsSync(destPath)) return;
 
     const tmpPath = `${destPath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-    await fs.promises.copyFile(sourceFilePath, tmpPath);
+    await linkOrCopyFile(sourceFilePath, tmpPath);
     await fs.promises.rename(tmpPath, destPath);
     void pruneMasterCache();
   } catch {

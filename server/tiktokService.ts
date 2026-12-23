@@ -414,22 +414,67 @@ function extractTikTokProfile(
   };
 }
 
+function combineTimeoutSignal(parent: AbortSignal | undefined, timeoutMs: number): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(new Error('Request timed out')), timeoutMs);
+  const onAbort = () => ctrl.abort(parent?.reason);
+  if (parent) {
+    if (parent.aborted) ctrl.abort(parent.reason);
+    else parent.addEventListener('abort', onAbort, { once: true });
+  }
+  return {
+    signal: ctrl.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      parent?.removeEventListener('abort', onAbort);
+    },
+  };
+}
+
+async function isHttpUrlReachable(url: string, parentSignal?: AbortSignal): Promise<boolean> {
+  const { signal, cleanup } = combineTimeoutSignal(parentSignal, 4_500);
+  try {
+    const res = await fetch(url, {
+      method: 'HEAD',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        Referer: 'https://www.tiktok.com/',
+      },
+      signal,
+    });
+    if (res.ok || res.status === 206) return true;
+    // Some TikTok CDNs reject HEAD with 405 — allow caller to try GET
+    return res.status === 405;
+  } catch (err) {
+    if (parentSignal?.aborted) throw err;
+    return false;
+  } finally {
+    cleanup();
+  }
+}
+
 async function fetchTikwmJson<T = any>(endpoint: string, signal?: AbortSignal): Promise<T | null> {
+  const combined = combineTimeoutSignal(signal, 12_000);
   try {
     const res = await fetch(endpoint, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         Accept: 'application/json',
       },
-      signal,
+      signal: combined.signal,
     });
     if (!res.ok) return null;
     const json = (await res.json()) as { code?: number; data?: T };
     if (json.code !== 0 || !json.data) return null;
     return json.data;
   } catch (err) {
-    if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
+    if (signal?.aborted) throw err;
     return null;
+  } finally {
+    combined.cleanup();
   }
 }
 
@@ -686,7 +731,18 @@ export async function resolveTikTokNoWatermarkUrls(
         options.signal
       );
       if (tikwm) {
-        resolvedUrl = [tikwm.hdplay, tikwm.play].find((u) => typeof u === 'string' && u.startsWith('http'));
+        const candidates = [tikwm.hdplay, tikwm.play].filter(
+          (u): u is string => typeof u === 'string' && u.startsWith('http')
+        );
+        for (const candidate of candidates) {
+          if (candidates.length === 1 || (await isHttpUrlReachable(candidate, options.signal))) {
+            resolvedUrl = candidate;
+            break;
+          }
+        }
+        if (!resolvedUrl && candidates[0]) {
+          resolvedUrl = candidates[0];
+        }
       }
 
       if (!resolvedUrl && !options.signal?.aborted) {
@@ -771,4 +827,64 @@ export async function resolveTikTokNoWatermarkUrls(
   }
 
   return resolved;
+}
+
+/**
+ * Re-resolves a single TikTok item's fresh media URLs (watermark-free video, MP3 audio,
+ * cover thumbnail, or photo-mode slideshow images) so expired-link auto-heal works for
+ * every TikTok media type.
+ */
+export async function resolveTikTokItemFresh(
+  item: InstagramMediaItem,
+  signal?: AbortSignal
+): Promise<{ videoUrl?: string; audioUrl?: string; displayUrl?: string; slides?: string[] } | null> {
+  if (!item?.url || signal?.aborted) return null;
+  const tikwm = await fetchTikwmJson<Record<string, any>>(
+    `https://www.tikwm.com/api/?url=${encodeURIComponent(item.url)}&hd=1`,
+    signal
+  );
+  if (tikwm) {
+    const musicInfo = (tikwm.music_info && typeof tikwm.music_info === 'object' ? tikwm.music_info : {}) as Record<string, any>;
+    const videoCandidates = [tikwm.hdplay, tikwm.play].filter(
+      (u): u is string => typeof u === 'string' && u.startsWith('http')
+    );
+    let videoUrl: string | undefined;
+    for (const c of videoCandidates) {
+      if (videoCandidates.length === 1 || (await isHttpUrlReachable(c, signal))) {
+        videoUrl = c;
+        break;
+      }
+    }
+    const audioUrl = [musicInfo.play, tikwm.music].find(
+      (u): u is string => typeof u === 'string' && u.startsWith('http')
+    );
+    const displayUrl = [tikwm.origin_cover, tikwm.cover].find(
+      (u): u is string => typeof u === 'string' && u.startsWith('http')
+    );
+    const slides = Array.isArray(tikwm.images)
+      ? tikwm.images.filter((u: unknown): u is string => typeof u === 'string' && u.startsWith('http'))
+      : undefined;
+    if (videoUrl || audioUrl || displayUrl || (slides && slides.length > 0)) {
+      return { videoUrl, audioUrl, displayUrl, slides };
+    }
+  }
+
+  try {
+    const ytJson = await runYtdlpJson<Record<string, any>>(item.url, [], {
+      platform: 'tiktok',
+      signal,
+      timeoutMs: 25_000,
+    });
+    const normalized = normalizeYtdlpTikTokItem(ytJson, 'tiktoks', item.ownerUsername);
+    if (normalized) {
+      return {
+        videoUrl: normalized.downloadUrl || normalized.videoUrl,
+        audioUrl: normalized.audioUrl,
+        displayUrl: normalized.displayUrl,
+      };
+    }
+  } catch (err) {
+    if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
+  }
+  return null;
 }

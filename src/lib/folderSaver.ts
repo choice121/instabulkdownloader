@@ -29,6 +29,70 @@ export function isFileSystemAccessSupported(): boolean {
   return typeof window !== 'undefined' && typeof (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker === 'function';
 }
 
+export function canUseSaveFilePicker(): boolean {
+  return typeof window !== 'undefined' && typeof (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker === 'function';
+}
+
+export function isIosDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (/iPad|iPhone|iPod/i.test(ua)) return true;
+  // iPadOS 13+ reports Macintosh with touch points
+  return /Macintosh/i.test(ua) && (navigator.maxTouchPoints || 0) > 1;
+}
+
+export function isMobileDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (isIosDevice() || /Android|webOS|BlackBerry|IEMobile|Opera Mini|Mobile/i.test(ua)) {
+    return true;
+  }
+  return false;
+}
+
+export function canShareFiles(): boolean {
+  if (typeof navigator === 'undefined' || typeof File === 'undefined') return false;
+  if (typeof navigator.share !== 'function' || typeof navigator.canShare !== 'function') return false;
+  try {
+    const probe = new File(['ok'], 'probe.zip', { type: 'application/zip' });
+    return navigator.canShare({ files: [probe] });
+  } catch {
+    return false;
+  }
+}
+
+export async function shareBlobIfSupported(
+  blob: Blob,
+  fileName: string
+): Promise<'shared' | 'cancelled' | 'unsupported'> {
+  if (typeof navigator === 'undefined' || typeof File === 'undefined') return 'unsupported';
+  if (typeof navigator.share !== 'function' || typeof navigator.canShare !== 'function') {
+    return 'unsupported';
+  }
+  const mime =
+    blob.type ||
+    (fileName.toLowerCase().endsWith('.zip')
+      ? 'application/zip'
+      : fileName.toLowerCase().endsWith('.mp4')
+        ? 'video/mp4'
+        : fileName.toLowerCase().endsWith('.mp3')
+          ? 'audio/mpeg'
+          : 'application/octet-stream');
+  const file = new File([blob], fileName, { type: mime });
+  try {
+    if (!navigator.canShare({ files: [file] })) {
+      return 'unsupported';
+    }
+    await navigator.share({ files: [file], title: fileName });
+    return 'shared';
+  } catch (err) {
+    if (err instanceof Error && (err.name === 'AbortError' || /cancel|abort/i.test(err.message))) {
+      return 'cancelled';
+    }
+    return 'unsupported';
+  }
+}
+
 export function isDirectoryPickerBlockedError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const name = (err as { name?: string }).name || '';
@@ -72,7 +136,7 @@ export async function pickLocalDirectory(): Promise<FileSystemDirectoryHandleLik
     throw new Error('Direct folder saving requires a Chromium browser (Chrome, Edge, Brave, Arc).');
   }
   try {
-    return await picker({ id: 'choice_properties_exports', mode: 'readwrite', startIn: 'videos' });
+    return await picker({ id: 'mediabulkarchiver_exports', mode: 'readwrite', startIn: 'videos' });
   } catch (err) {
     if (err instanceof TypeError) {
       return picker({ mode: 'readwrite' });
@@ -418,17 +482,136 @@ async function writeRelativeFile(
   }
 }
 
+/**
+ * Audio is ALWAYS dropped on video files by default unless the user explicitly sets
+ * `audioMode: 'original'` (or a tempo transformation).
+ */
+export function resolveEffectiveClientMastering(
+  mastering?: DownloadOptions['mastering']
+): NonNullable<DownloadOptions['mastering']> {
+  if (!mastering) {
+    return {
+      enabled: false,
+      profile: 'passthrough',
+      aspectRatio: 'original',
+      framingMode: 'blur-pad',
+      colorGrade: 'none',
+      normalizeLoudness: false,
+      stabilize: false,
+      trimEdgesSec: 0,
+      audioMode: 'mute',
+      burnSubtitles: false,
+      overlayText: '',
+      crf: 18,
+    };
+  }
+  return {
+    ...mastering,
+    audioMode: mastering.audioMode ?? 'mute',
+  };
+}
+
 function isClientMasteringActive(mastering?: DownloadOptions['mastering'], ext?: string): boolean {
-  if (!mastering) return false;
+  const effective = resolveEffectiveClientMastering(mastering);
   const cleanExt = (ext || '').replace(/^\.+/, '').toLowerCase();
   const isImageOrAudio = ['jpg', 'jpeg', 'png', 'webp', 'mp3', 'm4a', 'aac', 'wav', 'ogg', 'flac'].includes(
     cleanExt
   );
-  if (mastering.enabled !== true) {
+  if (effective.enabled !== true) {
     if (isImageOrAudio) return false;
-    return mastering.audioMode !== undefined && mastering.audioMode !== 'original';
+    return effective.audioMode !== 'original';
   }
   return true;
+}
+
+function isExpiredClientMediaError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes('http 403') ||
+    msg.includes('http 404') ||
+    msg.includes('http 410') ||
+    msg.includes('html splash') ||
+    msg.includes('invalid mp4') ||
+    msg.includes('invalid webm') ||
+    msg.includes('invalid image') ||
+    msg.includes('invalid mp3')
+  );
+}
+
+async function resolveFreshDirectUrl(
+  item: InstagramMediaItem,
+  options: DownloadOptions,
+  signal: AbortSignal
+): Promise<string | null> {
+  try {
+    const res = await fetch('/api/v1/media/resolve-batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: [{ ...item, downloadUrl: undefined, videoUrl: undefined }],
+        ytQuality: options.ytQuality || '1080p',
+        ytFormat: options.ytFormat || 'mp4',
+        tiktokAudioOnly: Boolean(options.tiktokAudioOnly),
+      }),
+      signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { resolved?: Record<string, string> };
+    return data.resolved?.[item.id] || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function assertValidMediaBlobHeader(blob: Blob, ext: string, label = 'file'): Promise<void> {
+  await assertNonHtmlBlob(blob, label);
+  const cleanExt = (ext || '').replace(/^\.+/, '').toLowerCase();
+  if (['json', 'csv', 'srt', 'txt', 'vtt'].includes(cleanExt)) return;
+
+  const head = new Uint8Array(await blob.slice(0, 64).arrayBuffer());
+  const asciiHead = Array.from(head.subarray(0, Math.min(32, head.length)))
+    .map((b) => String.fromCharCode(b))
+    .join('');
+
+  if (cleanExt === 'mp4' || cleanExt === 'm4a' || cleanExt === 'mov') {
+    if (blob.size < 256) {
+      throw new Error(`Invalid MP4/M4A ${label} (truncated under 256 bytes).`);
+    }
+    if (
+      !asciiHead.includes('ftyp') &&
+      !asciiHead.includes('moov') &&
+      !asciiHead.includes('mdat') &&
+      !asciiHead.includes('wide') &&
+      !asciiHead.includes('free')
+    ) {
+      throw new Error(`Invalid MP4/M4A container header for ${label}.`);
+    }
+  } else if (cleanExt === 'webm') {
+    if (head.length < 4 || head[0] !== 0x1a || head[1] !== 0x45 || head[2] !== 0xdf || head[3] !== 0xa3) {
+      throw new Error(`Invalid WebM header for ${label}.`);
+    }
+  } else if (cleanExt === 'jpg' || cleanExt === 'jpeg') {
+    const isJpeg = head.length >= 2 && head[0] === 0xff && head[1] === 0xd8;
+    const isWebp =
+      head.length >= 12 && asciiHead.startsWith('RIFF') && asciiHead.slice(8, 12) === 'WEBP';
+    const isPng = head.length >= 4 && head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47;
+    if (!isJpeg && !isWebp && !isPng) {
+      throw new Error(`Invalid image header for ${label}.`);
+    }
+  } else if (cleanExt === 'png') {
+    const isPng = head.length >= 4 && head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47;
+    const isJpeg = head.length >= 2 && head[0] === 0xff && head[1] === 0xd8;
+    if (!isPng && !isJpeg) {
+      throw new Error(`Invalid PNG header for ${label}.`);
+    }
+  } else if (cleanExt === 'mp3') {
+    const isId3 = asciiHead.startsWith('ID3');
+    const isMpegSync = head.length >= 2 && head[0] === 0xff && (head[1] & 0xe0) === 0xe0;
+    const isFtyp = head.length >= 12 && asciiHead.slice(4, 8) === 'ftyp';
+    if (!isId3 && !isMpegSync && !isFtyp) {
+      throw new Error(`Invalid MP3 header for ${label}.`);
+    }
+  }
 }
 
 export async function runDirectFolderSave(
@@ -532,6 +715,7 @@ export async function runDirectFolderSave(
       const idx = cursor++;
       const task = tasks[idx];
       const taskNeedsMaster = isClientMasteringActive(options.mastering, task.ext);
+      const effectiveMastering = resolveEffectiveClientMastering(options.mastering);
       status.currentLabel = taskNeedsMaster
         ? fullProcessingActive
           ? `Mastering & writing ${task.label}`
@@ -545,25 +729,60 @@ export async function runDirectFolderSave(
             status.bytesDownloaded += bytes;
           });
         } else if (task.remoteUrl) {
-          const mediaRes = taskNeedsMaster
-            ? await fetchVerifiedNonHtmlResponse('/api/v1/media/master', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  url: task.remoteUrl,
-                  ext: task.ext,
-                  subtitlesText: task.subtitlesText,
-                  mastering: options.mastering,
-                  seedIndex: task.itemIndex,
-                }),
-                signal: callbacks.signal,
-              })
-            : await fetchVerifiedNonHtmlResponse(proxyMediaUrl(task.remoteUrl), { signal: callbacks.signal });
-          await writeRelativeFile(targetDir, task.relativePath, mediaRes, callbacks.signal, (bytes) => {
-            status.bytesDownloaded += bytes;
-            const elapsed = Math.max(0.2, (Date.now() - startedAt) / 1000);
-            status.speedBps = Math.round(status.bytesDownloaded / elapsed);
-          });
+          const fetchAndValidate = async (targetUrl: string): Promise<Blob> => {
+            const mediaRes = taskNeedsMaster
+              ? await fetchVerifiedNonHtmlResponse('/api/v1/media/master', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    url: targetUrl,
+                    ext: task.ext,
+                    subtitlesText: task.subtitlesText,
+                    mastering: effectiveMastering,
+                    seedIndex: task.itemIndex,
+                  }),
+                  signal: callbacks.signal,
+                })
+              : await fetchVerifiedNonHtmlResponse(proxyMediaUrl(targetUrl), { signal: callbacks.signal });
+            const blob = await mediaRes.blob();
+            await assertValidMediaBlobHeader(blob, task.ext, task.label);
+            return blob;
+          };
+
+          let activeUrl = task.remoteUrl;
+          let verifiedBlob: Blob;
+          try {
+            verifiedBlob = await fetchAndValidate(activeUrl);
+          } catch (firstErr) {
+            if (callbacks.signal.aborted || (firstErr instanceof Error && firstErr.name === 'AbortError')) {
+              throw firstErr;
+            }
+            const item = task.itemIndex >= 0 ? workingItems[task.itemIndex] : undefined;
+            if (item && isExpiredClientMediaError(firstErr)) {
+              const freshUrl = await resolveFreshDirectUrl(item, options, callbacks.signal);
+              if (freshUrl && freshUrl !== activeUrl) {
+                activeUrl = freshUrl;
+                task.remoteUrl = freshUrl;
+                verifiedBlob = await fetchAndValidate(freshUrl);
+              } else {
+                throw firstErr;
+              }
+            } else {
+              throw firstErr;
+            }
+          }
+
+          await writeRelativeFile(
+            targetDir,
+            task.relativePath,
+            new Response(verifiedBlob),
+            callbacks.signal,
+            (bytes) => {
+              status.bytesDownloaded += bytes;
+              const elapsed = Math.max(0.2, (Date.now() - startedAt) / 1000);
+              status.speedBps = Math.round(status.bytesDownloaded / elapsed);
+            }
+          );
         }
         if (task.itemIndex >= 0) succeededItemIndices.add(task.itemIndex);
       } catch (err) {
@@ -645,12 +864,18 @@ export function triggerBrowserBlobDownload(blob: Blob, filename: string): void {
   const a = document.createElement('a');
   a.href = blobUrl;
   a.download = filename;
+  a.rel = 'noopener';
+  a.style.display = 'none';
   document.body.appendChild(a);
   a.click();
-  a.remove();
+  // Delay anchor removal briefly for iOS WebKit and keep blob URL alive for 2 minutes
+  // so mobile confirmation dialogs ("Do you want to download...?") never fail mid-write.
+  window.setTimeout(() => {
+    a.remove();
+  }, 1_000);
   window.setTimeout(() => {
     URL.revokeObjectURL(blobUrl);
-  }, 15_000);
+  }, 120_000);
 }
 
 export function triggerBrowserDirectDownload(url: string, filename: string): void {
@@ -665,32 +890,53 @@ export function triggerBrowserDirectDownload(url: string, filename: string): voi
 export async function fetchVerifiedNonHtmlResponse(
   input: RequestInfo | URL,
   init?: RequestInit,
-  maxRetries = 2
+  maxRetries = 3
 ): Promise<Response> {
+  let lastErr: unknown = null;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    const res = await fetch(input, init);
-    const contentType = (res.headers.get('content-type') || '').toLowerCase();
-    const isHtmlSplash = contentType.includes('text/html') || contentType.includes('application/xhtml');
-    if (isHtmlSplash) {
-      if (attempt < maxRetries && !init?.signal?.aborted) {
-        await new Promise((r) => setTimeout(r, 2000));
+    try {
+      const res = await fetch(input, init);
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      const isHtmlSplash = contentType.includes('text/html') || contentType.includes('application/xhtml');
+      if (isHtmlSplash) {
+        if (attempt < maxRetries && !init?.signal?.aborted) {
+          await new Promise((r) => setTimeout(r, 1200 * Math.pow(2, attempt)));
+          continue;
+        }
+        throw new Error('Server was restarting or timed out (returned HTML splash page instead of media). Please try again.');
+      }
+      if (!res.ok) {
+        if (
+          (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) &&
+          attempt < maxRetries &&
+          !init?.signal?.aborted
+        ) {
+          await new Promise((r) => setTimeout(r, 800 * Math.pow(2, attempt)));
+          continue;
+        }
+        let msg = `Download failed (HTTP ${res.status})`;
+        try {
+          const errJson = (await res.clone().json()) as { error?: string };
+          if (errJson?.error) msg = errJson.error;
+        } catch {
+          // ignore non-JSON body
+        }
+        throw new Error(msg);
+      }
+      return res;
+    } catch (err) {
+      if (init?.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        throw err;
+      }
+      lastErr = err;
+      if (attempt < maxRetries && /fetch|network|timeout|connection|reset|failed to/i.test(String(err))) {
+        await new Promise((r) => setTimeout(r, 800 * Math.pow(2, attempt)));
         continue;
       }
-      throw new Error('Server was restarting or timed out (returned HTML splash page instead of media). Please try again.');
+      throw err;
     }
-    if (!res.ok) {
-      let msg = `Download failed (HTTP ${res.status})`;
-      try {
-        const errJson = (await res.clone().json()) as { error?: string };
-        if (errJson?.error) msg = errJson.error;
-      } catch {
-        // ignore non-JSON body
-      }
-      throw new Error(msg);
-    }
-    return res;
   }
-  throw new Error('Server returned an unexpected response.');
+  throw lastErr instanceof Error ? lastErr : new Error('Server returned an unexpected response.');
 }
 
 const CHUNK_CACHE_DB = 'mba_chunk_cache_v1';
@@ -714,9 +960,13 @@ interface CachedChunkRecord {
   data: ArrayBuffer;
 }
 
+let chunkCacheDbPromise: Promise<IDBDatabase> | null = null;
+
 function openChunkCacheDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (chunkCacheDbPromise) return chunkCacheDbPromise;
+  chunkCacheDbPromise = new Promise<IDBDatabase>((resolve, reject) => {
     if (typeof indexedDB === 'undefined') {
+      chunkCacheDbPromise = null;
       reject(new Error('IndexedDB unavailable'));
       return;
     }
@@ -731,9 +981,27 @@ function openChunkCacheDb(): Promise<IDBDatabase> {
         store.createIndex('by_url', 'url', { unique: false });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error('Failed to open chunk cache'));
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        try {
+          db.close();
+        } catch {
+          // ignore
+        }
+        chunkCacheDbPromise = null;
+      };
+      db.onclose = () => {
+        chunkCacheDbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      chunkCacheDbPromise = null;
+      reject(req.error || new Error('Failed to open chunk cache'));
+    };
   });
+  return chunkCacheDbPromise;
 }
 
 async function getChunkMeta(url: string): Promise<CachedChunkMeta | null> {
@@ -837,6 +1105,36 @@ export async function clearCachedDownload(url: string): Promise<void> {
   }
 }
 
+export async function pruneExpiredCachedChunks(): Promise<number> {
+  let removed = 0;
+  try {
+    const db = await openChunkCacheDb();
+    const cutoff = Date.now() - CHUNK_CACHE_MAX_AGE_MS;
+    const expiredUrls: string[] = [];
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction('meta', 'readonly');
+      const req = tx.objectStore('meta').getAll();
+      req.onsuccess = () => {
+        const rows = (req.result as CachedChunkMeta[]) || [];
+        for (const r of rows) {
+          if (!r?.updatedAt || r.updatedAt < cutoff) {
+            expiredUrls.push(r.url);
+          }
+        }
+        resolve();
+      };
+      req.onerror = () => resolve();
+    });
+    for (const url of expiredUrls) {
+      await clearCachedDownload(url);
+      removed += 1;
+    }
+  } catch {
+    // ignore cleanup failures
+  }
+  return removed;
+}
+
 export async function getCachedDownloadProgress(
   url: string
 ): Promise<{ loaded: number; total: number; fileName: string } | null> {
@@ -848,11 +1146,324 @@ export async function getCachedDownloadProgress(
   return { loaded, total: meta.totalSize, fileName: meta.fileName };
 }
 
+export interface ParsedContentRange {
+  start: number;
+  end: number;
+  total: number | null;
+}
+
+export function parseContentRange(header: string | null): ParsedContentRange | null {
+  if (!header) return null;
+  const m = header.trim().match(/^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i);
+  if (!m) return null;
+  const start = Number.parseInt(m[1], 10);
+  const end = Number.parseInt(m[2], 10);
+  const total = m[3] === '*' ? null : Number.parseInt(m[3], 10);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return null;
+  if (total !== null && (!Number.isFinite(total) || total <= 0)) return null;
+  return { start, end, total };
+}
+
+function hasValidZipLeadingMagic(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 4) return false;
+  const isLocalHeader =
+    bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04;
+  const isEmptyEocd =
+    bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x05 && bytes[3] === 0x06;
+  return isLocalHeader || isEmptyEocd;
+}
+
+function extractTailBytes(parts: ArrayBuffer[], maxBytes: number): { tail: Uint8Array; totalSize: number } {
+  let totalSize = 0;
+  for (const p of parts) totalSize += p.byteLength;
+  const take = Math.min(totalSize, maxBytes);
+  const tail = new Uint8Array(take);
+  let remaining = take;
+  let writePos = take;
+  for (let i = parts.length - 1; i >= 0 && remaining > 0; i--) {
+    const view = new Uint8Array(parts[i]);
+    const copyLen = Math.min(remaining, view.byteLength);
+    writePos -= copyLen;
+    tail.set(view.subarray(view.byteLength - copyLen), writePos);
+    remaining -= copyLen;
+  }
+  return { tail, totalSize };
+}
+
 /**
- * Downloads a file via cookie-authenticated 8 MB HTTP Range chunks so large ZIPs/MP4s
- * never hit the 32 MB proxy cap, request timeouts, or iOS Chrome external-download cookie drops.
- * Completed chunks are persisted in IndexedDB so paused/interrupted downloads resume where they stopped.
- * Verifies non-HTML response, ZIP magic bytes (PK\x03\x04), and exact total byte length before saving.
+ * Verifies ZIP structure in-memory without duplicating the full archive buffer:
+ * checks leading PK\x03\x04 (or PK\x05\x06) and trailing EOCD (0x06054b50) with bounds validation
+ * (including ZIP64 locator detection).
+ */
+export function verifyZipBlobParts(parts: ArrayBuffer[]): boolean {
+  if (parts.length === 0) return false;
+  const firstView = new Uint8Array(parts[0]);
+  if (!hasValidZipLeadingMagic(firstView)) return false;
+
+  const maxTail = 22 + 65535;
+  const { tail, totalSize } = extractTailBytes(parts, maxTail);
+  if (tail.byteLength < 22) return false;
+
+  const dv = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
+  for (let i = tail.byteLength - 22; i >= 0; i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) {
+      const commentLen = dv.getUint16(i + 20, true);
+      if (i + 22 + commentLen !== tail.byteLength) continue;
+      const cdSize = dv.getUint32(i + 12, true);
+      const cdOffset = dv.getUint32(i + 16, true);
+      // ZIP64 archive: check for ZIP64 locator right before EOCD
+      if (cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+        if (i >= 20 && dv.getUint32(i - 20, true) === 0x07064b50) {
+          return true;
+        }
+        return false;
+      }
+      if (cdOffset + cdSize <= totalSize) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function guessMimeType(fileName: string): string {
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith('.zip')) return 'application/zip';
+  if (lower.endsWith('.mp4')) return 'video/mp4';
+  if (lower.endsWith('.webm')) return 'video/webm';
+  if (lower.endsWith('.mov')) return 'video/quicktime';
+  if (lower.endsWith('.mp3')) return 'audio/mpeg';
+  if (lower.endsWith('.m4a')) return 'audio/mp4';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.csv')) return 'text/csv;charset=utf-8';
+  if (lower.endsWith('.json')) return 'application/json';
+  return 'application/octet-stream';
+}
+
+export const MOBILE_MAX_IN_MEMORY_BYTES = 96 * 1024 * 1024;
+export const MOBILE_SHARE_MAX_BYTES = 80 * 1024 * 1024;
+const DESKTOP_MAX_IN_MEMORY_BYTES = 350 * 1024 * 1024;
+const CHUNK_TIMEOUT_MS = 45_000;
+
+async function fetchRangeChunk(
+  url: string,
+  start: number,
+  end: number,
+  opts?: { signal?: AbortSignal; maxRetries?: number }
+): Promise<{ res: Response; buf: Uint8Array<ArrayBuffer>; contentRange: ParsedContentRange | null }> {
+  const maxRetries = opts?.maxRetries ?? 4;
+  let lastErr: unknown = null;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (opts?.signal?.aborted) {
+      throw Object.assign(new Error('Download paused — progress saved.'), { name: 'AbortError' });
+    }
+    const attemptCtrl = new AbortController();
+    const timer = window.setTimeout(() => {
+      attemptCtrl.abort(new Error('Chunk request timed out'));
+    }, CHUNK_TIMEOUT_MS);
+
+    const onCallerAbort = () => {
+      attemptCtrl.abort(opts?.signal?.reason || new Error('Cancelled'));
+    };
+    opts?.signal?.addEventListener('abort', onCallerAbort, { once: true });
+
+    try {
+      const res = await fetch(url, {
+        cache: 'no-store',
+        credentials: 'include',
+        headers: { Range: `bytes=${start}-${end}` },
+        signal: attemptCtrl.signal,
+      });
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('text/html') || ct.includes('application/xhtml')) {
+        throw new Error('Session check interrupted the download. Please refresh and tap Resume.');
+      }
+      if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410) {
+        const fatal = new Error(
+          res.status === 404 || res.status === 410
+            ? 'Archive expired or was removed from the server. Please re-export.'
+            : `Download denied (HTTP ${res.status}). Please refresh the page.`
+        );
+        (fatal as { noRetry?: boolean }).noRetry = true;
+        throw fatal;
+      }
+      if (res.status === 416) {
+        const cr = res.headers.get('content-range') || '';
+        const eofMatch = /^bytes\s+\*\/(\d+)$/i.exec(cr.trim());
+        if (eofMatch && Number.parseInt(eofMatch[1], 10) === start) {
+          return { res, buf: new Uint8Array(0), contentRange: { start, end: start, total: start } };
+        }
+        const rangeErr = new Error('Requested range past end of file (HTTP 416).');
+        (rangeErr as { status?: number; noRetry?: boolean }).status = 416;
+        (rangeErr as { noRetry?: boolean }).noRetry = true;
+        throw rangeErr;
+      }
+      if (res.status !== 206 && res.status !== 200) {
+        throw new Error(`Download failed (HTTP ${res.status})`);
+      }
+
+      const contentRange = parseContentRange(res.headers.get('content-range'));
+      if (res.status === 206) {
+        if (!contentRange || contentRange.start !== start) {
+          throw new Error(
+            `Proxy returned misaligned byte range (expected offset ${start}, got ${contentRange?.start ?? 'none'}).`
+          );
+        }
+      }
+
+      const rawBuf = new Uint8Array(await res.arrayBuffer());
+      if (rawBuf.byteLength === 0) {
+        throw new Error('Server returned an empty chunk (0 bytes).');
+      }
+      if (res.status === 206 && contentRange) {
+        const expectedLen = contentRange.end - contentRange.start + 1;
+        if (rawBuf.byteLength !== expectedLen) {
+          throw new Error(
+            `Chunk truncated in transit (${rawBuf.byteLength}/${expectedLen} bytes). Retrying…`
+          );
+        }
+      }
+
+      return { res, buf: rawBuf, contentRange };
+    } catch (err) {
+      if (opts?.signal?.aborted) {
+        throw Object.assign(new Error('Download paused — progress saved.'), { name: 'AbortError' });
+      }
+      if ((err as { noRetry?: boolean })?.noRetry) {
+        throw err;
+      }
+      lastErr = err;
+      if (attempt < maxRetries) {
+        const backoff = Math.min(6_000, 600 * Math.pow(2, attempt) + Math.floor(Math.random() * 350));
+        await new Promise<void>((resolve, reject) => {
+          const waitTimer = window.setTimeout(resolve, backoff);
+          const abortWait = () => {
+            window.clearTimeout(waitTimer);
+            reject(Object.assign(new Error('Download paused — progress saved.'), { name: 'AbortError' }));
+          };
+          opts?.signal?.addEventListener('abort', abortWait, { once: true });
+        });
+      }
+    } finally {
+      window.clearTimeout(timer);
+      opts?.signal?.removeEventListener('abort', onCallerAbort);
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Download failed after retries.');
+}
+
+/**
+ * Streams a file straight to disk via the File System Access API (desktop Chromium)
+ * using Range chunks so even multi-GB ZIPs consume almost zero browser RAM.
+ */
+export async function downloadViaSaveFilePicker(
+  url: string,
+  fileName: string,
+  opts?: {
+    expectedSize?: number;
+    chunkSize?: number;
+    signal?: AbortSignal;
+    onProgress?: (loaded: number, total: number, resumed?: boolean, speedBps?: number) => void;
+  }
+): Promise<boolean> {
+  const showSaveFilePicker = (window as unknown as {
+    showSaveFilePicker?: (options?: {
+      suggestedName?: string;
+      types?: Array<{ description?: string; accept: Record<string, string[]> }>;
+    }) => Promise<FileSystemFileHandleLike>;
+  }).showSaveFilePicker;
+  if (!showSaveFilePicker) return false;
+
+  const isZip = fileName.toLowerCase().endsWith('.zip');
+  const mime = guessMimeType(fileName);
+  const extMatch = fileName.match(/(\.[a-z0-9]{2,5})$/i);
+  const handle = await showSaveFilePicker({
+    suggestedName: fileName,
+    types: extMatch
+      ? [{ description: isZip ? 'ZIP Archive' : 'Media File', accept: { [mime]: [extMatch[1].toLowerCase()] } }]
+      : undefined,
+  });
+
+  const writable = await handle.createWritable();
+  const chunkSize = opts?.chunkSize ?? 8 * 1024 * 1024;
+  const startedAt = Date.now();
+  let total = opts?.expectedSize || 0;
+  let loaded = 0;
+
+  try {
+    const first = await fetchRangeChunk(url, 0, chunkSize - 1, { signal: opts?.signal });
+    if (isZip && !hasValidZipLeadingMagic(first.buf)) {
+      throw new Error('Downloaded data was not a valid ZIP archive. Please refresh and retry.');
+    }
+    if (first.contentRange?.total) {
+      total = first.contentRange.total;
+    } else if (first.res.status === 200) {
+      total = first.buf.byteLength;
+    }
+    await writable.write(first.buf);
+    loaded = first.buf.byteLength;
+    opts?.onProgress?.(loaded, total || loaded, false, Math.round(loaded / Math.max(0.2, (Date.now() - startedAt) / 1000)));
+
+    if (first.res.status !== 200) {
+      while (total === 0 || loaded < total) {
+        if (opts?.signal?.aborted) {
+          throw Object.assign(new Error('Download cancelled.'), { name: 'AbortError' });
+        }
+        const end = total > 0 ? Math.min(total - 1, loaded + chunkSize - 1) : loaded + chunkSize - 1;
+        let next: { res: Response; buf: Uint8Array<ArrayBuffer>; contentRange: ParsedContentRange | null };
+        try {
+          next = await fetchRangeChunk(url, loaded, end, { signal: opts?.signal, maxRetries: 5 });
+        } catch (err) {
+          if (total === 0 && (err as { status?: number })?.status === 416) {
+            total = loaded;
+            break;
+          }
+          throw err;
+        }
+        if (next.res.status === 416) {
+          total = loaded;
+          break;
+        }
+        if (next.contentRange?.total) {
+          if (total > 0 && next.contentRange.total !== total) {
+            throw new Error('Archive updated on server. Please tap Download again.');
+          }
+          total = next.contentRange.total;
+        }
+        if (next.res.status === 200) {
+          throw new Error('Server reset range stream mid-download. Please retry.');
+        }
+        await writable.write(next.buf);
+        loaded += next.buf.byteLength;
+        const speedBps = Math.round(loaded / Math.max(0.2, (Date.now() - startedAt) / 1000));
+        opts?.onProgress?.(loaded, total || loaded, false, speedBps);
+        if (total === 0 && next.buf.byteLength < chunkSize) {
+          total = loaded;
+          break;
+        }
+      }
+    }
+
+    await writable.close();
+    return true;
+  } catch (err) {
+    try {
+      await writable.abort?.();
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
+/**
+ * Downloads a file via cookie-authenticated HTTP Range chunks so large ZIPs/MP4s
+ * never hit the 32 MB proxy cap, request timeouts, or mobile external-download cookie drops.
+ * Uses 4 MB sequential chunks on mobile (low RAM, rock-solid cellular resume) and 8 MB
+ * 2x prefetch chunks on desktop. Verifies Content-Range offsets, chunk byte counts, ZIP
+ * magic bytes, AND trailing EOCD/ZIP64 central directory before saving.
  */
 export async function downloadFileChunked(
   url: string,
@@ -862,43 +1473,19 @@ export async function downloadFileChunked(
     chunkSize?: number;
     signal?: AbortSignal;
     freshStart?: boolean;
-    onProgress?: (loaded: number, total: number, resumed?: boolean) => void;
+    returnBlob?: boolean;
+    allowLargeInMemory?: boolean;
+    onProgress?: (loaded: number, total: number, resumed?: boolean, speedBps?: number) => void;
   }
-): Promise<void> {
-  const defaultChunkSize = opts?.chunkSize ?? 8 * 1024 * 1024;
+): Promise<Blob | void> {
+  const mobile = isMobileDevice();
+  const defaultChunkSize = opts?.chunkSize ?? (mobile ? 4 * 1024 * 1024 : 8 * 1024 * 1024);
+  const concurrency = mobile ? 1 : 2;
   const isZip = fileName.toLowerCase().endsWith('.zip');
-  const maxRetries = 3;
 
   if (opts?.freshStart) {
     await clearCachedDownload(url);
   }
-
-  const fetchRange = async (start: number, end: number): Promise<Response> => {
-    let lastErr: unknown = null;
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      try {
-        const res = await fetch(url, {
-          cache: 'no-store',
-          credentials: 'include',
-          headers: { Range: `bytes=${start}-${end}` },
-          signal: opts?.signal,
-        });
-        const ct = (res.headers.get('content-type') || '').toLowerCase();
-        if (ct.includes('text/html') || ct.includes('application/xhtml')) {
-          throw new Error('Session check interrupted the download. Please refresh and tap Resume.');
-        }
-        if (res.status === 206 || res.status === 200) return res;
-        throw new Error(`Download failed (HTTP ${res.status})`);
-      } catch (err) {
-        if (opts?.signal?.aborted) throw err;
-        lastErr = err;
-        if (attempt < maxRetries) {
-          await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
-        }
-      }
-    }
-    throw lastErr instanceof Error ? lastErr : new Error('Download failed after retries.');
-  };
 
   let chunkSize = defaultChunkSize;
   let total = opts?.expectedSize || 0;
@@ -907,6 +1494,25 @@ export async function downloadFileChunked(
   let chunkIndex = 0;
   let cacheEnabled = true;
   let resumed = false;
+  let sessionBaseLoaded = 0;
+  const sessionStartedAt = Date.now();
+
+  const reportProgress = (curLoaded: number, curTotal: number, isResumed: boolean) => {
+    const elapsedSec = Math.max(0.25, (Date.now() - sessionStartedAt) / 1000);
+    const sessionBytes = Math.max(0, curLoaded - sessionBaseLoaded);
+    const speedBps = sessionBytes > 0 ? Math.round(sessionBytes / elapsedSec) : 0;
+    opts?.onProgress?.(curLoaded, curTotal, isResumed, speedBps);
+  };
+
+  const guardSizeLimit = (size: number) => {
+    if (size <= 0 || opts?.allowLargeInMemory) return;
+    if (mobile && size > MOBILE_MAX_IN_MEMORY_BYTES) {
+      const mb = Math.round(size / (1024 * 1024));
+      throw new Error(
+        `This ZIP (${mb} MB) is too large for phone browser memory. Tap "ZIP Parts (~20 MB)" or "Save Individually" below so every video saves safely without crashing.`
+      );
+    }
+  };
 
   // Attempt to resume from persisted IndexedDB chunks
   if (!opts?.freshStart) {
@@ -920,21 +1526,17 @@ export async function downloadFileChunked(
       const cached = await loadContiguousCachedChunks(url, existingMeta.chunkCount);
       if (cached.parts.length > 0 && cached.loaded > 0) {
         const firstView = new Uint8Array(cached.parts[0]);
-        const validZipHead =
-          !isZip ||
-          (firstView.byteLength >= 4 &&
-            firstView[0] === 0x50 &&
-            firstView[1] === 0x4b &&
-            firstView[2] === 0x03 &&
-            firstView[3] === 0x04);
+        const validZipHead = !isZip || hasValidZipLeadingMagic(firstView);
         if (validZipHead) {
+          guardSizeLimit(existingMeta.totalSize);
           chunkSize = existingMeta.chunkSize;
           total = existingMeta.totalSize;
           parts = cached.parts;
           loaded = cached.loaded;
+          sessionBaseLoaded = cached.loaded;
           chunkIndex = cached.parts.length;
           resumed = true;
-          opts?.onProgress?.(loaded, total, true);
+          reportProgress(loaded, total, true);
         } else {
           await clearCachedDownload(url);
         }
@@ -944,40 +1546,33 @@ export async function downloadFileChunked(
 
   // If nothing cached yet, probe first chunk (discovers exact total size and checks real ZIP magic bytes immediately)
   if (parts.length === 0) {
-    const firstRes = await fetchRange(0, chunkSize - 1);
-    const firstBuf = new Uint8Array(await firstRes.arrayBuffer());
-    if (firstBuf.byteLength === 0) {
-      throw new Error('Server returned an empty file (0 bytes).');
-    }
-    if (isZip && firstBuf.byteLength >= 4) {
-      const isPk =
-        firstBuf[0] === 0x50 && firstBuf[1] === 0x4b && firstBuf[2] === 0x03 && firstBuf[3] === 0x04;
-      if (!isPk) {
-        throw new Error('Downloaded data was not a valid ZIP archive. Please refresh and retry.');
-      }
+    if (total > 0) guardSizeLimit(total);
+    const first = await fetchRangeChunk(url, 0, chunkSize - 1, { signal: opts?.signal });
+    if (isZip && !hasValidZipLeadingMagic(first.buf)) {
+      throw new Error('Downloaded data was not a valid ZIP archive. Please refresh and retry.');
     }
 
-    const contentRange = firstRes.headers.get('content-range');
-    if (contentRange) {
-      const m = contentRange.match(/\/(\d+)$/);
-      if (m) total = Number.parseInt(m[1], 10);
-    }
-    if (!total && firstRes.status === 200) {
-      total = firstBuf.byteLength;
+    if (first.contentRange?.total) {
+      total = first.contentRange.total;
+    } else if (!total && first.res.status === 200) {
+      total = first.buf.byteLength;
     }
 
-    if (total > 350 * 1024 * 1024 && !resumed) {
+    if (total > DESKTOP_MAX_IN_MEMORY_BYTES && !mobile && !opts?.returnBlob && !resumed) {
       triggerBrowserDirectDownload(url, fileName);
-      opts?.onProgress?.(total, total, false);
+      opts?.onProgress?.(total, total, false, 0);
       return;
     }
+    guardSizeLimit(total);
 
-    const firstArrayBuf = firstBuf.slice().buffer;
+    const firstArrayBuf = first.buf.slice().buffer;
     parts.push(firstArrayBuf);
-    loaded = firstBuf.byteLength;
+    loaded = first.buf.byteLength;
     chunkIndex = 1;
-    // Skip IndexedDB checkpoint writes for compact files <= 24 MB to eliminate disk I/O overhead
-    const shouldPersistChunks = firstRes.status === 206 && total > 24 * 1024 * 1024 && total > loaded;
+
+    // Persist checkpoints for files larger than 16 MB on mobile or 24 MB on desktop
+    const persistThreshold = mobile ? 16 * 1024 * 1024 : 24 * 1024 * 1024;
+    const shouldPersistChunks = first.res.status === 206 && total > persistThreshold && total > loaded;
     if (shouldPersistChunks) {
       cacheEnabled = await saveChunkToCache(
         {
@@ -992,69 +1587,81 @@ export async function downloadFileChunked(
         0,
         firstArrayBuf
       );
-    } else if (total > 0 && total <= 24 * 1024 * 1024) {
+    } else if (total > 0 && total <= persistThreshold) {
       cacheEnabled = false;
     }
-    opts?.onProgress?.(loaded, total || loaded, false);
+    reportProgress(loaded, total || loaded, false);
 
     // If server ignored Range and returned the full body in 200, we're already done!
-    if (firstRes.status === 200) {
+    if (first.res.status === 200) {
       total = loaded;
     }
   }
 
-  // Fetch remaining byte ranges with 2x parallel range prefetch (stays well under 32 MB proxy cap per request)
-  if (total > loaded) {
-    while (loaded < total) {
+  // Fetch remaining byte ranges strictly aligned and verified.
+  // Also keeps fetching when the server returned wildcard `Content-Range: .../*` (total === 0).
+  const hasUnknownWildcardTotal =
+    total === 0 && loaded > 0 && loaded >= chunkSize && !resumed;
+  if (total > loaded || hasUnknownWildcardTotal) {
+    while (total === 0 || loaded < total) {
       if (opts?.signal?.aborted) {
         throw Object.assign(new Error('Download paused — progress saved.'), { name: 'AbortError' });
       }
       const batch: Array<{ start: number; end: number }> = [];
       let cursorOffset = loaded;
-      for (let k = 0; k < 2 && cursorOffset < total; k++) {
+      const activeConcurrency = total > 0 ? concurrency : 1;
+      for (let k = 0; k < activeConcurrency && (total === 0 || cursorOffset < total); k++) {
         const start = cursorOffset;
-        const end = Math.min(total - 1, start + chunkSize - 1);
+        const end = total > 0 ? Math.min(total - 1, start + chunkSize - 1) : start + chunkSize - 1;
         batch.push({ start, end });
         cursorOffset = end + 1;
       }
 
-      let responses: Response[];
-      try {
-        responses = await Promise.all(batch.map((c) => fetchRange(c.start, c.end)));
-      } catch (err) {
-        if (opts?.signal?.aborted) {
-          throw Object.assign(new Error('Download paused — progress saved.'), { name: 'AbortError' });
-        }
-        throw Object.assign(new Error('Network offline or unstable. Tap Resume ZIP to continue where it stopped.'), {
-          name: 'AbortError',
-        });
-      }
+      const settled = await Promise.allSettled(
+        batch.map((c) => fetchRangeChunk(url, c.start, c.end, { signal: opts?.signal }))
+      );
 
+      // Persist any contiguous succeeded chunks before surfacing a sibling failure
       let gotFull200 = false;
-      for (const res of responses) {
-        const contentRange = res.headers.get('content-range');
-        if (contentRange) {
-          const m = contentRange.match(/\/(\d+)$/);
-          const serverTotal = m ? Number.parseInt(m[1], 10) : total;
-          if (serverTotal !== total) {
+      let reachedEof = false;
+      let firstError: unknown = null;
+      for (let idx = 0; idx < settled.length; idx++) {
+        const outcome = settled[idx];
+        const reqRange = batch[idx];
+        if (outcome.status === 'rejected') {
+          const err = outcome.reason;
+          if (total === 0 && (err as { status?: number })?.status === 416) {
+            total = loaded;
+            reachedEof = true;
+            break;
+          }
+          firstError = err;
+          break;
+        }
+        const { res, buf, contentRange } = outcome.value;
+        if (res.status === 416) {
+          total = loaded;
+          reachedEof = true;
+          break;
+        }
+        if (contentRange?.total) {
+          if (total > 0 && contentRange.total !== total) {
             await clearCachedDownload(url);
             throw new Error('Archive updated on server. Please tap Download again.');
           }
+          total = contentRange.total;
         }
         if (res.status === 200) {
-          const fullBuf = new Uint8Array(await res.arrayBuffer());
-          parts = [fullBuf.slice().buffer];
-          loaded = fullBuf.byteLength;
+          parts = [buf.slice().buffer];
+          loaded = buf.byteLength;
           total = loaded;
-          opts?.onProgress?.(loaded, total, false);
+          reportProgress(loaded, total, false);
           gotFull200 = true;
           break;
         }
-        const buf = new Uint8Array(await res.arrayBuffer());
-        if (buf.byteLength === 0) {
-          throw Object.assign(new Error('Connection interrupted. Tap Resume ZIP to continue.'), {
-            name: 'AbortError',
-          });
+        if (contentRange && contentRange.start !== reqRange.start) {
+          await clearCachedDownload(url);
+          throw new Error('Download stream went out of sync. Cleared cache — please tap Download again.');
         }
         const chunkBuf = buf.slice().buffer;
         parts.push(chunkBuf);
@@ -1065,7 +1672,7 @@ export async function downloadFileChunked(
             {
               url,
               fileName,
-              totalSize: total,
+              totalSize: total || loaded,
               chunkSize,
               chunkCount: chunkIndex,
               completedBytes: loaded,
@@ -1075,28 +1682,110 @@ export async function downloadFileChunked(
             chunkBuf
           );
         }
-        opts?.onProgress?.(loaded, total, resumed);
+        reportProgress(loaded, total || loaded, resumed);
+        if (total === 0 && buf.byteLength < chunkSize) {
+          total = loaded;
+          reachedEof = true;
+          break;
+        }
       }
-      if (gotFull200) break;
+
+      if (firstError !== null) {
+        if (opts?.signal?.aborted || (firstError instanceof Error && firstError.name === 'AbortError')) {
+          throw Object.assign(new Error('Download paused — progress saved.'), { name: 'AbortError' });
+        }
+        if ((firstError as { noRetry?: boolean })?.noRetry) {
+          throw firstError;
+        }
+        // Surface a distinct NetworkRetryError so callers never confuse drops with user pause
+        const netErr = new Error(
+          firstError instanceof Error
+            ? firstError.message
+            : 'Network offline or unstable. Tap Resume ZIP to continue where it stopped.'
+        );
+        netErr.name = 'NetworkRetryError';
+        throw netErr;
+      }
+      if (gotFull200 || reachedEof) break;
     }
   }
 
-  if (total > 0 && loaded < total) {
+  if (total > 0 && loaded !== total) {
     throw new Error(`Incomplete download (${loaded}/${total} bytes). Tap Resume to continue.`);
   }
 
-  const mime = isZip
-    ? 'application/zip'
-    : fileName.toLowerCase().endsWith('.mp4')
-      ? 'video/mp4'
-      : 'application/octet-stream';
-  const blob = new Blob(parts, { type: mime });
+  if (isZip && !verifyZipBlobParts(parts)) {
+    await clearCachedDownload(url);
+    throw new Error('Downloaded ZIP failed end-of-archive integrity check. Please tap Download again.');
+  }
+
+  const blob = new Blob(parts, { type: guessMimeType(fileName) });
+  // Release chunk array references promptly to minimize peak RAM on mobile Safari
+  parts.length = 0;
   if (blob.size === 0) {
     throw new Error('Archive was empty (0 bytes).');
   }
-  triggerBrowserBlobDownload(blob, fileName);
-  // Clear cached chunks immediately after verified save handoff
+  // Clear cached chunks immediately after verified assembly
   void clearCachedDownload(url);
+
+  if (opts?.returnBlob) {
+    return blob;
+  }
+  triggerBrowserBlobDownload(blob, fileName);
+}
+
+export interface SequentialPartItem {
+  key: string;
+  url: string;
+  fileName: string;
+  expectedSize?: number;
+}
+
+export async function downloadZipPartsSequentially(
+  items: SequentialPartItem[],
+  callbacks: {
+    signal?: AbortSignal;
+    onItemStart?: (item: SequentialPartItem, index: number, totalCount: number) => void;
+    onItemProgress?: (item: SequentialPartItem, loaded: number, total: number, speedBps?: number) => void;
+    onItemSaved?: (item: SequentialPartItem, index: number) => void;
+    onItemError?: (item: SequentialPartItem, message: string) => void;
+  }
+): Promise<{ saved: number; failed: number; cancelled: boolean }> {
+  let saved = 0;
+  let failed = 0;
+  const mobile = isMobileDevice();
+  const spacingMs = mobile ? 900 : 350;
+
+  for (let i = 0; i < items.length; i++) {
+    if (callbacks.signal?.aborted) {
+      return { saved, failed, cancelled: true };
+    }
+    const item = items[i];
+    callbacks.onItemStart?.(item, i, items.length);
+    try {
+      await downloadFileChunked(item.url, item.fileName, {
+        expectedSize: item.expectedSize,
+        signal: callbacks.signal,
+        allowLargeInMemory: false,
+        onProgress: (loaded, total, _resumed, speedBps) => {
+          callbacks.onItemProgress?.(item, loaded, total, speedBps);
+        },
+      });
+      saved += 1;
+      callbacks.onItemSaved?.(item, i);
+    } catch (err) {
+      if (callbacks.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        return { saved, failed, cancelled: true };
+      }
+      failed += 1;
+      callbacks.onItemError?.(item, err instanceof Error ? err.message : 'Download failed');
+    }
+    if (i < items.length - 1 && !callbacks.signal?.aborted) {
+      await new Promise((r) => window.setTimeout(r, spacingMs));
+    }
+  }
+
+  return { saved, failed, cancelled: false };
 }
 
 export async function runDirectBrowserDownloads(
@@ -1189,6 +1878,7 @@ export async function runDirectBrowserDownloads(
   const fullProcessingActive = Boolean(options.mastering?.enabled === true);
 
   // Serialize browser download triggers gently without blocking the encoding workers
+  const spacingMs = isMobileDevice() ? 700 : 300;
   let downloadTriggerChain = Promise.resolve();
   const enqueueSave = (blob: Blob, fileName: string) => {
     downloadTriggerChain = downloadTriggerChain.then(
@@ -1197,7 +1887,7 @@ export async function runDirectBrowserDownloads(
           if (!callbacks.signal.aborted) {
             triggerBrowserBlobDownload(blob, fileName);
           }
-          window.setTimeout(resolve, 300);
+          window.setTimeout(resolve, spacingMs);
         })
     );
   };
@@ -1213,6 +1903,7 @@ export async function runDirectBrowserDownloads(
       const item = task.itemIndex >= 0 ? workingItems[task.itemIndex] : undefined;
       const downloadName = item ? buildDirectDownloadFilename(item, task) : task.label;
       const taskNeedsMaster = isClientMasteringActive(options.mastering, task.ext);
+      const effectiveMastering = resolveEffectiveClientMastering(options.mastering);
 
       status.currentLabel = taskNeedsMaster
         ? fullProcessingActive
@@ -1227,22 +1918,47 @@ export async function runDirectBrowserDownloads(
           status.bytesDownloaded += blob.size;
           enqueueSave(blob, downloadName);
         } else if (task.remoteUrl) {
-          const mediaRes = taskNeedsMaster
-            ? await fetchVerifiedNonHtmlResponse('/api/v1/media/master', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  url: task.remoteUrl,
-                  ext: task.ext,
-                  subtitlesText: task.subtitlesText,
-                  mastering: options.mastering,
-                  seedIndex: task.itemIndex,
-                }),
-                signal: callbacks.signal,
-              })
-            : await fetchVerifiedNonHtmlResponse(proxyMediaUrl(task.remoteUrl), { signal: callbacks.signal });
-          const blob = await mediaRes.blob();
-          await assertNonHtmlBlob(blob, downloadName);
+          const fetchAndValidate = async (targetUrl: string): Promise<Blob> => {
+            const mediaRes = taskNeedsMaster
+              ? await fetchVerifiedNonHtmlResponse('/api/v1/media/master', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    url: targetUrl,
+                    ext: task.ext,
+                    subtitlesText: task.subtitlesText,
+                    mastering: effectiveMastering,
+                    seedIndex: task.itemIndex,
+                  }),
+                  signal: callbacks.signal,
+                })
+              : await fetchVerifiedNonHtmlResponse(proxyMediaUrl(targetUrl), { signal: callbacks.signal });
+            const blob = await mediaRes.blob();
+            await assertValidMediaBlobHeader(blob, task.ext, downloadName);
+            return blob;
+          };
+
+          let activeUrl = task.remoteUrl;
+          let blob: Blob;
+          try {
+            blob = await fetchAndValidate(activeUrl);
+          } catch (firstErr) {
+            if (callbacks.signal.aborted || (firstErr instanceof Error && firstErr.name === 'AbortError')) {
+              throw firstErr;
+            }
+            if (item && isExpiredClientMediaError(firstErr)) {
+              const freshUrl = await resolveFreshDirectUrl(item, options, callbacks.signal);
+              if (freshUrl && freshUrl !== activeUrl) {
+                activeUrl = freshUrl;
+                task.remoteUrl = freshUrl;
+                blob = await fetchAndValidate(freshUrl);
+              } else {
+                throw firstErr;
+              }
+            } else {
+              throw firstErr;
+            }
+          }
           status.bytesDownloaded += blob.size;
           const elapsed = Math.max(0.2, (Date.now() - startedAt) / 1000);
           status.speedBps = Math.round(status.bytesDownloaded / elapsed);

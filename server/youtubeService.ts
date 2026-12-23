@@ -559,38 +559,52 @@ export async function resolveYouTubeMediaUrls(
   const cookieState = getCookieStatus().youtube;
 
   // Tier 1: Direct yt-dlp + FFmpeg stream resolution
-  // First verify with yt-dlp on the first item (or whenever cookies are connected / home IP)
+  // Probe a single item to verify yt-dlp isn't blocked by cloud IP bot-check, then assign
+  // native streaming routes to the batch without wasting N sequential extractions.
   let botCheckHit = false;
+  let ytdlpReady = false;
   let completed = 0;
 
-  for (const it of items) {
-    if (options.signal?.aborted) {
-      const err = new Error('Job cancelled');
-      err.name = 'AbortError';
-      throw err;
-    }
-    try {
-      // Quick probe using yt-dlp to ensure stream isn't blocked by cloud IP bot-check
-      await runYtdlpJson<Record<string, any>>(
-        it.url,
-        ['--extractor-args', 'youtube:player_client=ios,android,web'],
-        { platform: 'youtube', signal: options.signal, timeoutMs: 25_000 }
-      );
-      // Route through our native yt-dlp + ffmpeg copy-mux streaming endpoint for true 4K/1080p/MP3
-      const streamPath = `/api/v1/ytdlp/stream?url=${encodeURIComponent(it.url)}&platform=youtube&quality=${encodeURIComponent(quality)}&format=${encodeURIComponent(format)}`;
-      resolved.set(it.id, streamPath);
-      resolved.set(it.shortcode, streamPath);
-    } catch (err) {
-      if (options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/sign in to confirm|not a bot|cookies/i.test(msg)) {
-        botCheckHit = true;
-        break;
+  if (items.length > 0) {
+    const buildStreamPath = (url: string) =>
+      `/api/v1/ytdlp/stream?url=${encodeURIComponent(url)}&platform=youtube&quality=${encodeURIComponent(quality)}&format=${encodeURIComponent(format)}`;
+
+    const maxProbes = cookieState.connected ? 1 : Math.min(2, items.length);
+    for (let i = 0; i < maxProbes; i++) {
+      const probeItem = items[i];
+      if (options.signal?.aborted) {
+        const err = new Error('Job cancelled');
+        err.name = 'AbortError';
+        throw err;
       }
-      console.warn('[YouTube direct resolve]', msg);
+      try {
+        await runYtdlpJson<Record<string, any>>(
+          probeItem.url,
+          ['--extractor-args', 'youtube:player_client=ios,android,web'],
+          { platform: 'youtube', signal: options.signal, timeoutMs: 20_000 }
+        );
+        ytdlpReady = true;
+        break;
+      } catch (err) {
+        if (options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/sign in to confirm|not a bot|cookies/i.test(msg)) {
+          botCheckHit = true;
+          break;
+        }
+        console.warn('[YouTube direct resolve probe]', msg);
+      }
     }
-    completed += 1;
-    onProgress?.(completed, items.length);
+
+    if (ytdlpReady) {
+      for (const it of items) {
+        const streamPath = buildStreamPath(it.url);
+        resolved.set(it.id, streamPath);
+        resolved.set(it.shortcode, streamPath);
+        completed += 1;
+      }
+      onProgress?.(completed, items.length);
+    }
   }
 
   const missingAll = items.filter((it) => !resolved.has(it.id) && !resolved.has(it.shortcode));

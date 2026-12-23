@@ -7,14 +7,14 @@ import { pipeline } from 'node:stream/promises';
 import { ZipArchive } from 'archiver';
 import { apifyPool, type RunStartInfo } from './apifyPool';
 import { isAllowedInstagramMediaUrl, resolveInstagramItemsMedia } from './instagramService';
-import { isMasteringRequired, masterMediaFile } from './mediaMaster';
-import { buildMasterCacheKey, getCachedMasterFile, storeMasterCacheFile } from './masterCache';
+import { isMasteringRequired, masterMediaFile, ORIGINAL_MUTE_DEFAULTS } from './mediaMaster';
+import { buildMasterCacheKey, getCachedMasterFile, linkOrCopyFile, storeMasterCacheFile } from './masterCache';
 import {
   getDownloadedKeySetFromCloud,
   isSupabaseConfigured,
   recordDownloadedItemsInCloud,
 } from './supabaseSync';
-import { resolveTikTokNoWatermarkUrls } from './tiktokService';
+import { resolveTikTokItemFresh, resolveTikTokNoWatermarkUrls } from './tiktokService';
 import { resolveYouTubeMediaUrls } from './youtubeService';
 import { downloadWithYtdlpToFile } from './ytdlpEngine';
 import { buildArchiveRelativePath, sanitizePathSegment } from '../src/lib/templates';
@@ -95,7 +95,78 @@ function ensureStageDir(jobId: string): string {
   return dir;
 }
 
+const MAX_CONCURRENT_ZIP_JOBS = 2;
+const MIN_FREE_DISK_BYTES = 250 * 1024 * 1024; // 250 MB safety floor
+const STAGE_CLEANUP_GRACE_MS = 5 * 60 * 1000; // keep staged files 5m after ZIP ready to prevent 404 race
+
+let activeZipJobs = 0;
+const queuedZipEntries: Array<{ entry: InternalDownloadControl; manifest: PersistedJobManifest; isResume: boolean }> = [];
+const manifestSaveTimers = new Map<string, NodeJS.Timeout>();
+const pendingManifestSnapshots = new Map<string, PersistedJobManifest>();
+const pendingStageCleanupTimers = new Map<string, NodeJS.Timeout>();
+
+function checkFreeDiskBytes(targetDir: string): number | null {
+  try {
+    if (typeof fs.statfsSync !== 'function') return null;
+    const stats = fs.statfsSync(targetDir);
+    return Number(stats.bavail) * Number(stats.bsize);
+  } catch {
+    return null;
+  }
+}
+
+function enqueueOrRunZipJob(
+  entry: InternalDownloadControl,
+  manifest: PersistedJobManifest,
+  isResume: boolean
+): void {
+  if (activeZipJobs < MAX_CONCURRENT_ZIP_JOBS) {
+    activeZipJobs += 1;
+    void processZipJob(entry, manifest, isResume).finally(() => {
+      activeZipJobs = Math.max(0, activeZipJobs - 1);
+      while (activeZipJobs < MAX_CONCURRENT_ZIP_JOBS && queuedZipEntries.length > 0) {
+        const next = queuedZipEntries.shift()!;
+        if (next.entry.explicitCancel || next.entry.controller.signal.aborted) {
+          next.entry.running = false;
+          continue;
+        }
+        activeZipJobs += 1;
+        void processZipJob(next.entry, next.manifest, next.isResume).finally(() => {
+          activeZipJobs = Math.max(0, activeZipJobs - 1);
+          drainQueuedZipJobs();
+        });
+      }
+    });
+    return;
+  }
+  entry.job.status = 'queued';
+  entry.job.currentLabel = `Queued — waiting for active export slot (${queuedZipEntries.length + 1} ahead)…`;
+  emitJobUpdate(entry);
+  queuedZipEntries.push({ entry, manifest, isResume });
+}
+
+function drainQueuedZipJobs(): void {
+  while (activeZipJobs < MAX_CONCURRENT_ZIP_JOBS && queuedZipEntries.length > 0) {
+    const next = queuedZipEntries.shift()!;
+    if (next.entry.explicitCancel || next.entry.controller.signal.aborted) {
+      next.entry.running = false;
+      continue;
+    }
+    activeZipJobs += 1;
+    void processZipJob(next.entry, next.manifest, next.isResume).finally(() => {
+      activeZipJobs = Math.max(0, activeZipJobs - 1);
+      drainQueuedZipJobs();
+    });
+  }
+}
+
 function saveManifestSync(manifest: PersistedJobManifest): void {
+  const existingTimer = manifestSaveTimers.get(manifest.jobId);
+  if (existingTimer) {
+    clearTimeout(existingTimer);
+    manifestSaveTimers.delete(manifest.jobId);
+  }
+  pendingManifestSnapshots.delete(manifest.jobId);
   try {
     ensureStageDir(manifest.jobId);
     const target = getJobManifestPath(manifest.jobId);
@@ -105,6 +176,57 @@ function saveManifestSync(manifest: PersistedJobManifest): void {
   } catch {
     // ignore disk persistence errors
   }
+}
+
+function scheduleManifestSave(manifest: PersistedJobManifest): void {
+  pendingManifestSnapshots.set(manifest.jobId, manifest);
+  if (manifestSaveTimers.has(manifest.jobId)) return;
+  const timer = setTimeout(() => {
+    manifestSaveTimers.delete(manifest.jobId);
+    const snap = pendingManifestSnapshots.get(manifest.jobId);
+    pendingManifestSnapshots.delete(manifest.jobId);
+    if (!snap) return;
+    void (async () => {
+      try {
+        ensureStageDir(snap.jobId);
+        const target = getJobManifestPath(snap.jobId);
+        const tmp = `${target}.${process.pid}.tmp`;
+        await fs.promises.writeFile(tmp, JSON.stringify(snap), 'utf8');
+        await fs.promises.rename(tmp, target);
+      } catch {
+        // ignore background manifest write errors
+      }
+    })();
+  }, 300);
+  timer.unref?.();
+  manifestSaveTimers.set(manifest.jobId, timer);
+}
+
+function scheduleStageDirCleanup(jobId: string): void {
+  const prev = pendingStageCleanupTimers.get(jobId);
+  if (prev) clearTimeout(prev);
+  const timer = setTimeout(() => {
+    pendingStageCleanupTimers.delete(jobId);
+    const active = jobRegistry.get(jobId);
+    if (active?.running) return;
+    removeJobStageDir(jobId);
+  }, STAGE_CLEANUP_GRACE_MS);
+  timer.unref?.();
+  pendingStageCleanupTimers.set(jobId, timer);
+}
+
+function isInstagramVideoCandidate(item: InstagramMediaItem): boolean {
+  if (item.platform && item.platform !== 'instagram') return false;
+  if (item.slides.length > 0 || item.videoUrl) return false;
+  const url = item.url || '';
+  if (!/(?:instagram\.com|instagr\.am)\/(?:[A-Za-z0-9._]+\/)?(?:p|reel|reels|tv)\//i.test(url)) {
+    return false;
+  }
+  // Skip obvious photo-only posts so we never waste API calls re-scraping static images
+  if (item.type === 'photo' && item.displayUrl && !item.isReel && !/\/(?:reel|reels|tv)\//i.test(url)) {
+    return false;
+  }
+  return item.type === 'video' || Boolean(item.isReel) || /\/(?:reel|reels|tv)\//i.test(url) || !item.displayUrl;
 }
 
 function readManifest(jobId: string): PersistedJobManifest | null {
@@ -133,6 +255,17 @@ function readManifest(jobId: string): PersistedJobManifest | null {
 
 function removeJobStageDir(jobId: string): void {
   if (!isSafeJobId(jobId)) return;
+  const pendingTimer = pendingStageCleanupTimers.get(jobId);
+  if (pendingTimer) {
+    clearTimeout(pendingTimer);
+    pendingStageCleanupTimers.delete(jobId);
+  }
+  const mTimer = manifestSaveTimers.get(jobId);
+  if (mTimer) {
+    clearTimeout(mTimer);
+    manifestSaveTimers.delete(jobId);
+  }
+  pendingManifestSnapshots.delete(jobId);
   try {
     const dir = getJobStageDir(jobId);
     if (fs.existsSync(dir)) {
@@ -642,6 +775,250 @@ function buildFileTasks(items: InstagramMediaItem[], options: DownloadOptions): 
   return tasks;
 }
 
+function isProbablyTextErrorPayload(head: Buffer): boolean {
+  const sample = head
+    .subarray(0, Math.min(head.length, 160))
+    .toString('utf8')
+    .trimStart()
+    .toLowerCase();
+  return (
+    sample.startsWith('<!doctype html') ||
+    sample.startsWith('<html') ||
+    sample.startsWith('<?xml') ||
+    sample.startsWith('<error') ||
+    sample.startsWith('{"error"') ||
+    sample.startsWith('{"message"') ||
+    sample.startsWith('access denied') ||
+    sample.startsWith('forbidden')
+  );
+}
+
+/**
+ * Walks top-level ISO BMFF boxes to confirm an MP4/M4A/MOV actually contains a `moov` atom,
+ * catching truncated downloads even when upstream CDNs omit `Content-Length`.
+ */
+export async function hasMp4MoovAtom(filePath: string, fileSize: number): Promise<boolean> {
+  let fh: fs.promises.FileHandle | null = null;
+  try {
+    fh = await fs.promises.open(filePath, 'r');
+    const hdr = Buffer.alloc(16);
+    let offset = 0;
+    let boxesScanned = 0;
+    const maxBoxes = 512;
+    while (offset + 8 <= fileSize && boxesScanned < maxBoxes) {
+      const toRead = Math.min(16, fileSize - offset);
+      const { bytesRead } = await fh.read(hdr, 0, toRead, offset);
+      if (bytesRead < 8) break;
+      let boxSize = hdr.readUInt32BE(0);
+      const boxType = hdr.subarray(4, 8).toString('ascii');
+      if (boxType === 'moov') return true;
+      if (boxSize === 1) {
+        if (bytesRead < 16) break;
+        const big = hdr.readBigUInt64BE(8);
+        if (big < 16n || big > BigInt(fileSize)) break;
+        boxSize = Number(big);
+      } else if (boxSize === 0) {
+        // Extends to EOF; no subsequent box can exist
+        break;
+      } else if (boxSize < 8) {
+        break;
+      }
+      offset += boxSize;
+      boxesScanned += 1;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    await fh?.close().catch(() => {});
+  }
+}
+
+/**
+ * Validates that a downloaded media file is actually valid binary media matching its extension
+ * rather than an empty file, HTML splash page, or JSON/XML CDN error body.
+ */
+export async function validateStagedMediaFile(
+  filePath: string,
+  ext: string
+): Promise<{ valid: boolean; size: number; reason?: string }> {
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.stat(filePath);
+  } catch {
+    return { valid: false, size: 0, reason: 'Downloaded file missing on disk' };
+  }
+  if (stat.size <= 0) {
+    return { valid: false, size: 0, reason: 'Downloaded file was empty (0 bytes)' };
+  }
+
+  const cleanExt = ext.replace(/^\.+/, '').toLowerCase();
+  const isTextExt = ['json', 'csv', 'srt', 'txt', 'vtt'].includes(cleanExt);
+  if (isTextExt) {
+    return { valid: true, size: stat.size };
+  }
+
+  const headLen = Math.min(64, stat.size);
+  const head = Buffer.alloc(headLen);
+  const fh = await fs.promises.open(filePath, 'r');
+  try {
+    await fh.read(head, 0, headLen, 0);
+  } finally {
+    await fh.close();
+  }
+
+  if (stat.size < 65536 && isProbablyTextErrorPayload(head)) {
+    return { valid: false, size: stat.size, reason: 'Upstream returned error page instead of media' };
+  }
+
+  if (cleanExt === 'mp4' || cleanExt === 'm4a' || cleanExt === 'mov') {
+    if (stat.size < 256) {
+      return { valid: false, size: stat.size, reason: 'Video/audio file truncated (< 256 bytes)' };
+    }
+    const asciiHead = head.subarray(0, Math.min(32, headLen)).toString('ascii');
+    const hasContainerBox =
+      asciiHead.includes('ftyp') ||
+      asciiHead.includes('moov') ||
+      asciiHead.includes('mdat') ||
+      asciiHead.includes('wide') ||
+      asciiHead.includes('free');
+    if (!hasContainerBox) {
+      return { valid: false, size: stat.size, reason: 'Invalid MP4/M4A container header' };
+    }
+    const hasMoov = await hasMp4MoovAtom(filePath, stat.size);
+    if (!hasMoov) {
+      return { valid: false, size: stat.size, reason: 'Truncated MP4/M4A (missing moov metadata atom)' };
+    }
+  } else if (cleanExt === 'webm') {
+    const isEbml = headLen >= 4 && head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3;
+    if (!isEbml) {
+      return { valid: false, size: stat.size, reason: 'Invalid WebM/EBML header' };
+    }
+  } else if (cleanExt === 'jpg' || cleanExt === 'jpeg') {
+    const isJpeg = headLen >= 2 && head[0] === 0xff && head[1] === 0xd8;
+    const isWebp =
+      headLen >= 12 &&
+      head.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      head.subarray(8, 12).toString('ascii') === 'WEBP';
+    const isPng =
+      headLen >= 4 && head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47;
+    if (!isJpeg && !isWebp && !isPng) {
+      return { valid: false, size: stat.size, reason: 'Invalid image header' };
+    }
+  } else if (cleanExt === 'png') {
+    const isPng =
+      headLen >= 4 && head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47;
+    const isJpeg = headLen >= 2 && head[0] === 0xff && head[1] === 0xd8;
+    if (!isPng && !isJpeg) {
+      return { valid: false, size: stat.size, reason: 'Invalid PNG header' };
+    }
+  } else if (cleanExt === 'mp3') {
+    const isId3 = headLen >= 3 && head.subarray(0, 3).toString('ascii') === 'ID3';
+    const isMpegSync = headLen >= 2 && head[0] === 0xff && (head[1] & 0xe0) === 0xe0;
+    const isFtyp = headLen >= 12 && head.subarray(4, 8).toString('ascii') === 'ftyp';
+    if (!isId3 && !isMpegSync && !isFtyp) {
+      return { valid: false, size: stat.size, reason: 'Invalid MP3 audio header' };
+    }
+  }
+
+  return { valid: true, size: stat.size };
+}
+
+function isExpiredOrBadMediaError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  const status = (err as { status?: number })?.status;
+  return (
+    status === 403 ||
+    status === 404 ||
+    status === 410 ||
+    msg.includes('http 403') ||
+    msg.includes('http 404') ||
+    msg.includes('http 410') ||
+    msg.includes('returned html') ||
+    msg.includes('error page instead of media') ||
+    msg.includes('invalid mp4') ||
+    msg.includes('invalid webm') ||
+    msg.includes('invalid image') ||
+    msg.includes('invalid mp3') ||
+    msg.includes('truncated') ||
+    msg.includes('expired')
+  );
+}
+
+async function reResolveFreshTaskUrl(
+  item: InstagramMediaItem,
+  task: MediaDownloadTask,
+  options: DownloadOptions,
+  signal: AbortSignal,
+  onRunStart: (info: RunStartInfo) => void
+): Promise<string | null> {
+  if (!item || signal.aborted) return null;
+  if (task.remoteUrl.startsWith('/api/v1/ytdlp/stream?')) {
+    return task.remoteUrl;
+  }
+
+  try {
+    if (item.platform === 'youtube') {
+      const map = await resolveYouTubeMediaUrls(
+        [{ ...item, downloadUrl: undefined, videoUrl: undefined }],
+        options.ytQuality || '1080p',
+        options.ytFormat || 'mp4',
+        undefined,
+        { signal, onRunStart }
+      );
+      return map.get(item.id) || map.get(item.shortcode) || null;
+    }
+
+    if (item.platform === 'tiktok') {
+      const fresh = await resolveTikTokItemFresh(item, signal);
+      if (fresh) {
+        if (task.ext === 'mp3') {
+          return fresh.audioUrl || null;
+        }
+        if (item.slides.length > 0 && fresh.slides && fresh.slides.length > 0) {
+          const slideMatch = /_s(\d+)/i.exec(task.archivePath);
+          const slideIdx = slideMatch ? Math.max(0, Number.parseInt(slideMatch[1], 10) - 1) : 0;
+          return fresh.slides[slideIdx] || fresh.slides[0] || fresh.displayUrl || null;
+        }
+        if (task.ext === 'jpg' || task.ext === 'jpeg' || task.ext === 'png') {
+          return fresh.displayUrl || fresh.slides?.[0] || null;
+        }
+        if (fresh.videoUrl) {
+          return fresh.videoUrl;
+        }
+      }
+      if (task.ext === 'mp3' || item.slides.length > 0) return null;
+      const map = await resolveTikTokNoWatermarkUrls(
+        [{ ...item, downloadUrl: undefined, videoUrl: undefined }],
+        undefined,
+        { signal, onRunStart }
+      );
+      return map.get(item.id) || map.get(item.shortcode) || null;
+    }
+
+    if (
+      (item.platform === 'instagram' || !item.platform) &&
+      /(?:instagram\.com|instagr\.am)\/(?:[A-Za-z0-9._]+\/)?(?:p|reel|reels|tv)\//i.test(item.url)
+    ) {
+      const map = await resolveInstagramItemsMedia(
+        [{ ...item, videoUrl: undefined }],
+        undefined,
+        { signal, onRunStart }
+      );
+      const fresh = map.get(item.id);
+      if (!fresh) return null;
+      if (task.ext === 'mp4') {
+        const slideMatch = fresh.slides?.find((s) => s.isVideo && s.videoUrl);
+        return fresh.videoUrl || slideMatch?.videoUrl || null;
+      }
+      return fresh.displayUrl || fresh.slides?.[0]?.displayUrl || null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 async function streamMediaToFile(
   rawUrl: string,
   destPath: string,
@@ -654,35 +1031,83 @@ async function streamMediaToFile(
     const platform = (q.get('platform') || 'youtube') as 'youtube' | 'tiktok' | 'instagram';
     const quality = (q.get('quality') || '1080p') as any;
     const format = (q.get('format') || 'mp4') as any;
+    let reportedBytes = 0;
     const outFile = await downloadWithYtdlpToFile(targetUrl, destPath, {
       platform,
       quality,
       format,
       signal,
+      onProgress: (info) => {
+        if (info.downloadedBytes > reportedBytes) {
+          const delta = info.downloadedBytes - reportedBytes;
+          reportedBytes = info.downloadedBytes;
+          onChunk(delta);
+        }
+      },
     });
     if (outFile !== destPath && fs.existsSync(outFile)) {
       await fs.promises.rename(outFile, destPath);
     }
     const stat = await fs.promises.stat(destPath);
-    onChunk(stat.size);
+    if (stat.size > reportedBytes) {
+      onChunk(stat.size - reportedBytes);
+    }
     return;
   }
 
   const parsed = isAllowedInstagramMediaUrl(rawUrl);
-  let lastError: Error | null = null;
+  let lastError: (Error & { status?: number }) | null = null;
+  const maxAttempts = 4;
 
-  for (let attempt = 0; attempt < 3; attempt++) {
+  // Start fresh if a leftover file exists from an unrelated attempt
+  if (fs.existsSync(destPath)) {
+    try {
+      fs.unlinkSync(destPath);
+    } catch {
+      // ignore
+    }
+  }
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (signal.aborted) {
       const err = new Error('Download cancelled');
       err.name = 'AbortError';
       throw err;
     }
+
+    const attemptCtrl = new AbortController();
+    const onParentAbort = () => attemptCtrl.abort(signal.reason);
+    signal.addEventListener('abort', onParentAbort, { once: true });
+
+    let connectTimer: NodeJS.Timeout | null = setTimeout(() => {
+      attemptCtrl.abort(new Error('CDN connection timed out'));
+    }, 45_000);
+    let stallTimer: NodeJS.Timeout | null = null;
+    const resetStallTimer = () => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        attemptCtrl.abort(new Error('CDN stream stalled (no data for 30s)'));
+      }, 30_000);
+    };
+
+    let existingSize = 0;
+    try {
+      if (attempt > 0 && fs.existsSync(destPath)) {
+        existingSize = fs.statSync(destPath).size;
+      }
+    } catch {
+      existingSize = 0;
+    }
+
     try {
       const headers: Record<string, string> = {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
         Accept: '*/*',
       };
+      if (existingSize > 0) {
+        headers.Range = `bytes=${existingSize}-`;
+      }
       if (
         /(?:tiktokcdn|tiktokcdn-us|tiktokcdn-eu|tiktokv|tiktok|byteoversea|ibytedtos|ibyteimg|muscdn|musical\.ly)/i.test(
           parsed.hostname
@@ -691,37 +1116,129 @@ async function streamMediaToFile(
         headers.Referer = 'https://www.tiktok.com/';
       }
 
-      const res = await fetch(parsed.toString(), { headers, signal });
+      const res = await fetch(parsed.toString(), { headers, signal: attemptCtrl.signal });
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+
+      // If Range offset already hit EOF (416), treat existing file as finished
+      if (res.status === 416 && existingSize > 0) {
+        const cr = res.headers.get('content-range') || '';
+        const match = /^bytes\s+\*\/(\d+)$/i.exec(cr.trim());
+        if (match && Number.parseInt(match[1], 10) === existingSize) {
+          return;
+        }
+        // Misaligned partial file — clear and retry from byte 0
+        try {
+          fs.unlinkSync(destPath);
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+
       if (!res.ok || !res.body) {
-        throw new Error(`CDN HTTP ${res.status}`);
+        const httpErr = new Error(`CDN HTTP ${res.status}`) as Error & { status?: number };
+        httpErr.status = res.status;
+        // Fast-fail on expired/missing links so caller can trigger fresh URL re-resolution immediately
+        if (res.status === 403 || res.status === 404 || res.status === 410) {
+          throw httpErr;
+        }
+        throw httpErr;
       }
       const cType = (res.headers.get('content-type') || '').toLowerCase();
       if (cType.includes('text/html') || cType.includes('application/xhtml')) {
-        throw new Error('Source URL returned HTML instead of media');
+        const htmlErr = new Error('Source URL returned HTML instead of media') as Error & { status?: number };
+        htmlErr.status = 502;
+        throw htmlErr;
       }
 
+      const contentRangeHeader = res.headers.get('content-range') || '';
+      const rangeMatch = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(contentRangeHeader.trim());
+      const canAppend =
+        existingSize > 0 &&
+        res.status === 206 &&
+        Boolean(rangeMatch && Number.parseInt(rangeMatch[1], 10) === existingSize);
+
+      if (!canAppend && existingSize > 0) {
+        // Server ignored Range or offset didn't match — restart from byte 0
+        existingSize = 0;
+      }
+
+      const contentEncoding = (res.headers.get('content-encoding') || '').toLowerCase();
+      const isCompressed =
+        contentEncoding.includes('gzip') ||
+        contentEncoding.includes('br') ||
+        contentEncoding.includes('deflate');
+      const expectedContentLength = Number.parseInt(res.headers.get('content-length') || '', 10);
       let attemptBytes = 0;
+      resetStallTimer();
       const meter = new Transform({
         transform(chunk: Buffer, _encoding, callback) {
           attemptBytes += chunk.length;
+          resetStallTimer();
           onChunk(chunk.length);
           callback(null, chunk);
         },
       });
 
-      const writeStream = fs.createWriteStream(destPath);
-      await pipeline(Readable.fromWeb(res.body as never), meter, writeStream, { signal });
+      const writeStream = fs.createWriteStream(destPath, { flags: canAppend ? 'a' : 'w' });
+      await pipeline(Readable.fromWeb(res.body as never), meter, writeStream, { signal: attemptCtrl.signal });
+
+      if (
+        !isCompressed &&
+        Number.isFinite(expectedContentLength) &&
+        expectedContentLength > 0 &&
+        attemptBytes < expectedContentLength
+      ) {
+        throw new Error(`Stream truncated (${attemptBytes}/${expectedContentLength} bytes)`);
+      }
       return;
     } catch (err) {
-      if (signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
-        if (fs.existsSync(destPath)) fs.unlink(destPath, () => {});
-        throw err;
+      if (signal.aborted) {
+        if (fs.existsSync(destPath)) {
+          try {
+            fs.unlinkSync(destPath);
+          } catch {
+            // ignore
+          }
+        }
+        const abortErr = new Error('Download cancelled');
+        abortErr.name = 'AbortError';
+        throw abortErr;
       }
-      if (fs.existsSync(destPath)) fs.unlink(destPath, () => {});
-      lastError = err instanceof Error ? err : new Error(String(err));
-      if (attempt < 2) {
-        await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+      const wrapped =
+        (attemptCtrl.signal.aborted && attemptCtrl.signal.reason instanceof Error
+          ? attemptCtrl.signal.reason
+          : err instanceof Error
+            ? err
+            : new Error(String(err))) as Error & { status?: number };
+      lastError = wrapped;
+      if (wrapped.status === 403 || wrapped.status === 404 || wrapped.status === 410) {
+        if (fs.existsSync(destPath)) {
+          try {
+            fs.unlinkSync(destPath);
+          } catch {
+            // ignore
+          }
+        }
+        throw wrapped;
       }
+      if (attempt < maxAttempts - 1) {
+        const backoff = Math.round(500 * Math.pow(2, attempt) + Math.random() * 250);
+        await new Promise((r) => setTimeout(r, backoff));
+      } else if (fs.existsSync(destPath)) {
+        try {
+          fs.unlinkSync(destPath);
+        } catch {
+          // ignore
+        }
+      }
+    } finally {
+      if (connectTimer) clearTimeout(connectTimer);
+      if (stallTimer) clearTimeout(stallTimer);
+      signal.removeEventListener('abort', onParentAbort);
     }
   }
 
@@ -840,17 +1357,17 @@ export async function startDownloadJob(
     return readySkipped;
   }
 
+  const freeBytes = checkFreeDiskBytes(JOBS_DIR);
+  if (freeBytes !== null && freeBytes < MIN_FREE_DISK_BYTES) {
+    const mb = Math.max(0, Math.round(freeBytes / (1024 * 1024)));
+    throw new Error(`Low temporary disk space (${mb} MB free). Delete old exports from the Queue and retry.`);
+  }
+
   const hasYouTube = items.some((i) => i.platform === 'youtube') || options.platform === 'youtube';
   const hasTikTokMissing =
     !options.tiktokAudioOnly &&
     items.some((i) => i.platform === 'tiktok' && i.slides.length === 0 && !i.downloadUrl && !i.videoUrl);
-  const hasInstagramMissing = items.some(
-    (i) =>
-      (i.platform === 'instagram' || !i.platform) &&
-      i.slides.length === 0 &&
-      !i.videoUrl &&
-      /(?:instagram\.com|instagr\.am)\/(?:[A-Za-z0-9._]+\/)?(?:p|reel|reels|tv)\//i.test(i.url)
-  );
+  const hasInstagramMissing = items.some(isInstagramVideoCandidate);
 
   const status: DownloadJobStatus = {
     jobId,
@@ -905,7 +1422,7 @@ export async function startDownloadJob(
   jobRegistry.set(jobId, entry);
   schedulePersistJobs(true);
 
-  void processZipJob(entry, manifest, false);
+  enqueueOrRunZipJob(entry, manifest, false);
 
   return status;
 }
@@ -952,7 +1469,7 @@ export function resumeDownloadJob(jobId: string): DownloadJobStatus | null {
   emitJobUpdate(entry);
   schedulePersistJobs(true);
 
-  void processZipJob(entry, manifest, true);
+  enqueueOrRunZipJob(entry, manifest, true);
   return entry.job;
 }
 
@@ -975,6 +1492,7 @@ async function processZipJob(
   const startedAt = Date.now();
   const baseBytesAtStart = manifest.bytesDownloaded || 0;
   let sessionBytes = 0;
+  let cacheHitBytes = 0;
   const onRunStart = (info: RunStartInfo) => runs.push(info);
   let lastEmitAt = 0;
   const throttledEmit = (force = false) => {
@@ -1000,15 +1518,7 @@ async function processZipJob(
       workingItems.some(
         (i) => i.platform === 'tiktok' && i.slides.length === 0 && !i.downloadUrl && !i.videoUrl
       );
-    const hasInstagramMissing =
-      !manifest.resolvedDone &&
-      workingItems.some(
-        (i) =>
-          (i.platform === 'instagram' || !i.platform) &&
-          i.slides.length === 0 &&
-          !i.videoUrl &&
-          /(?:instagram\.com|instagr\.am)\/(?:[A-Za-z0-9._]+\/)?(?:p|reel|reels|tv)\//i.test(i.url)
-      );
+    const hasInstagramMissing = !manifest.resolvedDone && workingItems.some(isInstagramVideoCandidate);
 
     const progressBase = hasYouTube || hasTikTokMissing || hasInstagramMissing ? 35 : 0;
     const resolutionFailures: FailedFileEntry[] = [];
@@ -1080,13 +1590,7 @@ async function processZipJob(
     }
 
     if (hasInstagramMissing && !controller.signal.aborted) {
-      const igTargets = workingItems.filter(
-        (i) =>
-          (i.platform === 'instagram' || !i.platform) &&
-          i.slides.length === 0 &&
-          !i.videoUrl &&
-          /(?:instagram\.com|instagr\.am)\/(?:[A-Za-z0-9._]+\/)?(?:p|reel|reels|tv)\//i.test(i.url)
-      );
+      const igTargets = workingItems.filter(isInstagramVideoCandidate);
       if (igTargets.length > 0) {
         const resolvedIgMap = await resolveInstagramItemsMedia(
           igTargets,
@@ -1186,8 +1690,16 @@ async function processZipJob(
     throttledEmit(true);
 
     ensureStageDir(job.jobId);
-    const masteringActive = isMasteringRequired(options.mastering);
-    const fullProcessingActive = Boolean(options.mastering?.enabled === true);
+    // Audio is ALWAYS dropped by default on video files unless the user explicitly allowed audio
+    const effectiveMastering = options.mastering
+      ? {
+          ...ORIGINAL_MUTE_DEFAULTS,
+          ...options.mastering,
+          audioMode: options.mastering.audioMode ?? 'mute',
+        }
+      : { ...ORIGINAL_MUTE_DEFAULTS, enabled: false, profile: 'passthrough' as const, audioMode: 'mute' as const };
+    const masteringActive = isMasteringRequired(effectiveMastering);
+    const fullProcessingActive = Boolean(effectiveMastering.enabled === true);
     const concurrency = fullProcessingActive ? Math.max(2, Math.min(4, os.cpus().length)) : 5;
     let cursor = 0;
 
@@ -1201,7 +1713,7 @@ async function processZipJob(
           safeExt
         );
         const shouldRunMasterForTask = Boolean(
-          masteringActive && options.mastering && (fullProcessingActive || !isImageOrAudioExt)
+          masteringActive && (fullProcessingActive || !isImageOrAudioExt)
         );
         const stagePath = getTaskStagePath(job.jobId, myIndex, safeExt);
         const partPath = `${stagePath}.part`;
@@ -1213,7 +1725,7 @@ async function processZipJob(
             url: task.remoteUrl,
             ext: safeExt,
             mastering: shouldRunMasterForTask
-              ? options.mastering
+              ? effectiveMastering
               : { enabled: false, profile: 'passthrough', audioMode: 'original', maxResolutionHeight: null },
             subtitlesText: task.subtitlesText,
           });
@@ -1224,24 +1736,87 @@ async function processZipJob(
           if (cached) {
             job.currentLabel = `Cache hit · ${task.label}`;
             throttledEmit();
-            await fs.promises.copyFile(cached.filePath, stagePath);
+            await linkOrCopyFile(cached.filePath, stagePath);
             finalSize = cached.size;
             wasCacheHit = true;
+            cacheHitBytes += finalSize;
             job.cacheHits = (job.cacheHits || 0) + 1;
-            job.bytesDownloaded = (job.bytesDownloaded || 0) + finalSize;
+            job.bytesDownloaded = baseBytesAtStart + sessionBytes + cacheHitBytes;
           } else {
-            job.currentLabel = `Streaming ${task.label}`;
-            throttledEmit();
-            await streamMediaToFile(task.remoteUrl, partPath, controller.signal, (bytes) => {
-              sessionBytes += bytes;
-              job.bytesDownloaded = baseBytesAtStart + sessionBytes;
-              const elapsedSecs = Math.max(0.2, (Date.now() - startedAt) / 1000);
-              job.speedBps = Math.round(sessionBytes / elapsedSecs);
+            const downloadAndValidateOnce = async (targetUrl: string): Promise<number> => {
+              job.currentLabel = `Streaming ${task.label}`;
               throttledEmit();
-            });
+              await streamMediaToFile(targetUrl, partPath, controller.signal, (bytes) => {
+                sessionBytes += bytes;
+                job.bytesDownloaded = baseBytesAtStart + sessionBytes + cacheHitBytes;
+                const elapsedSecs = Math.max(0.2, (Date.now() - startedAt) / 1000);
+                job.speedBps = Math.round(sessionBytes / elapsedSecs);
+                throttledEmit();
+              });
+              if (controller.signal.aborted) return 0;
+
+              const rawCheck = await validateStagedMediaFile(partPath, safeExt);
+              if (!rawCheck.valid) {
+                throw Object.assign(new Error(rawCheck.reason || 'Downloaded media was corrupt.'), {
+                  status: 422,
+                });
+              }
+              return rawCheck.size;
+            };
+
+            let activeUrl = task.remoteUrl;
+            let rawSize = 0;
+            try {
+              rawSize = await downloadAndValidateOnce(activeUrl);
+            } catch (firstErr) {
+              if (controller.signal.aborted || (firstErr instanceof Error && firstErr.name === 'AbortError')) {
+                throw firstErr;
+              }
+              const targetItem = workingItems[task.itemIndex];
+              if (targetItem && isExpiredOrBadMediaError(firstErr)) {
+                job.currentLabel = `Refreshing link · ${task.label}`;
+                throttledEmit(true);
+                const freshUrl = await reResolveFreshTaskUrl(
+                  targetItem,
+                  task,
+                  options,
+                  controller.signal,
+                  onRunStart
+                );
+                if (freshUrl && freshUrl !== activeUrl) {
+                  const expiredUrl = activeUrl;
+                  activeUrl = freshUrl;
+                  task.remoteUrl = freshUrl;
+                  // Sync sibling tasks & workingItems referencing the same expired URL
+                  for (const sibling of tasks) {
+                    if (sibling.itemIndex === task.itemIndex && sibling.remoteUrl === expiredUrl) {
+                      sibling.remoteUrl = freshUrl;
+                    }
+                  }
+                  const wItem = workingItems[task.itemIndex];
+                  if (wItem) {
+                    if (wItem.downloadUrl === expiredUrl) wItem.downloadUrl = freshUrl;
+                    if (wItem.videoUrl === expiredUrl) wItem.videoUrl = freshUrl;
+                    if (wItem.audioUrl === expiredUrl) wItem.audioUrl = freshUrl;
+                    if (wItem.displayUrl === expiredUrl) wItem.displayUrl = freshUrl;
+                    for (const slide of wItem.slides || []) {
+                      if (slide.videoUrl === expiredUrl) slide.videoUrl = freshUrl;
+                      if (slide.displayUrl === expiredUrl) slide.displayUrl = freshUrl;
+                    }
+                  }
+                  manifest.workingItems = workingItems;
+                  scheduleManifestSave(manifest);
+                  rawSize = await downloadAndValidateOnce(freshUrl);
+                } else {
+                  throw firstErr;
+                }
+              } else {
+                throw firstErr;
+              }
+            }
             if (controller.signal.aborted) return;
 
-            if (shouldRunMasterForTask && options.mastering) {
+            if (shouldRunMasterForTask) {
               job.currentLabel = fullProcessingActive
                 ? `Mastering ${task.label}`
                 : `Removing audio (original video) · ${task.label}`;
@@ -1253,25 +1828,21 @@ async function processZipJob(
                   ext: safeExt,
                   subtitlesText: task.subtitlesText,
                   // Skip redundant 3rd-pass SSIM/ebur128 QA decode inside bulk ZIPs for 2-3x faster processing
-                  mastering: { ...options.mastering, runQa: false },
+                  mastering: { ...effectiveMastering, runQa: false },
                   seedIndex: task.itemIndex,
                 },
                 controller.signal
               );
               if (controller.signal.aborted) return;
-              const outStat = await fs.promises.stat(masteredPath).catch(() => null);
-              if (!outStat || outStat.size === 0) {
-                throw new Error('Processed output file was empty.');
+              const outCheck = await validateStagedMediaFile(masteredPath, safeExt);
+              if (!outCheck.valid) {
+                throw new Error(outCheck.reason || 'Processed output file was invalid or empty.');
               }
-              finalSize = outStat.size;
+              finalSize = outCheck.size;
               if (fs.existsSync(partPath)) fs.unlink(partPath, () => {});
               await fs.promises.rename(masteredPath, stagePath);
             } else {
-              const rawStat = await fs.promises.stat(partPath).catch(() => null);
-              if (!rawStat || rawStat.size === 0) {
-                throw new Error('Downloaded file was empty.');
-              }
-              finalSize = rawStat.size;
+              finalSize = rawSize;
               await fs.promises.rename(partPath, stagePath);
             }
 
@@ -1303,8 +1874,8 @@ async function processZipJob(
           }
           delete manifest.failedTasks[String(myIndex)];
           manifest.completedTaskIndices = Array.from(completedSet).sort((a, b) => a - b);
-          manifest.bytesDownloaded = baseBytesAtStart + sessionBytes;
-          saveManifestSync(manifest);
+          manifest.bytesDownloaded = baseBytesAtStart + sessionBytes + cacheHitBytes;
+          scheduleManifestSave(manifest);
 
           const readyItem = buildReadyEntry(myIndex, finalSize, wasCacheHit);
           if (readyItem) {
@@ -1314,6 +1885,8 @@ async function processZipJob(
             job.readyFiles = currentReady;
           }
         } catch (err) {
+          if (fs.existsSync(partPath)) fs.unlink(partPath, () => {});
+          if (fs.existsSync(masteredPath)) fs.unlink(masteredPath, () => {});
           if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
             return;
           }
@@ -1327,8 +1900,8 @@ async function processZipJob(
           };
           failedList.push(failEntry);
           manifest.failedTasks[String(myIndex)] = failEntry;
-          manifest.bytesDownloaded = baseBytesAtStart + sessionBytes;
-          saveManifestSync(manifest);
+          manifest.bytesDownloaded = baseBytesAtStart + sessionBytes + cacheHitBytes;
+          scheduleManifestSave(manifest);
         } finally {
           if (!controller.signal.aborted) {
             processedCount += 1;
@@ -1386,20 +1959,26 @@ async function processZipJob(
       output.on('close', () => resolve());
       output.on('error', (err: Error) => reject(err));
       archive.on('error', (err: Error) => reject(err));
+      archive.on('warning', (err: Error & { code?: string }) => {
+        if (err.code !== 'ENOENT') reject(err);
+      });
     });
     finishPromise.catch(() => {});
     archive.pipe(output);
 
     const orderedCompleted = Array.from(completedSet).sort((a, b) => a - b);
+    let appendedMediaCount = 0;
     for (const idx of orderedCompleted) {
       const task = tasks[idx];
       if (!task) continue;
       const stagePath = getTaskStagePath(job.jobId, idx, task.ext);
       if (fs.existsSync(stagePath)) {
         archive.append(fs.createReadStream(stagePath), { name: task.archivePath, store: true });
+        appendedMediaCount += 1;
       }
     }
 
+    let appendedSidecarCount = 0;
     if (options.includeSubtitles) {
       const usedSubPaths = new Set<string>();
       workingItems.forEach((item, idx) => {
@@ -1413,6 +1992,7 @@ async function processZipJob(
             })
           );
           archive.append(item.subtitlesText, { name: subPath, store: true });
+          appendedSidecarCount += 1;
         }
       });
     }
@@ -1420,14 +2000,16 @@ async function processZipJob(
     if (options.includeCaptions || options.includeMetadata) {
       const jsonStr = buildMetadataJson(workingItems, options.includeCaptions, options.includeMetadata);
       archive.append(jsonStr, { name: 'metadata.json', store: true });
+      appendedSidecarCount += 1;
     }
 
     if (options.includeCsv) {
       const csvStr = buildMetadataCsv(workingItems, options.includeCaptions, options.includeMetadata);
       archive.append(csvStr, { name: 'metadata.csv', store: true });
+      appendedSidecarCount += 1;
     }
 
-    job.currentLabel = 'Finalizing ZIP stream…';
+    job.currentLabel = 'Finalizing & verifying ZIP integrity…';
     job.percent = 98;
     throttledEmit(true);
 
@@ -1438,12 +2020,25 @@ async function processZipJob(
       throw Object.assign(new Error('Download cancelled'), { name: 'AbortError' });
     }
 
+    const integrity = verifyZipArchiveFile(tmpZipPath);
+    if (!integrity.valid) {
+      throw new Error(integrity.error || 'Generated ZIP failed integrity verification.');
+    }
+
     await fs.promises.rename(tmpZipPath, zipPath);
 
-    const zipStat = await fs.promises.stat(zipPath).catch(() => null);
-    if (zipStat && zipStat.size > 0) {
-      job.bytesDownloaded = zipStat.size;
+    const expectedMinEntries = appendedMediaCount + appendedSidecarCount;
+    if (integrity.entryCount < expectedMinEntries) {
+      throw new Error(
+        `ZIP entry mismatch (verified ${integrity.entryCount}/${expectedMinEntries} files). Tap Resume to rebuild.`
+      );
     }
+
+    if (integrity.size > 0) {
+      job.bytesDownloaded = integrity.size;
+    }
+    job.zipVerified = true;
+    job.zipEntryCount = integrity.entryCount;
 
     if (!options.metadataOnly && isSupabaseConfigured()) {
       const finalFailedIds = new Set(failedList.map((f) => f.itemId));
@@ -1472,12 +2067,17 @@ async function processZipJob(
     job.failedFiles = failedList.length;
     job.failures = [...failedList];
     job.currentLabel =
-      failedList.length > 0 ? `Ready (${failedList.length} failed — tap Retry)` : 'Ready to save';
+      failedList.length > 0
+        ? `Verified ZIP ready (${failedList.length} failed — tap Retry)`
+        : `Verified ZIP ready (${integrity.entryCount} files)`;
     job.downloadUrl = `/api/v1/download/${job.jobId}/file`;
     job.canResume = failedList.length > 0;
     if (failedList.length === 0) {
-      // All files packaged cleanly into the verified ZIP — free staging space
-      removeJobStageDir(job.jobId);
+      // Flush manifest and keep staged files for a 5m grace period so live `Ready Now` links never 404 mid-tap
+      saveManifestSync(manifest);
+      scheduleStageDirCleanup(job.jobId);
+    } else {
+      saveManifestSync(manifest);
     }
     throttledEmit(true);
   } catch (err) {
@@ -1617,6 +2217,142 @@ function makeAsciiDownloadName(rawPath: string, fallbackIdx: number): string {
   return `${ascii || `video_${fallbackIdx + 1}`}${ext}`;
 }
 
+function readCentralDirectoryHeader(
+  fd: number,
+  fileSize: number
+): { totalEntries: bigint; cdSize: bigint; cdOffset: bigint } | null {
+  if (fileSize < 22) return null;
+  const tailLen = Math.min(fileSize, 65557);
+  const tail = Buffer.alloc(tailLen);
+  fs.readSync(fd, tail, 0, tailLen, fileSize - tailLen);
+  let eocdPos = -1;
+  for (let i = tailLen - 22; i >= 0; i--) {
+    if (tail.readUInt32LE(i) === 0x06054b50) {
+      const commentLen = tail.readUInt16LE(i + 20);
+      if (i + 22 + commentLen !== tailLen) continue;
+      eocdPos = i;
+      break;
+    }
+  }
+  if (eocdPos === -1) return null;
+
+  let totalEntries = BigInt(tail.readUInt16LE(eocdPos + 10));
+  let cdSize = BigInt(tail.readUInt32LE(eocdPos + 12));
+  let cdOffset = BigInt(tail.readUInt32LE(eocdPos + 16));
+
+  // Check for ZIP64 End of Central Directory Locator right before EOCD
+  if (
+    eocdPos >= 20 &&
+    (totalEntries === 0xffffn || cdSize === 0xffffffffn || cdOffset === 0xffffffffn)
+  ) {
+    const locPos = eocdPos - 20;
+    if (tail.readUInt32LE(locPos) === 0x07064b50) {
+      const zip64EocdOffset = Number(tail.readBigUInt64LE(locPos + 8));
+      if (zip64EocdOffset >= 0 && zip64EocdOffset + 56 <= fileSize) {
+        const z64 = Buffer.alloc(56);
+        fs.readSync(fd, z64, 0, 56, zip64EocdOffset);
+        if (z64.readUInt32LE(0) === 0x06064b50) {
+          totalEntries = z64.readBigUInt64LE(32);
+          cdSize = z64.readBigUInt64LE(40);
+          cdOffset = z64.readBigUInt64LE(48);
+        }
+      }
+    }
+  }
+
+  if (cdOffset < 0n || cdSize < 0n || cdOffset + cdSize > BigInt(fileSize)) {
+    return null;
+  }
+  return { totalEntries, cdSize, cdOffset };
+}
+
+export function verifyZipArchiveFile(filePath: string): {
+  valid: boolean;
+  size: number;
+  entryCount: number;
+  error?: string;
+} {
+  let fd: number | null = null;
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size < 22) {
+      return { valid: false, size: stat.size, entryCount: 0, error: 'Archive file is too small or empty.' };
+    }
+    fd = fs.openSync(filePath, 'r');
+    const head = Buffer.alloc(4);
+    fs.readSync(fd, head, 0, 4, 0);
+    const sig = head.readUInt32LE(0);
+    // Valid local header (0x04034b50) or empty archive EOCD (0x06054b50)
+    if (sig !== 0x04034b50 && sig !== 0x06054b50) {
+      return { valid: false, size: stat.size, entryCount: 0, error: 'Archive missing valid ZIP magic header.' };
+    }
+    const cd = readCentralDirectoryHeader(fd, stat.size);
+    if (!cd) {
+      return { valid: false, size: stat.size, entryCount: 0, error: 'Archive missing valid ZIP central directory.' };
+    }
+    const maxSafeCd = 64 * 1024 * 1024;
+    if (cd.cdSize > BigInt(maxSafeCd)) {
+      return { valid: true, size: stat.size, entryCount: Number(cd.totalEntries) };
+    }
+    const cdSizeNum = Number(cd.cdSize);
+    const cdBuf = Buffer.alloc(cdSizeNum);
+    fs.readSync(fd, cdBuf, 0, cdSizeNum, Number(cd.cdOffset));
+    let offset = 0;
+    let parsedCount = 0;
+    const expected = Number(cd.totalEntries);
+    while (parsedCount < expected && offset + 46 <= cdBuf.length) {
+      if (cdBuf.readUInt32LE(offset) !== 0x02014b50) {
+        return {
+          valid: false,
+          size: stat.size,
+          entryCount: parsedCount,
+          error: `Corrupt central directory entry at index ${parsedCount}.`,
+        };
+      }
+      const nameLen = cdBuf.readUInt16LE(offset + 28);
+      const extraLen = cdBuf.readUInt16LE(offset + 30);
+      const commentLen = cdBuf.readUInt16LE(offset + 32);
+      offset += 46 + nameLen + extraLen + commentLen;
+      parsedCount += 1;
+    }
+    if (parsedCount !== expected) {
+      return {
+        valid: false,
+        size: stat.size,
+        entryCount: parsedCount,
+        error: `ZIP central directory truncated (${parsedCount}/${expected} entries).`,
+      };
+    }
+    return { valid: true, size: stat.size, entryCount: parsedCount };
+  } catch (err) {
+    return {
+      valid: false,
+      size: 0,
+      entryCount: 0,
+      error: err instanceof Error ? err.message : 'ZIP verification error.',
+    };
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+export function verifyDownloadJobArchive(jobId: string): {
+  valid: boolean;
+  size: number;
+  entryCount: number;
+  error?: string;
+} | null {
+  const fileInfo = getDownloadJobFile(jobId);
+  if (!fileInfo || !fileInfo.fileName.toLowerCase().endsWith('.zip')) return null;
+  return verifyZipArchiveFile(fileInfo.filePath);
+}
+
 export function listDownloadJobEntries(jobId: string): ZipEntryMeta[] | null {
   const fileInfo = getDownloadJobFile(jobId);
   if (!fileInfo || !fileInfo.fileName.toLowerCase().endsWith('.zip')) return null;
@@ -1625,26 +2361,13 @@ export function listDownloadJobEntries(jobId: string): ZipEntryMeta[] | null {
   try {
     const stat = fs.fstatSync(fd);
     const fileSize = stat.size;
-    if (fileSize < 22) return [];
+    const cd = readCentralDirectoryHeader(fd, fileSize);
+    if (!cd) return null;
+    if (cd.cdSize > 64n * 1024n * 1024n) return null;
 
-    // Locate EOCD signature 0x06054b50 in the last 66KB
-    const tailLen = Math.min(fileSize, 65557);
-    const tail = Buffer.alloc(tailLen);
-    fs.readSync(fd, tail, 0, tailLen, fileSize - tailLen);
-    let eocdPos = -1;
-    for (let i = tailLen - 22; i >= 0; i--) {
-      if (tail.readUInt32LE(i) === 0x06054b50) {
-        eocdPos = i;
-        break;
-      }
-    }
-    if (eocdPos === -1) return null;
-
-    const totalEntries = tail.readUInt16LE(eocdPos + 10);
-    const cdSize = tail.readUInt32LE(eocdPos + 12);
-    const cdOffset = tail.readUInt32LE(eocdPos + 16);
-    if (cdOffset + cdSize > fileSize) return null;
-
+    const totalEntries = Number(cd.totalEntries);
+    const cdSize = Number(cd.cdSize);
+    const cdOffset = Number(cd.cdOffset);
     const cdBuf = Buffer.alloc(cdSize);
     fs.readSync(fd, cdBuf, 0, cdSize, cdOffset);
 
@@ -1653,13 +2376,46 @@ export function listDownloadJobEntries(jobId: string): ZipEntryMeta[] | null {
     for (let i = 0; i < totalEntries && offset + 46 <= cdBuf.length; i++) {
       if (cdBuf.readUInt32LE(offset) !== 0x02014b50) break;
       const compressMethod = cdBuf.readUInt16LE(offset + 10);
-      const compressedSize = cdBuf.readUInt32LE(offset + 20);
-      const uncompressedSize = cdBuf.readUInt32LE(offset + 24);
+      let compressedSize = cdBuf.readUInt32LE(offset + 20);
+      let uncompressedSize = cdBuf.readUInt32LE(offset + 24);
       const nameLen = cdBuf.readUInt16LE(offset + 28);
       const extraLen = cdBuf.readUInt16LE(offset + 30);
       const commentLen = cdBuf.readUInt16LE(offset + 32);
-      const localHeaderOffset = cdBuf.readUInt32LE(offset + 42);
-      const name = cdBuf.toString('utf8', offset + 46, offset + 46 + nameLen);
+      let localHeaderOffset = cdBuf.readUInt32LE(offset + 42);
+      const nameStart = offset + 46;
+      const name = cdBuf.toString('utf8', nameStart, nameStart + nameLen);
+
+      // Parse ZIP64 extra field (header ID 0x0001) when 32-bit fields overflow to 0xFFFFFFFF
+      if (
+        (uncompressedSize === 0xffffffff ||
+          compressedSize === 0xffffffff ||
+          localHeaderOffset === 0xffffffff) &&
+        extraLen >= 4
+      ) {
+        let exPos = nameStart + nameLen;
+        const exEnd = exPos + extraLen;
+        while (exPos + 4 <= exEnd && exPos + 4 <= cdBuf.length) {
+          const id = cdBuf.readUInt16LE(exPos);
+          const sz = cdBuf.readUInt16LE(exPos + 2);
+          if (id === 0x0001) {
+            let fieldPos = exPos + 4;
+            if (uncompressedSize === 0xffffffff && fieldPos + 8 <= exEnd) {
+              uncompressedSize = Number(cdBuf.readBigUInt64LE(fieldPos));
+              fieldPos += 8;
+            }
+            if (compressedSize === 0xffffffff && fieldPos + 8 <= exEnd) {
+              compressedSize = Number(cdBuf.readBigUInt64LE(fieldPos));
+              fieldPos += 8;
+            }
+            if (localHeaderOffset === 0xffffffff && fieldPos + 8 <= exEnd) {
+              localHeaderOffset = Number(cdBuf.readBigUInt64LE(fieldPos));
+            }
+            break;
+          }
+          exPos += 4 + sz;
+        }
+      }
+
       offset += 46 + nameLen + extraLen + commentLen;
       if (!name || name.endsWith('/')) continue;
       entries.push({
@@ -1736,16 +2492,23 @@ export interface ZipPartMeta {
   estimatedSize: number;
 }
 
+// Default 20 MB per part so every part stays safely below 32 MB proxy caps and mobile RAM limits
+export const SAFE_DEFAULT_PART_BYTES = 20 * 1024 * 1024;
+
 export function listDownloadJobParts(
   jobId: string,
-  maxPartBytes = 25 * 1024 * 1024
+  maxPartBytes = SAFE_DEFAULT_PART_BYTES
 ): ZipPartMeta[] | null {
   const fileInfo = getDownloadJobFile(jobId);
   if (!fileInfo || !fileInfo.fileName.toLowerCase().endsWith('.zip')) return null;
   const entries = listDownloadJobEntries(jobId);
   if (!entries) return null;
 
-  const storeEntries = entries.filter((e) => e.compressMethod === 0);
+  const storeEntries = entries.filter((e) => e.compressMethod === 0 && e.size > 0);
+  const skippedCount = entries.length - storeEntries.length;
+  if (skippedCount > 0) {
+    console.warn(`[zipWorker] listDownloadJobParts(${jobId}): skipped ${skippedCount} compressed or 0-byte entries`);
+  }
   if (storeEntries.length === 0) return [];
 
   const groups: Array<{ entryIndices: number[]; estimatedSize: number }> = [];
@@ -1753,7 +2516,9 @@ export function listDownloadJobParts(
   let currentBytes = 0;
 
   for (const entry of storeEntries) {
-    const entrySize = Math.max(0, entry.size);
+    // Account for local + central headers, UTF-8 filename length (2x), and ZIP64 margin
+    const nameBytes = Buffer.byteLength(entry.name || '', 'utf8');
+    const entrySize = Math.max(0, entry.size) + 96 + nameBytes * 2 + 64;
     if (currentIndices.length > 0 && currentBytes + entrySize > maxPartBytes) {
       groups.push({ entryIndices: currentIndices, estimatedSize: currentBytes });
       currentIndices = [];
@@ -1774,7 +2539,7 @@ export function listDownloadJobParts(
     fileName: `${baseName}_part${idx + 1}of${totalParts}.zip`,
     entryIndices: g.entryIndices,
     entryCount: g.entryIndices.length,
-    estimatedSize: g.estimatedSize,
+    estimatedSize: g.estimatedSize + 128,
   }));
 }
 
@@ -1783,30 +2548,32 @@ const partBuildLocks = new Map<string, Promise<{ filePath: string; fileName: str
 export async function buildOrGetDownloadJobPartFile(
   jobId: string,
   partIndex: number,
-  maxPartBytes = 25 * 1024 * 1024
+  maxPartBytes = SAFE_DEFAULT_PART_BYTES
 ): Promise<{ filePath: string; fileName: string; size: number } | null> {
   if (!isSafeJobId(jobId) || !Number.isInteger(partIndex) || partIndex < 0) return null;
   const parts = listDownloadJobParts(jobId, maxPartBytes);
   if (!parts || partIndex >= parts.length) return null;
   const part = parts[partIndex];
 
-  const partsDir = path.join(getJobStageDir(jobId), 'parts');
+  const maxMbTag = Math.max(1, Math.round(maxPartBytes / (1024 * 1024)));
+  const partsDir = path.join(getJobStageDir(jobId), `parts_${maxMbTag}mb`);
   const targetPath = path.join(partsDir, `part_${partIndex}.zip`);
   if (fs.existsSync(targetPath)) {
-    const stat = fs.statSync(targetPath);
-    if (stat.isFile() && stat.size > 22) {
-      return { filePath: targetPath, fileName: part.fileName, size: stat.size };
+    const check = verifyZipArchiveFile(targetPath);
+    if (check.valid && check.size > 22) {
+      return { filePath: targetPath, fileName: part.fileName, size: check.size };
     }
+    fs.unlink(targetPath, () => {});
   }
 
-  const lockKey = `${jobId}:${partIndex}`;
+  const lockKey = `${jobId}:${maxMbTag}:${partIndex}`;
   const existingLock = partBuildLocks.get(lockKey);
   if (existingLock) return existingLock;
 
   const buildPromise = (async () => {
+    const tmpPath = `${targetPath}.${Date.now()}.tmp`;
     try {
       await fs.promises.mkdir(partsDir, { recursive: true });
-      const tmpPath = `${targetPath}.${Date.now()}.tmp`;
       const output = fs.createWriteStream(tmpPath);
       const archive = new ZipArchive({ store: true });
 
@@ -1814,26 +2581,67 @@ export async function buildOrGetDownloadJobPartFile(
         output.on('close', () => resolve());
         output.on('error', (err: Error) => reject(err));
         archive.on('error', (err: Error) => reject(err));
+        archive.on('warning', (err: Error & { code?: string }) => {
+          if (err.code !== 'ENOENT') reject(err);
+        });
       });
       finishPromise.catch(() => {});
       archive.pipe(output);
 
-      for (const entryIdx of part.entryIndices) {
-        const loc = getDownloadJobEntryLocation(jobId, entryIdx);
-        if (!loc || loc.entry.compressMethod !== 0 || loc.entry.size <= 0) continue;
-        const stream = fs.createReadStream(loc.zipPath, {
-          start: loc.dataOffset,
-          end: loc.dataOffset + loc.entry.size - 1,
-        });
-        archive.append(stream, { name: loc.entry.name });
+      // Single central-directory parse & single fd open (O(N) instead of O(N^2))
+      const fileInfo = getDownloadJobFile(jobId);
+      const allEntries = fileInfo ? listDownloadJobEntries(jobId) : null;
+      if (!fileInfo || !allEntries) {
+        throw new Error('Source ZIP unreadable while building part.');
+      }
+      const entryByIndex = new Map<number, ZipEntryMeta>();
+      for (const e of allEntries) entryByIndex.set(e.index, e);
+
+      const srcFd = fs.openSync(fileInfo.filePath, 'r');
+      let appendedToPart = 0;
+      try {
+        const lh = Buffer.alloc(30);
+        for (const entryIdx of part.entryIndices) {
+          const entry = entryByIndex.get(entryIdx);
+          if (!entry || entry.compressMethod !== 0 || entry.size <= 0) {
+            console.warn(`[zipWorker] Skipped entry #${entryIdx} while building part ${partIndex + 1} of ${jobId}`);
+            continue;
+          }
+          fs.readSync(srcFd, lh, 0, 30, entry.localHeaderOffset);
+          if (lh.readUInt32LE(0) !== 0x04034b50) {
+            console.warn(`[zipWorker] Invalid local header for entry #${entryIdx} in ${jobId}`);
+            continue;
+          }
+          const nameLen = lh.readUInt16LE(26);
+          const extraLen = lh.readUInt16LE(28);
+          const dataOffset = entry.localHeaderOffset + 30 + nameLen + extraLen;
+          const stream = fs.createReadStream(fileInfo.filePath, {
+            start: dataOffset,
+            end: dataOffset + entry.size - 1,
+          });
+          archive.append(stream, { name: entry.name, store: true });
+          appendedToPart += 1;
+        }
+      } finally {
+        fs.closeSync(srcFd);
       }
 
-      archive.finalize();
+      if (appendedToPart === 0) {
+        throw new Error('No valid entries remained for this ZIP part.');
+      }
+
+      await archive.finalize();
       await finishPromise;
+      const check = verifyZipArchiveFile(tmpPath);
+      if (!check.valid) {
+        throw new Error(check.error || 'Part ZIP failed verification');
+      }
       await fs.promises.rename(tmpPath, targetPath);
-      const stat = await fs.promises.stat(targetPath);
-      return { filePath: targetPath, fileName: part.fileName, size: stat.size };
+      return { filePath: targetPath, fileName: part.fileName, size: check.size };
     } catch {
+      if (fs.existsSync(tmpPath)) {
+        fs.unlink(tmpPath, () => {});
+      }
       return null;
     } finally {
       partBuildLocks.delete(lockKey);

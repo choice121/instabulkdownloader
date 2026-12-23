@@ -12,6 +12,7 @@
     "lint": "tsc --noEmit",
     "setup": "node scripts/bootstrap.mjs",
     "postinstall": "node scripts/bootstrap.mjs --quiet",
+    "test:downloads": "tsx scripts/test-downloads.ts",
     "test:processing": "tsx scripts/test-processing.ts",
     "vault:create": "tsx scripts/vault-cli.ts"
   },

@@ -81,8 +81,8 @@ export function SettingsView({
   const [showSupabaseSetup, setShowSupabaseSetup] = useState(false);
   const [sbMode, setSbMode] = useState<'token' | 'manual'>('token');
   const [sbManagementToken, setSbManagementToken] = useState('');
-  const [sbProjectName, setSbProjectName] = useState('Invitation-Homes');
-  const [sbUrl, setSbUrl] = useState('https://poqgtsltsziuwvzskgth.supabase.co');
+  const [sbProjectName, setSbProjectName] = useState('');
+  const [sbUrl, setSbUrl] = useState('');
   const [sbServiceKey, setSbServiceKey] = useState('');
   const [sbConnecting, setSbConnecting] = useState(false);
   const [sbMsg, setSbMsg] = useState<string | null>(null);
@@ -94,7 +94,7 @@ export function SettingsView({
     try {
       const payload =
         sbMode === 'token'
-          ? { managementToken: sbManagementToken.trim(), projectName: sbProjectName.trim() || 'Invitation-Homes' }
+          ? { managementToken: sbManagementToken.trim(), projectName: sbProjectName.trim() }
           : { supabaseUrl: sbUrl.trim(), serviceRoleKey: sbServiceKey.trim() };
       const res = await fetch('/api/v1/system/connect-supabase', {
         method: 'POST',
@@ -341,7 +341,7 @@ export function SettingsView({
                 />
                 <input
                   type="text"
-                  placeholder="Project name (Invitation-Homes)"
+                  placeholder="Project name (optional)"
                   value={sbProjectName}
                   onChange={(e) => setSbProjectName(e.target.value)}
                   className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"

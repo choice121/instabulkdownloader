@@ -22,23 +22,33 @@ When this repository is imported into a new Google AI Studio project or Node.js 
    - `postinstall` automatically runs `node scripts/bootstrap.mjs --quiet` to verify Node.js, FFmpeg/FFprobe (prefers full system binaries when installed, otherwise falls back to `ffmpeg-static`/`ffprobe-static`), overlay fonts, and env configuration.
    - To also pre-download `yt-dlp` into `os.tmpdir()/mba-bin/`, run `npm run setup`.
 2. **Supabase Cloud Sync & Automatic Credentials (Fresh Imports / Cross-Device):**
-   - Connect once via **Settings → Cross-Device Cloud Sync (Supabase)** (paste your Supabase Personal Access Token or `SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY`) or set them in Secrets / `.env` (`SUPABASE_SCHEMA=mba`).
-   - Once connected, the server automatically:
-     - Hydrates the shared **Apify token pool** (`mba.credentials`) with zero manual token entry.
+   - Provide server-side environment variables via your host's **Secrets / Environment Variables** UI or a local gitignored `.env` (`SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_SCHEMA=mba`, optional `SUPABASE_PROJECT_NAME`, or encrypted Gist vault `APIFY_VAULT_GIST_ID` + `VAULT_PASSPHRASE`).
+   - Once configured, the server automatically:
+     - Hydrates the shared **Apify token pool** (`mba.credentials` or encrypted vault) with zero manual token entry on subsequent imports.
      - Restores **saved profile & channel snapshots** (`mba.fetched_profiles`) so already-loaded profiles never need to be re-scraped across devices or new environments (use **Refresh Live** when you want fresh posts).
      - Enforces **server-side duplicate skipping** (`mba.downloaded`) and logs finished background ZIP downloads directly to Supabase even if the browser is closed.
    - Optional overrides: `APIFY_API_TOKENS`, `FFMPEG_PATH`, `FFPROBE_PATH`, `OVERLAY_FONT_PATH`.
    - **Never** hardcode or commit API keys, service role keys, or personal access tokens into tracked source files.
-3. **Verify Types, Build & Processing Engine:**
+3. **Audio Policy (Muted by Default):**
+   - All video downloads across **ZIP Archives**, **Direct Folder Save**, **Direct Browser Download**, and **Single-File Mastering** strip audio (`audioMode: 'mute'`) by default. Audio is only kept when the user explicitly selects original audio (`audioMode: 'original'` / `keepAudio=1`).
+4. **Verify Types, Build & Test Suites:**
    - Run `npm run lint` (`tsc --noEmit`).
    - Run `npm run build` (`vite build`).
+   - Run `npm run test:downloads` to verify URL canonicalization, MP4 `moov` validation, ZIP EOCD/bounds verification, `Content-Range` parsing, and mute-by-default enforcement.
    - Optionally run `npm run test:processing` to execute the 10-case automated FFmpeg & QA test suite.
-4. **Run Full-Stack Server on Port `3000`:**
+5. **Run Full-Stack Server on Port `3000`:**
    - Start/restart with `npm run dev` (`tsx server.ts` listening on `0.0.0.0:3000`).
    - `vite.config.ts` includes `allowedHosts: true` so cloud preview proxy hostnames work out of the box.
-5. **Smoke-Test Health:**
+6. **Smoke-Test Health:**
    - Verify `GET /api/v1/system/status` returns `{"ok":true,"unlimited":true,...}` including `ffmpeg.available: true`, `ytdlp.available: true`, `supabase.connected: true`, and `processing.ffmpegAvailable: true`.
    - Verify `GET /api/v1/processing/capabilities` returns live compiled encoder/filter availability and worker pool limits.
+
+---
+
+## Documentation
+
+- **[`docs/DOWNLOAD_SYSTEM.md`](./docs/DOWNLOAD_SYSTEM.md)** — Full end-to-end download pipeline engineering guide (extraction, mute-by-default policy, hardlink caching, ZIP integrity, mobile saving, automated setup, and tests).
+- **[`docs/SUPABASE_SYNC.md`](./docs/SUPABASE_SYNC.md)** — Isolated `mba` PostgreSQL schema, RLS guarantees, and cross-device cloud sync setup.
 
 ---
 
@@ -47,11 +57,13 @@ When this repository is imported into a new Google AI Studio project or Node.js 
 - **`server.ts`** — Express entry point on port `3000` with Vite middleware in development and `dist/` static serving in production.
 - **`server/mediaAnalyzer.ts`** — Dynamic FFmpeg/FFprobe/font resolver, exact FPS probing, adaptive exposure/noise/loudness/crop/scene analysis, capability detection, and automated QA validator (`SSIM`, `PSNR`, `ebur128`, `blackdetect`, `freezedetect`, A/V drift).
 - **`server/mediaMaster.ts`** — Post-download processing engine supporting `passthrough`, `sanitize`, `remaster`, `creative`, and `social` profiles, lossless stream copy when clean, two-pass EBU R128 loudness, bounded worker queue, private `0o700` temp workspaces, and safe `textfile=` overlays.
+- **`server/masterCache.ts`** — Canonicalized SHA-256 media/master cache with hardlink-first (`linkOrCopyFile`) deduplication that survives rotating signed CDN tokens.
 - **`server/processingJobs.ts`** — Async background processing job manager with cancellation, TTL cleanup, and Range-enabled output streaming.
-- **`server/apifyPool.ts`**, **`server/instagramService.ts`**, **`server/tiktokService.ts`**, **`server/youtubeService.ts`**, **`server/ytdlpEngine.ts`**, **`server/zipWorker.ts`** — Multi-platform downloader, failover token pool, and streaming ZIP archive builder.
+- **`server/apifyPool.ts`**, **`server/instagramService.ts`**, **`server/tiktokService.ts`**, **`server/youtubeService.ts`**, **`server/ytdlpEngine.ts`**, **`server/zipWorker.ts`** — Multi-platform downloader, failover token pool, queued ZIP STORE builder, and O(N) ZIP part splitter.
 - **`scripts/bootstrap.mjs`** — Self-bootstrapping environment check & setup helper.
+- **`scripts/test-downloads.ts`** — Automated unit tests for cache canonicalization, MP4 `moov` checks, ZIP EOCD validation, `Content-Range` parsing, and mute-by-default rules.
 - **`scripts/test-processing.ts`** — Automated 10-test verification suite for the processing and QA engine.
-- **`src/`** — React 19 + Tailwind CSS v4 SPA with responsive mobile/desktop controls (`MasteringControls.tsx`, `ExportDrawer.tsx`, `SettingsView.tsx`, `QueueView.tsx`).
+- **`src/`** — React 19 + Tailwind CSS v4 SPA with responsive mobile/desktop controls (`MasteringControls.tsx`, `ExportDrawer.tsx`, `SettingsView.tsx`, `QueueView.tsx`, `src/lib/folderSaver.ts`).
 
 ---
 

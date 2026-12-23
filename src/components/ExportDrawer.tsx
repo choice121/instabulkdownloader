@@ -340,7 +340,7 @@ export function ExportDrawer({
                   : 'Saves individual files directly as each finishes · Zero ZIP packaging wait'
                 : destination === 'metadata'
                   ? 'Metadata CSV + JSON export only'
-                  : 'Streams each mastered clip to Ready Now as it finishes, plus an organized .zip bundle'}
+                  : 'Builds a verified .zip archive (with ≤20 MB phone-safe parts & early clip saves as files finish)'}
             </p>
 
             <label className="block space-y-1 pt-1">

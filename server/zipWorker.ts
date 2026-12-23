@@ -970,6 +970,13 @@ async function reResolveFreshTaskUrl(
     }
 
     if (item.platform === 'tiktok') {
+      const ytdlpFallbackUrl =
+        task.ext === 'mp4' || task.ext === 'webm'
+          ? `/api/v1/ytdlp/stream?url=${encodeURIComponent(item.url)}&platform=tiktok&quality=2160p&format=${task.ext}`
+          : null;
+      const isCookieGatedTikTokUrl = (u?: string | null) =>
+        Boolean(u && /v\d+-webapp-prime|tk=tt_chain_token/i.test(u));
+
       const fresh = await resolveTikTokItemFresh(item, signal);
       if (fresh) {
         if (task.ext === 'mp3') {
@@ -983,17 +990,22 @@ async function reResolveFreshTaskUrl(
         if (task.ext === 'jpg' || task.ext === 'jpeg' || task.ext === 'png') {
           return fresh.displayUrl || fresh.slides?.[0] || null;
         }
-        if (fresh.videoUrl) {
+        if (fresh.videoUrl && !isCookieGatedTikTokUrl(fresh.videoUrl)) {
           return fresh.videoUrl;
         }
       }
       if (task.ext === 'mp3' || item.slides.length > 0) return null;
+      if (ytdlpFallbackUrl && task.remoteUrl !== ytdlpFallbackUrl) {
+        return ytdlpFallbackUrl;
+      }
       const map = await resolveTikTokNoWatermarkUrls(
         [{ ...item, downloadUrl: undefined, videoUrl: undefined }],
         undefined,
         { signal, onRunStart }
       );
-      return map.get(item.id) || map.get(item.shortcode) || null;
+      const mapped = map.get(item.id) || map.get(item.shortcode) || null;
+      if (mapped && !isCookieGatedTikTokUrl(mapped)) return mapped;
+      return ytdlpFallbackUrl;
     }
 
     if (
@@ -2494,10 +2506,14 @@ export interface ZipPartMeta {
 
 // Default 20 MB per part so every part stays safely below 32 MB proxy caps and mobile RAM limits
 export const SAFE_DEFAULT_PART_BYTES = 20 * 1024 * 1024;
+// Safe ceiling when splitting strictly by video count (e.g. 10 videos per file) so normal
+// phone-sized clips stay grouped 10-per-ZIP while huge 4K batches still stay safe.
+export const MAX_COUNT_MODE_PART_BYTES = 120 * 1024 * 1024;
 
 export function listDownloadJobParts(
   jobId: string,
-  maxPartBytes = SAFE_DEFAULT_PART_BYTES
+  maxPartBytes = SAFE_DEFAULT_PART_BYTES,
+  maxEntriesPerPart?: number
 ): ZipPartMeta[] | null {
   const fileInfo = getDownloadJobFile(jobId);
   if (!fileInfo || !fileInfo.fileName.toLowerCase().endsWith('.zip')) return null;
@@ -2511,6 +2527,13 @@ export function listDownloadJobParts(
   }
   if (storeEntries.length === 0) return [];
 
+  const countLimit =
+    typeof maxEntriesPerPart === 'number' && Number.isFinite(maxEntriesPerPart) && maxEntriesPerPart > 0
+      ? Math.max(1, Math.min(100, Math.round(maxEntriesPerPart)))
+      : 0;
+  const effectiveMaxBytes =
+    countLimit > 0 ? Math.max(maxPartBytes, MAX_COUNT_MODE_PART_BYTES) : maxPartBytes;
+
   const groups: Array<{ entryIndices: number[]; estimatedSize: number }> = [];
   let currentIndices: number[] = [];
   let currentBytes = 0;
@@ -2519,7 +2542,9 @@ export function listDownloadJobParts(
     // Account for local + central headers, UTF-8 filename length (2x), and ZIP64 margin
     const nameBytes = Buffer.byteLength(entry.name || '', 'utf8');
     const entrySize = Math.max(0, entry.size) + 96 + nameBytes * 2 + 64;
-    if (currentIndices.length > 0 && currentBytes + entrySize > maxPartBytes) {
+    const hitCountLimit = countLimit > 0 && currentIndices.length >= countLimit;
+    const hitByteLimit = currentIndices.length > 0 && currentBytes + entrySize > effectiveMaxBytes;
+    if (currentIndices.length > 0 && (hitCountLimit || hitByteLimit)) {
       groups.push({ entryIndices: currentIndices, estimatedSize: currentBytes });
       currentIndices = [];
       currentBytes = 0;
@@ -2548,25 +2573,31 @@ const partBuildLocks = new Map<string, Promise<{ filePath: string; fileName: str
 export async function buildOrGetDownloadJobPartFile(
   jobId: string,
   partIndex: number,
-  maxPartBytes = SAFE_DEFAULT_PART_BYTES
+  maxPartBytes = SAFE_DEFAULT_PART_BYTES,
+  maxEntriesPerPart?: number
 ): Promise<{ filePath: string; fileName: string; size: number } | null> {
   if (!isSafeJobId(jobId) || !Number.isInteger(partIndex) || partIndex < 0) return null;
-  const parts = listDownloadJobParts(jobId, maxPartBytes);
+  const parts = listDownloadJobParts(jobId, maxPartBytes, maxEntriesPerPart);
   if (!parts || partIndex >= parts.length) return null;
   const part = parts[partIndex];
 
+  const countLimit =
+    typeof maxEntriesPerPart === 'number' && Number.isFinite(maxEntriesPerPart) && maxEntriesPerPart > 0
+      ? Math.max(1, Math.min(100, Math.round(maxEntriesPerPart)))
+      : 0;
   const maxMbTag = Math.max(1, Math.round(maxPartBytes / (1024 * 1024)));
-  const partsDir = path.join(getJobStageDir(jobId), `parts_${maxMbTag}mb`);
+  const cacheTag = countLimit > 0 ? `${countLimit}v_${maxMbTag}mb` : `${maxMbTag}mb`;
+  const partsDir = path.join(getJobStageDir(jobId), `parts_${cacheTag}`);
   const targetPath = path.join(partsDir, `part_${partIndex}.zip`);
   if (fs.existsSync(targetPath)) {
     const check = verifyZipArchiveFile(targetPath);
-    if (check.valid && check.size > 22) {
+    if (check.valid && check.size > 22 && check.entryCount === part.entryCount) {
       return { filePath: targetPath, fileName: part.fileName, size: check.size };
     }
     fs.unlink(targetPath, () => {});
   }
 
-  const lockKey = `${jobId}:${maxMbTag}:${partIndex}`;
+  const lockKey = `${jobId}:${cacheTag}:${partIndex}`;
   const existingLock = partBuildLocks.get(lockKey);
   if (existingLock) return existingLock;
 
@@ -2633,8 +2664,8 @@ export async function buildOrGetDownloadJobPartFile(
       await archive.finalize();
       await finishPromise;
       const check = verifyZipArchiveFile(tmpPath);
-      if (!check.valid) {
-        throw new Error(check.error || 'Part ZIP failed verification');
+      if (!check.valid || check.entryCount !== appendedToPart) {
+        throw new Error(check.error || `Part ZIP entry count mismatch (${check.entryCount}/${appendedToPart})`);
       }
       await fs.promises.rename(tmpPath, targetPath);
       return { filePath: targetPath, fileName: part.fileName, size: check.size };

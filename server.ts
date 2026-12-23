@@ -1193,6 +1193,13 @@ async function startServer() {
       };
 
       const rawTarget = String(url || '');
+      if (!rawTarget.startsWith('/api/v1/ytdlp/stream?')) {
+        try {
+          isAllowedInstagramMediaUrl(rawTarget);
+        } catch {
+          return res.status(400).json({ error: 'Invalid or disallowed media URL' });
+        }
+      }
       const safeExt =
         String(ext || 'mp4')
           .replace(/[^a-z0-9]/gi, '')
@@ -1352,7 +1359,12 @@ async function startServer() {
           .replace(/[^a-z0-9]/gi, '')
           .toLowerCase()
           .slice(0, 8) || 'mp4';
-      const parsed = isAllowedInstagramMediaUrl(rawTarget);
+      let parsed: URL;
+      try {
+        parsed = isAllowedInstagramMediaUrl(rawTarget);
+      } catch {
+        return res.status(400).json({ error: 'Invalid or disallowed media URL' });
+      }
       const shouldRemaster = req.query.remaster === '1' || req.query.remaster === 'true';
       const keepAudio = req.query.keepAudio === '1' || req.query.keepAudio === 'true';
       const targetMastering = shouldRemaster
@@ -1750,22 +1762,38 @@ async function startServer() {
     return res.json(result);
   });
 
+  const resolveEntriesPerPart = (raw: unknown): number | undefined => {
+    if (typeof raw !== 'string' || !raw.trim()) return undefined;
+    const n = Number.parseInt(raw, 10);
+    if (!Number.isFinite(n) || n <= 0) return undefined;
+    return Math.max(1, Math.min(100, n));
+  };
+
   app.get('/api/v1/download/:jobId/parts', (req, res) => {
-    const maxPartBytes = resolveMaxPartBytes(req.query.maxMb);
+    const entriesPerPart = resolveEntriesPerPart(req.query.entriesPerPart);
+    const hasExplicitMaxMb = typeof req.query.maxMb === 'string' && req.query.maxMb.trim().length > 0;
+    const maxPartBytes =
+      entriesPerPart && !hasExplicitMaxMb ? 120 * 1024 * 1024 : resolveMaxPartBytes(req.query.maxMb);
     const maxMb = Math.round(maxPartBytes / (1024 * 1024));
-    const parts = listDownloadJobParts(req.params.jobId, maxPartBytes);
+    const parts = listDownloadJobParts(req.params.jobId, maxPartBytes, entriesPerPart);
     if (!parts) {
       return res.status(404).json({ error: 'Archive not found or unreadable.' });
     }
+    const totalEntries = parts.reduce((sum, p) => sum + p.entryCount, 0);
+    const querySuffix = entriesPerPart
+      ? `?entriesPerPart=${entriesPerPart}${hasExplicitMaxMb ? `&maxMb=${maxMb}` : ''}`
+      : `?maxMb=${maxMb}`;
     return res.json({
       maxPartBytes,
+      entriesPerPart: entriesPerPart || null,
+      totalEntries,
       parts: parts.map((p) => ({
         index: p.index,
         totalParts: p.totalParts,
         fileName: p.fileName,
         entryCount: p.entryCount,
         estimatedSize: p.estimatedSize,
-        url: `/api/v1/download/${req.params.jobId}/part/${p.index}?maxMb=${maxMb}`,
+        url: `/api/v1/download/${req.params.jobId}/part/${p.index}${querySuffix}`,
       })),
     });
   });
@@ -1775,8 +1803,16 @@ async function startServer() {
     if (!Number.isFinite(partIdx) || partIdx < 0) {
       return res.status(400).json({ error: 'Invalid part index.' });
     }
-    const maxPartBytes = resolveMaxPartBytes(req.query.maxMb);
-    const partInfo = await buildOrGetDownloadJobPartFile(req.params.jobId, partIdx, maxPartBytes);
+    const entriesPerPart = resolveEntriesPerPart(req.query.entriesPerPart);
+    const hasExplicitMaxMb = typeof req.query.maxMb === 'string' && req.query.maxMb.trim().length > 0;
+    const maxPartBytes =
+      entriesPerPart && !hasExplicitMaxMb ? 120 * 1024 * 1024 : resolveMaxPartBytes(req.query.maxMb);
+    const partInfo = await buildOrGetDownloadJobPartFile(
+      req.params.jobId,
+      partIdx,
+      maxPartBytes,
+      entriesPerPart
+    );
     if (!partInfo) {
       return res.status(404).json({ error: 'Archive part not found or unreadable.' });
     }

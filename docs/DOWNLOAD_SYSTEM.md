@@ -109,7 +109,8 @@ Audio-only downloads (e.g. TikTok MP3 sounds, YouTube MP3/M4A extractions) and i
 
 - **`verifyZipArchiveFile()`** checks the leading magic header (`0x04034b50` local header or `0x06054b50` empty EOCD), strictly validates EOCD comment length (`i + 22 + commentLen === tailLen`) to defeat fake `PK\x05\x06` signatures embedded inside ZIP comments, validates ZIP64 locators when sizes/offsets are `0xffffffff`, and walks central directory entries.
 - **`buildOrGetDownloadJobPartFile()`** reads the central directory once via `listDownloadJobEntries()` and opens a single read file descriptor (`O(N)` instead of `O(N²)`). It warns on skipped compressed/0-byte entries and accounts for UTF-8 filename lengths plus ZIP64 margin when estimating part sizes.
-- **Selectable part sizes:** `QueueView.tsx` supports **`10 MB`**, **`20 MB`**, and **`50 MB`** archive parts so mobile browsers stay well below memory limits.
+- **Selectable part sizes & 10-video grouping:** `QueueView.tsx` defaults to **`10 Videos / Part`** (`?entriesPerPart=10`, with a `120 MB` ceiling so normal clips stay strictly 10 per ZIP while huge 4K batches stay safe) alongside **`10 MB`**, **`20 MB`**, and **`50 MB`** size splits. Every built part is verified (`check.entryCount === appendedToPart`) and cached in an isolated `parts_<tag>` directory.
+- **Persistent auto-save queue:** `downloadZipPartsSequentially()` retries failed parts up to 2 extra times with backoff, spaces mobile saves (`1600 ms`) so Safari/Chrome register every file, persists saved-part keys in `localStorage` (`mba-saved-parts-v1`) for one-tap **Retry Missing Parts**, and streams directly to a picked desktop folder when granted.
 - **Unified Range streaming:** Both archive/part downloads and `/api/v1/processing/jobs/:jobId/output` share `streamFileSliceWithRange()` in `server.ts`.
 
 ---

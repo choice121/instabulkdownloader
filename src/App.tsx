@@ -201,10 +201,32 @@ export default function App() {
     Record<string, { loaded: number; total: number }>
   >({});
   const [dlErrors, setDlErrors] = useState<Record<string, string>>({});
-  const [dlSavedKeys, setDlSavedKeys] = useState<Record<string, boolean>>({});
+  const [dlSavedKeys, setDlSavedKeys] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = localStorage.getItem('mba-saved-parts-v1');
+      if (!raw) return {};
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, boolean>;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return {};
+  });
   const [readyShareKeys, setReadyShareKeys] = useState<Record<string, boolean>>({});
+  const [savingAllPartsJobId, setSavingAllPartsJobId] = useState<string | null>(null);
   const [batchQueue, setBatchQueue] = useState<BatchIntakeItem[]>([]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const partsBatchAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('mba-saved-parts-v1', JSON.stringify(dlSavedKeys));
+    } catch {
+      // ignore quota/private-mode errors
+    }
+  }, [dlSavedKeys]);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const lastSelectedIdRef = useRef<string | null>(null);
@@ -1497,19 +1519,57 @@ export default function App() {
   );
 
   const runSaveAllParts = useCallback(
-    async (jobId: string, parts: ArchivePart[]) => {
+    async (
+      jobId: string,
+      parts: ArchivePart[],
+      opts?: { modeKey?: string; onlyMissing?: boolean }
+    ) => {
       if (parts.length === 0) return;
+      partsBatchAbortRef.current?.abort();
       const ctrl = new AbortController();
-      addToast(`Saving ${parts.length} verified ZIP parts sequentially…`, 'info');
-      const result = await downloadZipPartsSequentially(
-        parts.map((part) => ({
-          key: `${jobId}:part:${part.index}`,
-          url: part.url,
-          fileName: part.fileName,
-          expectedSize: part.estimatedSize || undefined,
-        })),
-        {
+      partsBatchAbortRef.current = ctrl;
+      setSavingAllPartsJobId(jobId);
+
+      const modeKey = opts?.modeKey || '10v';
+      const mappedItems = parts.map((part) => ({
+        key: `${jobId}:part:${modeKey}:${part.index}`,
+        url: part.url,
+        fileName: part.fileName,
+        expectedSize: part.estimatedSize || undefined,
+      }));
+      const alreadySaved = new Set<string>();
+      if (opts?.onlyMissing) {
+        for (const it of mappedItems) {
+          if (dlSavedKeys[it.key]) alreadySaved.add(it.key);
+        }
+      }
+      const pendingCount = mappedItems.filter((it) => !alreadySaved.has(it.key)).length;
+      if (pendingCount === 0) {
+        setSavingAllPartsJobId(null);
+        addToast(`All ${parts.length} ZIP parts are already saved!`, 'success');
+        return;
+      }
+
+      const totalVideos = parts.reduce((sum, p) => sum + (p.entryCount || 0), 0);
+      let folderHandle: FileSystemDirectoryHandleLike | null = null;
+      if (!isMobileDevice() && dirHandle) {
+        const permitted = await ensureDirectoryPermission(dirHandle, false).catch(() => false);
+        if (permitted) folderHandle = dirHandle;
+      }
+
+      addToast(
+        folderHandle
+          ? `Auto-saving ${pendingCount} verified ZIP parts (${totalVideos} files) straight to your folder…`
+          : `Auto-saving ${pendingCount} verified ZIP parts (${totalVideos} files) in order…`,
+        'info'
+      );
+
+      try {
+        const result = await downloadZipPartsSequentially(mappedItems, {
           signal: ctrl.signal,
+          alreadySavedKeys: alreadySaved,
+          maxRetriesPerPart: 2,
+          targetDirectoryHandle: folderHandle,
           onItemStart: (item) => {
             setDlErrors((prev) => {
               const next = { ...prev };
@@ -1522,10 +1582,24 @@ export default function App() {
             }));
           },
           onItemProgress: (item, loaded, total, speedBps) => {
-            setDlProgress((prev) => ({ ...prev, [item.key]: { loaded, total, resumed: false, speedBps } }));
+            setDlProgress((prev) => ({
+              ...prev,
+              [item.key]: { loaded, total, resumed: false, speedBps },
+            }));
+          },
+          onItemRetry: (item, attempt, maxAttempts) => {
+            setDlErrors((prev) => ({
+              ...prev,
+              [item.key]: `Retrying (${attempt + 1}/${maxAttempts})…`,
+            }));
           },
           onItemSaved: (item) => {
             setDlSavedKeys((prev) => ({ ...prev, [item.key]: true }));
+            setDlErrors((prev) => {
+              const next = { ...prev };
+              delete next[item.key];
+              return next;
+            });
             setDlProgress((prev) => {
               const next = { ...prev };
               delete next[item.key];
@@ -1540,16 +1614,79 @@ export default function App() {
               return next;
             });
           },
+        });
+
+        const totalSavedNow = result.saved + result.skipped;
+        if (result.cancelled) {
+          addToast(
+            `Paused after saving ${totalSavedNow}/${parts.length} ZIP parts. Tap Retry Missing to finish.`,
+            'info'
+          );
+        } else {
+          addToast(
+            result.failed > 0
+              ? `Saved ${totalSavedNow}/${parts.length} ZIP parts (${result.failed} failed — tap Retry Missing Parts).`
+              : `All ${totalSavedNow}/${parts.length} ZIP parts saved (${totalVideos} files total)!`,
+            result.failed > 0 ? 'info' : 'success'
+          );
         }
-      );
-      addToast(
-        result.failed > 0
-          ? `Saved ${result.saved}/${parts.length} ZIP parts (${result.failed} failed — retry individually).`
-          : `Saved all ${result.saved} ZIP parts to Files / Downloads!`,
-        result.failed > 0 ? 'info' : 'success'
-      );
+      } finally {
+        if (partsBatchAbortRef.current === ctrl) {
+          partsBatchAbortRef.current = null;
+        }
+        setSavingAllPartsJobId((prev) => (prev === jobId ? null : prev));
+      }
     },
-    [addToast]
+    [addToast, dirHandle, dlSavedKeys]
+  );
+
+  const autoSaveCompletedZipJob = useCallback(
+    async (job: DownloadJobStatus) => {
+      if (!job.downloadUrl) return;
+      const fileCount = job.zipEntryCount || job.totalFiles || 0;
+      const isLargeZip =
+        job.fileName.toLowerCase().endsWith('.zip') &&
+        (fileCount > 10 || job.bytesDownloaded > 20 * 1024 * 1024);
+
+      if (isLargeZip) {
+        if (isMobileDevice()) {
+          addToast(
+            `${job.fileName} ready (${fileCount} files)! Tap "Auto-Save All Parts (10 Videos Each)" in Queue to save every file in order.`,
+            'success'
+          );
+          return;
+        }
+        try {
+          const res = await fetch(`/api/v1/download/${job.jobId}/parts?entriesPerPart=10`, {
+            credentials: 'include',
+          });
+          const data = (await res.json()) as { parts?: ArchivePart[] };
+          if (res.ok && Array.isArray(data.parts) && data.parts.length > 1) {
+            await runSaveAllParts(job.jobId, data.parts, { modeKey: '10v', onlyMissing: true });
+            return;
+          }
+        } catch {
+          // Fall back to single full archive download below
+        }
+      }
+
+      if (isMobileDevice()) {
+        addToast(
+          `${job.fileName} verified & ready! Tap Download Full ZIP or Share to Files.`,
+          'success'
+        );
+      } else {
+        void runChunkedSave(
+          job.jobId,
+          job.downloadUrl,
+          job.fileName,
+          job.bytesDownloaded || undefined,
+          false,
+          true
+        );
+      }
+    },
+    [addToast, runChunkedSave, runSaveAllParts]
   );
 
   const runSaveAllEntries = useCallback(
@@ -1656,25 +1793,7 @@ export default function App() {
           if (shouldAutoSave) {
             pendingAutoSaveRef.current.delete(finalJob.jobId);
             autoSavedJobsRef.current.add(finalJob.jobId);
-            if (isMobileDevice()) {
-              // On iOS/Android, async anchor clicks after SSE lose the user gesture and get blocked.
-              // Prompt the user to tap the one-tap Save button inside the Queue instead.
-              addToast(
-                finalJob.bytesDownloaded > 20 * 1024 * 1024
-                  ? `${finalJob.fileName} verified & ready! Tap Open ~20 MB ZIP Parts or Download Full ZIP to save to Files.`
-                  : `${finalJob.fileName} verified & ready! Tap Download Full ZIP or Share to Files.`,
-                'success'
-              );
-            } else {
-              void runChunkedSave(
-                finalJob.jobId,
-                finalJob.downloadUrl!,
-                finalJob.fileName,
-                finalJob.bytesDownloaded || undefined,
-                false,
-                true
-              );
-            }
+            void autoSaveCompletedZipJob(finalJob);
           } else {
             addToast(
               finalJob.failedFiles > 0
@@ -1907,18 +2026,7 @@ export default function App() {
         if (job.status === 'ready' && job.downloadUrl) {
           pendingAutoSaveRef.current.delete(job.jobId);
           autoSavedJobsRef.current.add(job.jobId);
-          if (isMobileDevice()) {
-            addToast(`${job.fileName} ready — tap Download ZIP or Share to Files.`, 'success');
-          } else {
-            void runChunkedSave(
-              job.jobId,
-              job.downloadUrl,
-              job.fileName,
-              job.bytesDownloaded || undefined,
-              false,
-              true
-            );
-          }
+          void autoSaveCompletedZipJob(job);
         } else if (job.status === 'ready') {
           pendingAutoSaveRef.current.delete(job.jobId);
           addToast(job.currentLabel, 'info');
@@ -2597,7 +2705,13 @@ export default function App() {
               onSaveToDiskPicker={(key, url, fileName, expectedSize) =>
                 void runSaveToDiskPicker(key, url, fileName, expectedSize)
               }
-              onSaveAllParts={(jobId, parts) => void runSaveAllParts(jobId, parts)}
+              savingAllPartsJobId={savingAllPartsJobId}
+              onSaveAllParts={(jobId, parts, opts) => void runSaveAllParts(jobId, parts, opts)}
+              onCancelSaveAllParts={() => {
+                partsBatchAbortRef.current?.abort();
+                partsBatchAbortRef.current = null;
+                setSavingAllPartsJobId(null);
+              }}
               onSaveAllEntries={(jobId, entries) => void runSaveAllEntries(jobId, entries)}
               onPauseChunkedSave={pauseChunkedSave}
               onClearCachedDownload={(key, url) => void clearCachedForJob(key, url)}

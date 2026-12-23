@@ -64,6 +64,7 @@ interface QueueViewProps {
   dlErrors: Record<string, string>;
   dlSavedKeys: Record<string, boolean>;
   readyShareKeys?: Record<string, boolean>;
+  savingAllPartsJobId?: string | null;
   onStartChunkedSave: (
     key: string,
     url: string,
@@ -73,7 +74,12 @@ interface QueueViewProps {
   ) => void;
   onShareFile?: (key: string, url: string, fileName: string, expectedSize?: number) => void;
   onSaveToDiskPicker?: (key: string, url: string, fileName: string, expectedSize?: number) => void;
-  onSaveAllParts?: (jobId: string, parts: ArchivePart[]) => void;
+  onSaveAllParts?: (
+    jobId: string,
+    parts: ArchivePart[],
+    opts?: { modeKey?: string; onlyMissing?: boolean }
+  ) => void;
+  onCancelSaveAllParts?: () => void;
   onSaveAllEntries?: (jobId: string, entries: ArchiveEntry[]) => void;
   onPauseChunkedSave: (key: string) => void;
   onClearCachedDownload: (key: string, url: string) => void;
@@ -93,10 +99,12 @@ export function QueueView({
   dlErrors,
   dlSavedKeys,
   readyShareKeys = {},
+  savingAllPartsJobId = null,
   onStartChunkedSave,
   onShareFile,
   onSaveToDiskPicker,
   onSaveAllParts,
+  onCancelSaveAllParts,
   onSaveAllEntries,
   onPauseChunkedSave,
   onClearCachedDownload,
@@ -114,7 +122,7 @@ export function QueueView({
   const [entryListErrors, setEntryListErrors] = useState<Record<string, string>>({});
   const [expandedParts, setExpandedParts] = useState<Record<string, boolean>>({});
   const [partsByJob, setPartsByJob] = useState<Record<string, ArchivePart[]>>({});
-  const [partMaxMbByJob, setPartMaxMbByJob] = useState<Record<string, number>>({});
+  const [partModeByJob, setPartModeByJob] = useState<Record<string, string>>({});
   const [loadingParts, setLoadingParts] = useState<Record<string, boolean>>({});
   const [partListErrors, setPartListErrors] = useState<Record<string, string>>({});
   const [copiedJobId, setCopiedJobId] = useState<string | null>(null);
@@ -149,8 +157,8 @@ export function QueueView({
     }
   };
 
-  const loadPartsForJob = async (jobId: string, maxMb: number) => {
-    setPartMaxMbByJob((prev) => ({ ...prev, [jobId]: maxMb }));
+  const loadPartsForJob = async (jobId: string, modeKey: string) => {
+    setPartModeByJob((prev) => ({ ...prev, [jobId]: modeKey }));
     setLoadingParts((prev) => ({ ...prev, [jobId]: true }));
     setPartListErrors((prev) => {
       const next = { ...prev };
@@ -158,7 +166,11 @@ export function QueueView({
       return next;
     });
     try {
-      const res = await fetch(`/api/v1/download/${jobId}/parts?maxMb=${maxMb}`, { credentials: 'include' });
+      const query =
+        modeKey === '10v'
+          ? 'entriesPerPart=10'
+          : `maxMb=${modeKey.replace('mb', '')}`;
+      const res = await fetch(`/api/v1/download/${jobId}/parts?${query}`, { credentials: 'include' });
       const data = (await res.json()) as { parts?: ArchivePart[]; error?: string };
       if (!res.ok) throw new Error(data.error || 'Could not split archive into parts.');
       setPartsByJob((prev) => ({ ...prev, [jobId]: data.parts || [] }));
@@ -176,8 +188,8 @@ export function QueueView({
     const nextOpen = !expandedParts[jobId];
     setExpandedParts((prev) => ({ ...prev, [jobId]: nextOpen }));
     if (nextOpen && !partsByJob[jobId] && !loadingParts[jobId]) {
-      const maxMb = partMaxMbByJob[jobId] || 20;
-      await loadPartsForJob(jobId, maxMb);
+      const modeKey = partModeByJob[jobId] || '10v';
+      await loadPartsForJob(jobId, modeKey);
     }
   };
 
@@ -437,16 +449,18 @@ export function QueueView({
                                 </button>
                               )}
 
-                              {job.fileName.toLowerCase().endsWith('.zip') && job.bytesDownloaded > 20 * 1024 * 1024 && (
-                                <button
-                                  type="button"
-                                  onClick={() => void toggleParts(job.jobId)}
-                                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent)]"
-                                >
-                                  <FolderOpen className="h-3.5 w-3.5" />
-                                  <span>{showParts ? 'Hide ZIP Parts' : 'ZIP Parts (~20 MB)'}</span>
-                                </button>
-                              )}
+                              {job.fileName.toLowerCase().endsWith('.zip') &&
+                                ((job.zipEntryCount || job.totalFiles) > 10 ||
+                                  job.bytesDownloaded > 20 * 1024 * 1024) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void toggleParts(job.jobId)}
+                                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent)]"
+                                  >
+                                    <FolderOpen className="h-3.5 w-3.5" />
+                                    <span>{showParts ? 'Hide ZIP Parts' : '10-Video ZIP Parts'}</span>
+                                  </button>
+                                )}
 
                               {job.fileName.toLowerCase().endsWith('.zip') && (
                                 <button
@@ -565,7 +579,8 @@ export function QueueView({
                                 : 'Tap Download Full ZIP (streams in verified 4 MB phone-safe chunks) or Share to Files (prepares first, then opens the native Save Sheet on your next tap).'}
                             </p>
                             <div className="flex flex-wrap items-center gap-2">
-                              {job.bytesDownloaded > 20 * 1024 * 1024 && (
+                              {(job.bytesDownloaded > 20 * 1024 * 1024 ||
+                                (job.zipEntryCount || job.totalFiles) > 10) && (
                                 <button
                                   type="button"
                                   onClick={() => {
@@ -576,7 +591,11 @@ export function QueueView({
                                   className="accent-btn inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[11px] font-semibold"
                                 >
                                   <FolderOpen className="h-3.5 w-3.5" />
-                                  <span>Open ~{partMaxMbByJob[job.jobId] || 20} MB ZIP Parts</span>
+                                  <span>
+                                    {(partModeByJob[job.jobId] || '10v') === '10v'
+                                      ? 'Open 10-Video ZIP Parts'
+                                      : `Open ~${(partModeByJob[job.jobId] || '20mb').replace('mb', '')} MB ZIP Parts`}
+                                  </span>
                                 </button>
                               )}
                               {onShareFile && shareSupported && job.bytesDownloaded <= MOBILE_SHARE_MAX_BYTES && (
@@ -619,108 +638,158 @@ export function QueueView({
                       </div>
                     )}
 
-                  {showParts && (
-                    <div className="space-y-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 p-2.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
-                        <span className="text-[11px] font-medium text-[var(--text-secondary)]">
-                          Part size:
-                        </span>
-                        <div className="inline-flex overflow-hidden rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[11px]">
-                          {[10, 20, 50].map((mb) => {
-                            const active = (partMaxMbByJob[job.jobId] || 20) === mb;
-                            return (
-                              <button
-                                key={mb}
-                                type="button"
-                                onClick={() => void loadPartsForJob(job.jobId, mb)}
-                                className={`px-2 py-0.5 font-semibold transition ${
-                                  active ? 'accent-btn' : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
-                                }`}
-                              >
-                                {mb} MB
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                      {loadingParts[job.jobId] ? (
-                        <p className="flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          Preparing verified ~{partMaxMbByJob[job.jobId] || 20} MB ZIP parts…
-                        </p>
-                      ) : parts.length === 0 ? (
-                        <p className="text-xs text-[var(--text-muted)]">No ZIP parts available.</p>
-                      ) : (
-                        <>
-                          <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
-                            <span className="text-[11px] font-medium text-[var(--text-secondary)]">
-                              {parts.length} verified ZIP parts (~{partMaxMbByJob[job.jobId] || 20} MB max each)
-                              {mobile && parts.length > 1 ? ' — tap Save Part one at a time on mobile' : ''}
-                            </span>
-                            {onSaveAllParts && parts.length > 1 && !mobile && (
-                              <button
-                                type="button"
-                                onClick={() => onSaveAllParts(job.jobId, parts)}
-                                className="accent-btn inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-semibold"
-                              >
-                                <Download className="h-3 w-3" />
-                                <span>Save All Parts ({parts.length})</span>
-                              </button>
-                            )}
-                          </div>
-                          <ul className="max-h-72 space-y-1.5 overflow-y-auto">
-                            {parts.map((part) => {
-                              const pKey = `${job.jobId}:part:${part.index}`;
-                              const pProg = dlProgress[pKey];
-                              const pSaved = Boolean(dlSavedKeys[pKey]);
-                              const pPct =
-                                pProg && pProg.total > 0 ? Math.round((pProg.loaded / pProg.total) * 100) : 0;
+                  {showParts && (() => {
+                    const activeMode = partModeByJob[job.jobId] || '10v';
+                    const isSavingThisBatch = savingAllPartsJobId === job.jobId;
+                    const totalPartFiles = parts.reduce((sum, p) => sum + (p.entryCount || 0), 0);
+                    const savedPartsCount = parts.filter(
+                      (p) => dlSavedKeys[`${job.jobId}:part:${activeMode}:${p.index}`]
+                    ).length;
+                    const missingPartsCount = parts.length - savedPartsCount;
+
+                    return (
+                      <div className="space-y-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 p-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
+                          <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                            Split mode:
+                          </span>
+                          <div className="inline-flex overflow-hidden rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[11px]">
+                            {[
+                              { key: '10v', label: '10 Videos' },
+                              { key: '10mb', label: '10 MB' },
+                              { key: '20mb', label: '20 MB' },
+                              { key: '50mb', label: '50 MB' },
+                            ].map((opt) => {
+                              const active = activeMode === opt.key;
                               return (
-                                <li
-                                  key={pKey}
-                                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-2 text-xs"
+                                <button
+                                  key={opt.key}
+                                  type="button"
+                                  disabled={isSavingThisBatch}
+                                  onClick={() => void loadPartsForJob(job.jobId, opt.key)}
+                                  className={`px-2 py-0.5 font-semibold transition disabled:opacity-60 ${
+                                    active ? 'accent-btn' : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
+                                  }`}
                                 >
-                                  <div className="min-w-0 flex-1">
-                                    <p className="truncate font-medium text-[var(--text-primary)]">{part.fileName}</p>
-                                    <p className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-                                      Part {part.index + 1}/{part.totalParts} · {part.entryCount} files · ~{formatBytes(part.estimatedSize)}
-                                      {pSaved ? ' · Saved' : ''}
-                                      {dlErrors[pKey] ? ` · ${dlErrors[pKey]}` : ''}
-                                    </p>
-                                  </div>
-                                  <div className="flex items-center gap-1.5">
-                                    <a
-                                      href={part.url}
-                                      download={part.fileName}
-                                      title="Direct download link"
-                                      className="inline-flex shrink-0 items-center justify-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1 text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
-                                    >
-                                      <ExternalLink className="h-3.5 w-3.5" />
-                                    </a>
-                                    <button
-                                      type="button"
-                                      disabled={Boolean(pProg)}
-                                      onClick={() =>
-                                        onStartChunkedSave(pKey, part.url, part.fileName, part.estimatedSize)
-                                      }
-                                      className="accent-btn inline-flex shrink-0 items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-semibold disabled:opacity-70"
-                                    >
-                                      {pProg ? (
-                                        <Loader2 className="h-3 w-3 animate-spin" />
-                                      ) : (
-                                        <Download className="h-3 w-3" />
-                                      )}
-                                      <span>{pProg ? `Saving ${pPct}%` : pSaved ? 'Save Again' : 'Save Part'}</span>
-                                    </button>
-                                  </div>
-                                </li>
+                                  {opt.label}
+                                </button>
                               );
                             })}
-                          </ul>
-                        </>
-                      )}
-                    </div>
-                  )}
+                          </div>
+                        </div>
+                        {loadingParts[job.jobId] ? (
+                          <p className="flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            {activeMode === '10v'
+                              ? 'Grouping all files into verified 10-video ZIP parts…'
+                              : `Preparing verified ~${activeMode.replace('mb', '')} MB ZIP parts…`}
+                          </p>
+                        ) : parts.length === 0 ? (
+                          <p className="text-xs text-[var(--text-muted)]">No ZIP parts available.</p>
+                        ) : (
+                          <>
+                            <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
+                              <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                                {parts.length} verified ZIP parts · {totalPartFiles} files total ·{' '}
+                                {savedPartsCount}/{parts.length} saved
+                              </span>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {isSavingThisBatch && onCancelSaveAllParts ? (
+                                  <button
+                                    type="button"
+                                    onClick={onCancelSaveAllParts}
+                                    className="inline-flex items-center gap-1 rounded-md border border-red-300 bg-red-50 px-2.5 py-1 text-[11px] font-semibold text-red-700 hover:bg-red-100 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
+                                  >
+                                    <Pause className="h-3 w-3" />
+                                    <span>Pause Auto-Save</span>
+                                  </button>
+                                ) : (
+                                  onSaveAllParts &&
+                                  parts.length > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onSaveAllParts(job.jobId, parts, {
+                                          modeKey: activeMode,
+                                          onlyMissing: savedPartsCount > 0 && missingPartsCount > 0,
+                                        })
+                                      }
+                                      className="accent-btn inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-semibold"
+                                    >
+                                      <Download className="h-3 w-3" />
+                                      <span>
+                                        {savedPartsCount > 0 && missingPartsCount > 0
+                                          ? `Retry Missing Parts (${missingPartsCount})`
+                                          : activeMode === '10v'
+                                            ? `Auto-Save All ${parts.length} Parts (10 Videos Each)`
+                                            : `Auto-Save All ${parts.length} Parts`}
+                                      </span>
+                                    </button>
+                                  )
+                                )}
+                              </div>
+                            </div>
+                            {mobile && parts.length > 1 && (
+                              <p className="text-[11px] leading-snug text-sky-900 dark:text-sky-200">
+                                One tap downloads and verifies every part in order with automatic retries. If iPhone Safari asks to allow downloads, tap Allow and keep this tab open until {parts.length}/{parts.length} are saved.
+                              </p>
+                            )}
+                            <ul className="max-h-72 space-y-1.5 overflow-y-auto">
+                              {parts.map((part) => {
+                                const pKey = `${job.jobId}:part:${activeMode}:${part.index}`;
+                                const pProg = dlProgress[pKey];
+                                const pSaved = Boolean(dlSavedKeys[pKey]);
+                                const pPct =
+                                  pProg && pProg.total > 0 ? Math.round((pProg.loaded / pProg.total) * 100) : 0;
+                                return (
+                                  <li
+                                    key={pKey}
+                                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-2 text-xs"
+                                  >
+                                    <div className="min-w-0 flex-1">
+                                      <p className="truncate font-medium text-[var(--text-primary)]">{part.fileName}</p>
+                                      <p className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                                        Part {part.index + 1}/{part.totalParts} · {part.entryCount} files · ~{formatBytes(part.estimatedSize)}
+                                        {pSaved ? ' · Saved' : ''}
+                                        {dlErrors[pKey] ? ` · ${dlErrors[pKey]}` : ''}
+                                      </p>
+                                    </div>
+                                    <div className="flex items-center gap-1.5">
+                                      <a
+                                        href={part.url}
+                                        download={part.fileName}
+                                        title="Direct download link"
+                                        className="inline-flex shrink-0 items-center justify-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1 text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
+                                      >
+                                        <ExternalLink className="h-3.5 w-3.5" />
+                                      </a>
+                                      <button
+                                        type="button"
+                                        disabled={Boolean(pProg)}
+                                        onClick={() =>
+                                          onStartChunkedSave(pKey, part.url, part.fileName, part.estimatedSize)
+                                        }
+                                        className="accent-btn inline-flex shrink-0 items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-semibold disabled:opacity-70"
+                                      >
+                                        {pProg ? (
+                                          <Loader2 className="h-3 w-3 animate-spin" />
+                                        ) : pSaved ? (
+                                          <Check className="h-3 w-3" />
+                                        ) : (
+                                          <Download className="h-3 w-3" />
+                                        )}
+                                        <span>{pProg ? `Saving ${pPct}%` : pSaved ? 'Saved' : 'Save Part'}</span>
+                                      </button>
+                                    </div>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          </>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {showEntries && (
                     <div className="space-y-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 p-2.5">

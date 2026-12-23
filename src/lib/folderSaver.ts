@@ -1745,47 +1745,99 @@ export async function downloadZipPartsSequentially(
   items: SequentialPartItem[],
   callbacks: {
     signal?: AbortSignal;
+    alreadySavedKeys?: Set<string>;
+    maxRetriesPerPart?: number;
+    targetDirectoryHandle?: FileSystemDirectoryHandleLike | null;
     onItemStart?: (item: SequentialPartItem, index: number, totalCount: number) => void;
     onItemProgress?: (item: SequentialPartItem, loaded: number, total: number, speedBps?: number) => void;
     onItemSaved?: (item: SequentialPartItem, index: number) => void;
+    onItemRetry?: (item: SequentialPartItem, attempt: number, maxAttempts: number, reason: string) => void;
     onItemError?: (item: SequentialPartItem, message: string) => void;
   }
-): Promise<{ saved: number; failed: number; cancelled: boolean }> {
+): Promise<{ saved: number; skipped: number; failed: number; cancelled: boolean }> {
   let saved = 0;
+  let skipped = 0;
   let failed = 0;
   const mobile = isMobileDevice();
-  const spacingMs = mobile ? 900 : 350;
+  // Mobile Safari/Chrome needs breathing room between consecutive downloads so none get dropped.
+  const spacingMs = mobile ? 1600 : 450;
+  const maxRetries = Math.max(0, Math.min(4, callbacks.maxRetriesPerPart ?? 2));
 
   for (let i = 0; i < items.length; i++) {
     if (callbacks.signal?.aborted) {
-      return { saved, failed, cancelled: true };
+      return { saved, skipped, failed, cancelled: true };
     }
     const item = items[i];
+    if (callbacks.alreadySavedKeys?.has(item.key)) {
+      skipped += 1;
+      continue;
+    }
+
     callbacks.onItemStart?.(item, i, items.length);
-    try {
-      await downloadFileChunked(item.url, item.fileName, {
-        expectedSize: item.expectedSize,
-        signal: callbacks.signal,
-        allowLargeInMemory: false,
-        onProgress: (loaded, total, _resumed, speedBps) => {
-          callbacks.onItemProgress?.(item, loaded, total, speedBps);
-        },
-      });
+    let partSaved = false;
+    let lastError = 'Download failed';
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (callbacks.signal?.aborted) {
+        return { saved, skipped, failed, cancelled: true };
+      }
+      if (attempt > 0) {
+        callbacks.onItemRetry?.(item, attempt, maxRetries + 1, lastError);
+        await new Promise((r) => window.setTimeout(r, 1200 * attempt));
+        if (callbacks.signal?.aborted) {
+          return { saved, skipped, failed, cancelled: true };
+        }
+      }
+
+      try {
+        if (callbacks.targetDirectoryHandle) {
+          const blob = await downloadFileChunked(item.url, item.fileName, {
+            expectedSize: item.expectedSize,
+            signal: callbacks.signal,
+            allowLargeInMemory: false,
+            returnBlob: true,
+            onProgress: (loaded, total, _resumed, speedBps) => {
+              callbacks.onItemProgress?.(item, loaded, total, speedBps);
+            },
+          });
+          if (!blob) {
+            throw new Error('Downloaded part was empty.');
+          }
+          await writeBlobOrResponseToFolder(callbacks.targetDirectoryHandle, null, item.fileName, blob);
+        } else {
+          await downloadFileChunked(item.url, item.fileName, {
+            expectedSize: item.expectedSize,
+            signal: callbacks.signal,
+            allowLargeInMemory: false,
+            onProgress: (loaded, total, _resumed, speedBps) => {
+              callbacks.onItemProgress?.(item, loaded, total, speedBps);
+            },
+          });
+        }
+        partSaved = true;
+        break;
+      } catch (err) {
+        if (callbacks.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          return { saved, skipped, failed, cancelled: true };
+        }
+        lastError = err instanceof Error ? err.message : 'Download failed';
+      }
+    }
+
+    if (partSaved) {
       saved += 1;
       callbacks.onItemSaved?.(item, i);
-    } catch (err) {
-      if (callbacks.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
-        return { saved, failed, cancelled: true };
-      }
+    } else {
       failed += 1;
-      callbacks.onItemError?.(item, err instanceof Error ? err.message : 'Download failed');
+      callbacks.onItemError?.(item, lastError);
     }
+
     if (i < items.length - 1 && !callbacks.signal?.aborted) {
       await new Promise((r) => window.setTimeout(r, spacingMs));
     }
   }
 
-  return { saved, failed, cancelled: false };
+  return { saved, skipped, failed, cancelled: false };
 }
 
 export async function runDirectBrowserDownloads(

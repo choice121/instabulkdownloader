@@ -850,7 +850,7 @@ export async function resolveTikTokItemFresh(
     );
     let videoUrl: string | undefined;
     for (const c of videoCandidates) {
-      if (videoCandidates.length === 1 || (await isHttpUrlReachable(c, signal))) {
+      if (await isHttpUrlReachable(c, signal)) {
         videoUrl = c;
         break;
       }
@@ -869,6 +869,9 @@ export async function resolveTikTokItemFresh(
     }
   }
 
+  // Fallback to internal yt-dlp stream URL so TikTok downloads use yt-dlp's own session cookies
+  // instead of returning cookie-gated v16-webapp-prime.*.tiktok.com URLs that HTTP 403 on plain fetch.
+  const ytdlpStreamUrl = `/api/v1/ytdlp/stream?url=${encodeURIComponent(item.url)}&platform=tiktok&quality=2160p&format=mp4`;
   try {
     const ytJson = await runYtdlpJson<Record<string, any>>(item.url, [], {
       platform: 'tiktok',
@@ -877,8 +880,12 @@ export async function resolveTikTokItemFresh(
     });
     const normalized = normalizeYtdlpTikTokItem(ytJson, 'tiktoks', item.ownerUsername);
     if (normalized) {
+      const candidate = normalized.downloadUrl || normalized.videoUrl;
+      const isCookieGated = Boolean(
+        candidate && /v\d+-webapp-prime|tk=tt_chain_token/i.test(candidate)
+      );
       return {
-        videoUrl: normalized.downloadUrl || normalized.videoUrl,
+        videoUrl: isCookieGated || !candidate ? ytdlpStreamUrl : candidate,
         audioUrl: normalized.audioUrl,
         displayUrl: normalized.displayUrl,
       };
@@ -886,5 +893,5 @@ export async function resolveTikTokItemFresh(
   } catch (err) {
     if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
   }
-  return null;
+  return { videoUrl: ytdlpStreamUrl };
 }

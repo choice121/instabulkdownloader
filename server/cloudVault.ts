@@ -22,9 +22,7 @@ import { isAllowedInstagramMediaUrl, resolveInstagramItemsMedia } from './instag
 import { masterMediaFile, normalizeMasteringOptions } from './mediaMaster';
 import {
   isSupabaseConfigured,
-  setCloudCredential,
   upsertDownloadedInCloud,
-  upsertLocalEnvVars,
 } from './supabaseSync';
 import { resolveTikTokNoWatermarkUrls } from './tiktokService';
 import { resolveYouTubeMediaUrls } from './youtubeService';
@@ -43,7 +41,7 @@ interface CloudAssetRow {
   caption: string;
   source_url: string;
   thumbnail_url: string;
-  storage_provider: 'r2' | 'supabase';
+  storage_provider: 'supabase';
   storage_bucket: string;
   object_key: string;
   mime_type: string;
@@ -81,8 +79,7 @@ function getSchemaName(): string {
 }
 
 function getBucketName(): string {
-  const raw = (process.env.CLOUDFLARE_R2_BUCKET || DEFAULT_BUCKET).trim();
-  return /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(raw) ? raw : DEFAULT_BUCKET;
+  return DEFAULT_BUCKET;
 }
 
 function getSupabaseClients(): { db: SupabaseClient<any, string>; storage: SupabaseClient<any, any> } | null {
@@ -98,13 +95,6 @@ function getSupabaseClients(): { db: SupabaseClient<any, string>; storage: Supab
     auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
   });
   return { db, storage };
-}
-
-function maskAccountId(id?: string | null): string | null {
-  const clean = String(id || '').trim();
-  if (!clean) return null;
-  if (clean.length <= 10) return '***';
-  return `${clean.slice(0, 6)}...${clean.slice(-4)}`;
 }
 
 function sanitizeSegment(raw: string, fallback = 'unknown'): string {
@@ -147,7 +137,7 @@ function rowToAsset(row: CloudAssetRow): CloudVaultAsset {
     caption: row.caption || '',
     sourceUrl: row.source_url || '',
     thumbnailUrl: row.thumbnail_url || '',
-    storageProvider: row.storage_provider === 'r2' ? 'r2' : 'supabase',
+    storageProvider: 'supabase',
     storageBucket: row.storage_bucket,
     objectKey: row.object_key,
     mimeType: row.mime_type || 'video/mp4',
@@ -196,160 +186,6 @@ async function computeFileSha256(filePath: string): Promise<string> {
     stream.on('end', () => resolve(hash.digest('hex')));
     stream.on('error', reject);
   });
-}
-
-// ---------------------------------------------------------------------------
-// Cloudflare R2 REST Adapter (uses CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID)
-// ---------------------------------------------------------------------------
-function getR2Config(): { token: string; accountId: string; bucket: string } | null {
-  const token = (process.env.CLOUDFLARE_API_TOKEN || '').trim();
-  const accountId = (process.env.CLOUDFLARE_ACCOUNT_ID || '').trim();
-  const bucket = getBucketName();
-  if (!token || !accountId) return null;
-  return { token, accountId, bucket };
-}
-
-async function probeCloudflareR2(ensureBucket = false): Promise<{
-  configured: boolean;
-  enabled: boolean;
-  needsActivation: boolean;
-  accountIdMasked: string | null;
-  bucket: string;
-  error: string | null;
-}> {
-  const cfg = getR2Config();
-  const bucket = getBucketName();
-  if (!cfg) {
-    return {
-      configured: false,
-      enabled: false,
-      needsActivation: false,
-      accountIdMasked: null,
-      bucket,
-      error: null,
-    };
-  }
-  try {
-    const res = await fetch(`https://api.cloudflare.com/client/v4/accounts/${cfg.accountId}/r2/buckets`, {
-      headers: { Authorization: `Bearer ${cfg.token}` },
-      signal: AbortSignal.timeout(10_000),
-    });
-    const body = (await res.json().catch(() => ({}))) as {
-      success?: boolean;
-      result?: { buckets?: Array<{ name: string }> };
-      errors?: Array<{ code?: number; message?: string }>;
-    };
-    if (!res.ok || !body.success) {
-      const firstErr = body.errors?.[0];
-      const needsActivation = firstErr?.code === 10042 || /enable r2/i.test(firstErr?.message || '');
-      return {
-        configured: true,
-        enabled: false,
-        needsActivation,
-        accountIdMasked: maskAccountId(cfg.accountId),
-        bucket,
-        error: firstErr?.message || `Cloudflare R2 HTTP ${res.status}`,
-      };
-    }
-
-    const exists = (body.result?.buckets || []).some((b) => b.name === cfg.bucket);
-    if (!exists && ensureBucket) {
-      const createRes = await fetch(`https://api.cloudflare.com/client/v4/accounts/${cfg.accountId}/r2/buckets`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${cfg.token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ name: cfg.bucket }),
-        signal: AbortSignal.timeout(12_000),
-      });
-      if (!createRes.ok) {
-        const errJson = (await createRes.json().catch(() => ({}))) as { errors?: Array<{ message?: string }> };
-        return {
-          configured: true,
-          enabled: false,
-          needsActivation: false,
-          accountIdMasked: maskAccountId(cfg.accountId),
-          bucket: cfg.bucket,
-          error: errJson.errors?.[0]?.message || `Could not create R2 bucket (HTTP ${createRes.status})`,
-        };
-      }
-    }
-
-    return {
-      configured: true,
-      enabled: true,
-      needsActivation: false,
-      accountIdMasked: maskAccountId(cfg.accountId),
-      bucket: cfg.bucket,
-      error: null,
-    };
-  } catch (err) {
-    return {
-      configured: true,
-      enabled: false,
-      needsActivation: false,
-      accountIdMasked: maskAccountId(cfg.accountId),
-      bucket,
-      error: err instanceof Error ? err.message : 'Cloudflare R2 check failed',
-    };
-  }
-}
-
-async function uploadToR2(objectKey: string, filePath: string, mimeType: string): Promise<void> {
-  const cfg = getR2Config();
-  if (!cfg) throw new Error('Cloudflare R2 credentials not configured.');
-  const safeKey = assertSafeObjectKey(objectKey);
-  const encodedKey = safeKey.split('/').map(encodeURIComponent).join('/');
-  const buf = await fs.promises.readFile(filePath);
-  const res = await fetch(
-    `https://api.cloudflare.com/client/v4/accounts/${cfg.accountId}/r2/buckets/${encodeURIComponent(cfg.bucket)}/objects/${encodedKey}`,
-    {
-      method: 'PUT',
-      headers: {
-        Authorization: `Bearer ${cfg.token}`,
-        'Content-Type': mimeType,
-        'Cache-Control': 'private, max-age=3600',
-      },
-      body: buf,
-      signal: AbortSignal.timeout(120_000),
-    }
-  );
-  if (!res.ok) {
-    const txt = await res.text().catch(() => '');
-    throw new Error(`R2 upload failed (HTTP ${res.status}): ${txt.slice(0, 160)}`);
-  }
-}
-
-async function fetchFromR2(objectKey: string, rangeHeader?: string): Promise<Response> {
-  const cfg = getR2Config();
-  if (!cfg) throw new Error('Cloudflare R2 credentials not configured.');
-  const safeKey = assertSafeObjectKey(objectKey);
-  const encodedKey = safeKey.split('/').map(encodeURIComponent).join('/');
-  const headers: Record<string, string> = { Authorization: `Bearer ${cfg.token}` };
-  if (rangeHeader) headers.Range = rangeHeader;
-  return fetch(
-    `https://api.cloudflare.com/client/v4/accounts/${cfg.accountId}/r2/buckets/${encodeURIComponent(cfg.bucket)}/objects/${encodedKey}`,
-    { headers, signal: AbortSignal.timeout(120_000) }
-  );
-}
-
-async function deleteFromR2(objectKey: string): Promise<void> {
-  const cfg = getR2Config();
-  if (!cfg) return;
-  const safeKey = assertSafeObjectKey(objectKey);
-  const encodedKey = safeKey.split('/').map(encodeURIComponent).join('/');
-  const res = await fetch(
-    `https://api.cloudflare.com/client/v4/accounts/${cfg.accountId}/r2/buckets/${encodeURIComponent(cfg.bucket)}/objects/${encodedKey}`,
-    {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${cfg.token}` },
-      signal: AbortSignal.timeout(20_000),
-    }
-  );
-  if (!res.ok && res.status !== 404) {
-    throw new Error(`R2 delete failed (HTTP ${res.status})`);
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -434,13 +270,12 @@ async function deleteFromSupabaseStorage(bucket: string, objectKey: string): Pro
 // ---------------------------------------------------------------------------
 // Public Status & Configuration Helpers
 // ---------------------------------------------------------------------------
-export async function getCloudVaultStatus(ensureBuckets = false): Promise<CloudVaultStatus> {
+export async function getCloudVaultStatus(_ensureBuckets = false): Promise<CloudVaultStatus> {
   const bucket = getBucketName();
-  const r2 = await probeCloudflareR2(ensureBuckets);
   const sbConfigured = isSupabaseConfigured();
   const sbBucket = sbConfigured ? await ensureSupabaseVaultBucket() : { ready: false, error: null };
 
-  const activeProvider: CloudVaultProvider = r2.enabled ? 'r2' : sbBucket.ready ? 'supabase' : 'none';
+  const activeProvider: CloudVaultProvider = sbBucket.ready ? 'supabase' : 'none';
 
   const counts = { total: 0, ready: 0, shared: 0, posted: 0, withFile: 0, totalBytes: 0 };
   const clients = getSupabaseClients();
@@ -466,7 +301,6 @@ export async function getCloudVaultStatus(ensureBuckets = false): Promise<CloudV
   return {
     activeProvider,
     bucket,
-    r2,
     supabase: {
       configured: sbConfigured,
       bucket,
@@ -475,56 +309,6 @@ export async function getCloudVaultStatus(ensureBuckets = false): Promise<CloudV
     },
     counts,
   };
-}
-
-export async function connectCloudflareR2(input: {
-  apiToken: string;
-  accountId?: string;
-  bucket?: string;
-}): Promise<CloudVaultStatus> {
-  const token = String(input.apiToken || '').trim();
-  if (!token) throw new Error('Cloudflare API token is required.');
-
-  let accountId = String(input.accountId || '').trim();
-  if (!accountId) {
-    const accRes = await fetch('https://api.cloudflare.com/client/v4/accounts', {
-      headers: { Authorization: `Bearer ${token}` },
-      signal: AbortSignal.timeout(12_000),
-    });
-    const accJson = (await accRes.json().catch(() => ({}))) as {
-      success?: boolean;
-      result?: Array<{ id: string }>;
-      errors?: Array<{ message?: string }>;
-    };
-    if (!accRes.ok || !accJson.success || !accJson.result?.[0]?.id) {
-      throw new Error(accJson.errors?.[0]?.message || 'Could not verify Cloudflare API token.');
-    }
-    accountId = accJson.result[0].id;
-  }
-
-  const bucket = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test((input.bucket || '').trim())
-    ? input.bucket!.trim()
-    : getBucketName();
-
-  process.env.CLOUDFLARE_API_TOKEN = token;
-  process.env.CLOUDFLARE_ACCOUNT_ID = accountId;
-  process.env.CLOUDFLARE_R2_BUCKET = bucket;
-
-  upsertLocalEnvVars({
-    CLOUDFLARE_ACCOUNT_ID: accountId,
-    CLOUDFLARE_API_TOKEN: token,
-    CLOUDFLARE_R2_BUCKET: bucket,
-  });
-
-  if (isSupabaseConfigured()) {
-    await setCloudCredential('cloudflare_r2', {
-      apiToken: token,
-      accountId,
-      bucket,
-    }).catch(() => {});
-  }
-
-  return getCloudVaultStatus(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -605,24 +389,17 @@ export async function fetchCloudVaultObjectStream(
     throw new Error('Video file was removed from cloud storage (dedup record preserved).');
   }
   const activeKey = !options?.useRaw && asset.preparedObjectKey ? asset.preparedObjectKey : asset.objectKey;
-  if (asset.storageProvider === 'r2') {
-    return fetchFromR2(activeKey, rangeHeader);
-  }
   return fetchFromSupabaseStorage(asset.storageBucket, activeKey, rangeHeader);
 }
 
 export async function uploadFileToCloudVaultStorage(input: {
-  provider: 'r2' | 'supabase';
+  provider: 'supabase';
   bucket: string;
   objectKey: string;
   filePath: string;
   mimeType: string;
 }): Promise<void> {
-  if (input.provider === 'r2') {
-    await uploadToR2(input.objectKey, input.filePath, input.mimeType);
-  } else {
-    await uploadToSupabaseStorage(input.bucket, input.objectKey, input.filePath, input.mimeType);
-  }
+  await uploadToSupabaseStorage(input.bucket, input.objectKey, input.filePath, input.mimeType);
 }
 
 export async function updateCloudVaultAssetFields(
@@ -667,14 +444,9 @@ export async function updateCloudVaultAssetStatus(
   }
 
   if (options?.deleteFile && existing.fileAvailable) {
-    if (existing.storageProvider === 'r2') {
-      await deleteFromR2(existing.objectKey);
-      if (existing.preparedObjectKey) await deleteFromR2(existing.preparedObjectKey).catch(() => {});
-    } else {
-      await deleteFromSupabaseStorage(existing.storageBucket, existing.objectKey);
-      if (existing.preparedObjectKey) {
-        await deleteFromSupabaseStorage(existing.storageBucket, existing.preparedObjectKey).catch(() => {});
-      }
+    await deleteFromSupabaseStorage(existing.storageBucket, existing.objectKey);
+    if (existing.preparedObjectKey) {
+      await deleteFromSupabaseStorage(existing.storageBucket, existing.preparedObjectKey).catch(() => {});
     }
     patch.file_deleted_at = now;
   }
@@ -718,12 +490,9 @@ export async function deleteCloudVaultAssetFile(id: string): Promise<CloudVaultA
   if (!existing) return null;
 
   if (existing.fileAvailable) {
-    if (existing.storageProvider === 'r2') {
-      await deleteFromR2(existing.objectKey);
-      if (existing.preparedObjectKey) await deleteFromR2(existing.preparedObjectKey).catch(() => {});
-    } else {
-      await deleteFromSupabaseStorage(existing.storageBucket, existing.objectKey);
-      if (existing.preparedObjectKey) await deleteFromSupabaseStorage(existing.storageBucket, existing.preparedObjectKey).catch(() => {});
+    await deleteFromSupabaseStorage(existing.storageBucket, existing.objectKey);
+    if (existing.preparedObjectKey) {
+      await deleteFromSupabaseStorage(existing.storageBucket, existing.preparedObjectKey).catch(() => {});
     }
   }
 
@@ -774,7 +543,7 @@ export async function markLegacyItemsUsed(items: InstagramMediaItem[]): Promise<
   if (!Array.isArray(items) || items.length === 0) return { markedCount: 0 };
   const clients = getSupabaseClients();
   const statusInfo = await getCloudVaultStatus(false);
-  const provider: 'r2' | 'supabase' = statusInfo.activeProvider === 'r2' ? 'r2' : 'supabase';
+  const provider: 'supabase' = 'supabase';
   const bucket = statusInfo.bucket || DEFAULT_BUCKET;
   const now = Date.now();
 
@@ -981,14 +750,14 @@ export async function startCloudVaultSaveJob(
 ): Promise<CloudVaultJobStatus> {
   const statusInfo = await getCloudVaultStatus(true);
   if (statusInfo.activeProvider === 'none') {
-    throw new Error('Cloud Vault storage is not configured. Connect Supabase or enable Cloudflare R2 first.');
+    throw new Error('Cloud Vault storage is not configured. Connect Supabase first.');
   }
   const clients = getSupabaseClients();
   if (!clients) {
     throw new Error('Supabase database is required for Cloud Vault deduplication and tracking.');
   }
 
-  const provider: 'r2' | 'supabase' = statusInfo.activeProvider === 'r2' ? 'r2' : 'supabase';
+  const provider: 'supabase' = 'supabase';
   const bucket = statusInfo.bucket;
   const jobId = crypto.randomUUID();
   const job: CloudVaultJobStatus = {
@@ -1058,11 +827,7 @@ export async function startCloudVaultSaveJob(
           const owner = sanitizeSegment(item.ownerUsername || item.channelName || platform, platform);
           const objectKey = buildObjectKey(platform, owner, item.id, downloaded.ext, item.takenAt);
 
-          if (provider === 'r2') {
-            await uploadToR2(objectKey, downloaded.filePath, downloaded.mimeType);
-          } else {
-            await uploadToSupabaseStorage(bucket, objectKey, downloaded.filePath, downloaded.mimeType);
-          }
+          await uploadToSupabaseStorage(bucket, objectKey, downloaded.filePath, downloaded.mimeType);
 
           const now = Date.now();
           const row: CloudAssetRow = {
@@ -1129,7 +894,7 @@ export async function startCloudVaultSaveJob(
       }
 
       job.status = 'done';
-      job.currentLabel = `Saved ${job.savedCount} to ${provider === 'r2' ? 'Cloudflare R2' : 'Supabase Storage'}`;
+      job.currentLabel = `Saved ${job.savedCount} to Supabase Storage`;
       job.updatedAt = Date.now();
     } catch (err) {
       job.status = 'error';

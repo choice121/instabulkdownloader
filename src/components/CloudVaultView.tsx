@@ -458,11 +458,7 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
   );
 
   const activeProviderLabel =
-    statusInfo?.activeProvider === 'r2'
-      ? 'Cloudflare R2'
-      : statusInfo?.activeProvider === 'supabase'
-        ? 'Supabase Storage'
-        : 'Not Connected';
+    statusInfo?.activeProvider === 'supabase' ? 'Supabase Storage' : 'Not Connected';
 
   return (
     <div className="mx-auto max-w-[1400px] space-y-5 p-4 sm:p-6">
@@ -896,7 +892,7 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
                   )}
 
                   <span className="absolute left-2 top-2 rounded-md bg-black/70 px-2 py-0.5 font-mono text-[10px] font-semibold uppercase text-white">
-                    {asset.platform} · {asset.preparedObjectKey ? 'PREPARED' : asset.storageProvider === 'r2' ? 'R2' : 'SB'}
+                    {asset.platform} · {asset.preparedObjectKey ? 'PREPARED' : 'SB'}
                   </span>
                   <span
                     className={`absolute right-2 top-2 rounded-md px-2 py-0.5 text-[10px] font-semibold capitalize text-white ${

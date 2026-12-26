@@ -22,9 +22,7 @@ Instagram / TikTok / YouTube
      1. Check ID dedup (platform:item_id)
      2. Stream to temp workspace (mute-by-default unless audio kept)
      3. Compute SHA-256 hash & check content dedup
-     4. Upload to active storage provider:
-          • Primary:  Cloudflare R2 (REST API, 10 GB free, $0 egress)
-          • Fallback: Private Supabase Storage bucket ("mba-cloud-vault")
+     4. Upload to private Supabase Storage bucket ("mba-cloud-vault")
      5. Record metadata + object key + hash in Supabase `mba.cloud_assets`
             │
             ▼ (on phone: lightweight grid + thumbnails only)
@@ -36,35 +34,20 @@ Instagram / TikTok / YouTube
 
 ---
 
-## Dual-Provider Storage Setup
+## Private Supabase Storage Setup
 
 All credentials live **server-side only** in `.env` (gitignored) or your hosting provider's Secrets UI. Never expose tokens in frontend code or commit `.env`.
 
 ### Environment Variables (`.env.example`)
 
 ```env
-# Required for metadata index & fallback private storage bucket
+# Required for metadata index & private storage bucket
 SUPABASE_URL=
 SUPABASE_SERVICE_ROLE_KEY=
 SUPABASE_SCHEMA=mba
-
-# Optional primary cloud storage (recommended: 10 GB free, $0 egress)
-CLOUDFLARE_ACCOUNT_ID=
-CLOUDFLARE_API_TOKEN=
-CLOUDFLARE_R2_BUCKET=mba-cloud-vault
-
-# Optional S3-compatible R2 keys (not required when using CLOUDFLARE_API_TOKEN)
-R2_ACCESS_KEY_ID=
-R2_SECRET_ACCESS_KEY=
 ```
 
-### Enabling Cloudflare R2 (Primary)
-
-1. Open the **Cloudflare Dashboard → R2 Object Storage** and click **Enable R2** once on your account.
-2. Create an API token with **R2 Read & Write** permission (or connect it from **Settings → Cloud Video Vault → Configure R2**).
-3. If your token is valid but R2 has not yet been activated in the dashboard, Cloudflare returns `HTTP 403` (`code 10042`). MediaBulkArchiver automatically detects this, displays a banner in **Cloud Vault** and **Settings**, and seamlessly uses your private Supabase Storage bucket (`mba-cloud-vault`) until R2 is enabled.
-
-### Private Supabase Storage (Fallback)
+### Private Supabase Storage (`mba-cloud-vault`)
 
 - When `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are configured, the backend automatically creates/verifies the isolated **private** bucket `mba-cloud-vault` (`public: false`).
 - No existing buckets or non-`mba` tables are touched.
@@ -85,7 +68,7 @@ Defined in [`supabase/mba_schema.sql`](../supabase/mba_schema.sql):
 | `title` / `caption` | `text` | Post title & caption (for 1-tap **Copy Caption**) |
 | `thumbnail_url` | `text` | Lightweight preview thumbnail URL |
 | `sha256_hash` | `text` | Content fingerprint to catch re-uploads |
-| `storage_provider` | `text` | `r2` \| `supabase` |
+| `storage_provider` | `text` | `supabase` |
 | `storage_bucket` | `text` | Target bucket (`mba-cloud-vault`) |
 | `object_key` | `text` | Safe relative key inside the bucket |
 | `mime_type` / `file_size` | `text` / `bigint` | Media MIME type and byte size |
@@ -124,8 +107,7 @@ When saving items with `skipDuplicates: true`:
 
 | Endpoint | Method | Description |
 | :--- | :--- | :--- |
-| `/api/v1/vault/status` | `GET` | Returns active storage provider (`r2` / `supabase`), R2 activation flag, bucket info, and asset counts/bytes |
-| `/api/v1/vault/connect-cloudflare` | `POST` | Validates and stores Cloudflare R2 token server-side (`{ apiToken, accountId?, bucket? }`) |
+| `/api/v1/vault/status` | `GET` | Returns active storage provider (`supabase` / `none`), bucket info, and asset counts/bytes |
 | `/api/v1/vault/assets` | `GET` | Lists vault assets (filters: `status`, `platform`, `owner`, `search`, `includeDeletedFiles`) |
 | `/api/v1/vault/save` | `POST` | Starts async server-side download → hash → cloud upload job (`{ items, skipDuplicates?, ytQuality?, ytFormat?, mastering? }`) |
 | `/api/v1/vault/jobs` | `GET` | Lists active and recent Cloud Vault upload jobs |
@@ -140,7 +122,7 @@ When saving items with `skipDuplicates: true`:
 ## Security Safeguards
 
 - **Private storage & RLS:** `mba.cloud_assets` has Row Level Security enabled with zero public policies (`service_role` only), and the `mba-cloud-vault` bucket is private (`public: false`).
-- **Server-side secrets only:** Cloudflare, Supabase, and Apify tokens are loaded solely on the Express backend from `.env`/environment secrets and never sent to the browser.
+- **Server-side secrets only:** Supabase and Apify tokens are loaded solely on the Express backend from `.env`/environment secrets and never sent to the browser.
 - **Safe streaming & keys:** All object keys are validated to block path traversal (`..`, leading `/`, `//`), outbound source URLs are checked against allowed media hosts, and streamed responses include `X-Content-Type-Options: nosniff` with sanitized `Content-Disposition` filenames.
 
 ---

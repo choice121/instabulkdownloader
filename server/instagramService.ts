@@ -1278,8 +1278,6 @@ export function isAllowedInstagramMediaUrl(rawUrl: string): URL {
     '.googleusercontent.com',
     '.googlevideo.com',
     '.youtube.com',
-    '.r2.cloudflarestorage.com',
-    '.cloudflarestorage.com',
     '.tiktokcdn.com',
     '.tiktokcdn-us.com',
     '.tiktokcdn-eu.com',

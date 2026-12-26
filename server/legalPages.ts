@@ -123,7 +123,7 @@ export function renderPrivacyPolicyHtml(): string {
     </ul>
 
     <h2>4. Third-Party Services</h2>
-    <p>Depending on deployment configuration, the application uses Supabase (database and private fallback storage) and Cloudflare R2 (private object storage) to persist vault metadata and video files.</p>
+    <p>Depending on deployment configuration, the application uses Supabase (database and private object storage) to persist vault metadata and video files.</p>
 
     <h2>5. Changes &amp; Contact</h2>
     <p>This policy may be updated as features evolve. ${getContactLine()}</p>

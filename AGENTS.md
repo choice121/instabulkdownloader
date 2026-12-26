@@ -5,7 +5,7 @@ Read **[`docs/AI_OPERATIONS_PLAYBOOK.md`](./docs/AI_OPERATIONS_PLAYBOOK.md)** BE
 ## 1. Core Identity & Active Accounts
 - **Repo:** MediaBulkArchiver (`React 19 + Vite + Tailwind v4` + `Express server.ts` on port `3000`).
 - **Default Source Channel:** `https://www.instagram.com/erikvazquezrealestate` (oldest → newest workflow).
-- **Permanent State & Vault:** Supabase isolated **`mba` schema** + private **`mba-cloud-vault`** bucket (or optional Cloudflare R2). Never touch `public`, `auth`, or sibling schemas.
+- **Permanent State & Vault:** Supabase isolated **`mba` schema** + private **`mba-cloud-vault`** bucket. Never touch `public`, `auth`, or sibling schemas.
 - **Active Buffer TikTok Channels (auto-publishing, free tier = max 10 queued/channel):**
   - `choiceproperties0` (`6b2f394001be4a856c00a007`) — geo-pod **`tx_okc`**, stagger **`+0m`**
   - `rentagainwithchoi` (`6b2fa1f901be4a856c0648e8`) — geo-pod **`ok_kc`** (OKC weighted), stagger **`+20m`**

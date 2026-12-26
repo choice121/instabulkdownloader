@@ -532,7 +532,7 @@ export interface SystemStatusResponse {
   };
 }
 
-export type CloudVaultProvider = 'r2' | 'supabase' | 'none';
+export type CloudVaultProvider = 'supabase' | 'none';
 export type CloudAssetStatus = 'ready' | 'shared' | 'posted';
 
 export interface CloudVaultAsset {
@@ -545,7 +545,7 @@ export interface CloudVaultAsset {
   caption: string;
   sourceUrl: string;
   thumbnailUrl: string;
-  storageProvider: 'r2' | 'supabase';
+  storageProvider: 'supabase';
   storageBucket: string;
   objectKey: string;
   mimeType: string;
@@ -683,14 +683,6 @@ export interface BufferStatus {
 export interface CloudVaultStatus {
   activeProvider: CloudVaultProvider;
   bucket: string;
-  r2: {
-    configured: boolean;
-    enabled: boolean;
-    needsActivation: boolean;
-    accountIdMasked: string | null;
-    bucket: string;
-    error: string | null;
-  };
   supabase: {
     configured: boolean;
     bucket: string;

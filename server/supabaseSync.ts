@@ -949,7 +949,6 @@ export async function resolveAndConnectSupabase(input: {
 export interface CredentialSyncSummary {
   bufferHydrated: boolean;
   tiktokHydrated: boolean;
-  r2Hydrated: boolean;
   pushedKeys: string[];
 }
 
@@ -957,7 +956,6 @@ export async function syncCredentialsWithCloud(): Promise<CredentialSyncSummary>
   const summary: CredentialSyncSummary = {
     bufferHydrated: false,
     tiktokHydrated: false,
-    r2Hydrated: false,
     pushedKeys: [],
   };
   if (!isSupabaseConfigured()) return summary;
@@ -1008,43 +1006,6 @@ export async function syncCredentialsWithCloud(): Promise<CredentialSyncSummary>
       summary.tiktokHydrated = true;
     } else if (localTtKey && localTtSecret) {
       summary.tiktokHydrated = true;
-    }
-  } catch {
-    // non-fatal
-  }
-
-  // 3. Optional Cloudflare R2 <-> mba.credentials('cloudflare_r2')
-  try {
-    const localCfToken = (process.env.CLOUDFLARE_API_TOKEN || '').trim();
-    const localCfAccount = (process.env.CLOUDFLARE_ACCOUNT_ID || '').trim();
-    const localCfBucket = (process.env.CLOUDFLARE_R2_BUCKET || '').trim();
-    const cloudCf = await getCloudCredential<{
-      apiToken?: string;
-      accountId?: string;
-      bucket?: string;
-    }>('cloudflare_r2');
-    const cloudCfToken = String(cloudCf?.apiToken || '').trim();
-    const cloudCfAccount = String(cloudCf?.accountId || '').trim();
-    const cloudCfBucket = String(cloudCf?.bucket || 'mba-cloud-vault').trim();
-
-    if (localCfToken && localCfAccount && (localCfToken !== cloudCfToken || localCfAccount !== cloudCfAccount)) {
-      await setCloudCredential('cloudflare_r2', {
-        apiToken: localCfToken,
-        accountId: localCfAccount,
-        bucket: localCfBucket || 'mba-cloud-vault',
-      });
-      summary.pushedKeys.push('cloudflare_r2');
-      summary.r2Hydrated = true;
-    } else if ((!localCfToken || !localCfAccount) && cloudCfToken && cloudCfAccount) {
-      process.env.CLOUDFLARE_API_TOKEN = cloudCfToken;
-      process.env.CLOUDFLARE_ACCOUNT_ID = cloudCfAccount;
-      if (cloudCfBucket) process.env.CLOUDFLARE_R2_BUCKET = cloudCfBucket;
-      envUpdates.CLOUDFLARE_API_TOKEN = cloudCfToken;
-      envUpdates.CLOUDFLARE_ACCOUNT_ID = cloudCfAccount;
-      if (cloudCfBucket) envUpdates.CLOUDFLARE_R2_BUCKET = cloudCfBucket;
-      summary.r2Hydrated = true;
-    } else if (localCfToken && localCfAccount) {
-      summary.r2Hydrated = true;
     }
   } catch {
     // non-fatal

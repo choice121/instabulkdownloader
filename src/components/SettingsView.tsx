@@ -91,12 +91,7 @@ export function SettingsView({
   const [sbConnecting, setSbConnecting] = useState(false);
   const [sbMsg, setSbMsg] = useState<string | null>(null);
   const [vaultStatus, setVaultStatus] = useState<CloudVaultStatus | null>(null);
-  const [showCfSetup, setShowCfSetup] = useState(false);
-  const [cfToken, setCfToken] = useState('');
-  const [cfAccountId, setCfAccountId] = useState('');
-  const [cfBucket, setCfBucket] = useState('mba-cloud-vault');
-  const [cfBusy, setCfBusy] = useState(false);
-  const [cfMsg, setCfMsg] = useState<string | null>(null);
+  const [vaultMsg, setVaultMsg] = useState<string | null>(null);
   const [cleanupBusy, setCleanupBusy] = useState(false);
   const [ttStatus, setTtStatus] = useState<TikTokDraftsStatus | null>(null);
   const [showTtSetup, setShowTtSetup] = useState(false);
@@ -119,7 +114,6 @@ export function SettingsView({
       if (!res.ok) return;
       const data = (await res.json()) as CloudVaultStatus;
       setVaultStatus(data);
-      if (data.r2?.bucket) setCfBucket(data.r2.bucket);
     } catch {
       // ignore transient network errors
     }
@@ -129,43 +123,9 @@ export function SettingsView({
     void loadVaultStatus();
   }, [loadVaultStatus]);
 
-  const handleConnectCloudflare = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!cfToken.trim()) return;
-    setCfBusy(true);
-    setCfMsg(null);
-    try {
-      const res = await fetch('/api/v1/vault/connect-cloudflare', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          apiToken: cfToken.trim(),
-          accountId: cfAccountId.trim() || undefined,
-          bucket: cfBucket.trim() || undefined,
-        }),
-      });
-      const data = (await res.json()) as CloudVaultStatus & { error?: string };
-      if (!res.ok) throw new Error(data.error || 'Failed to connect Cloudflare R2');
-      setCfToken('');
-      setVaultStatus(data);
-      if (data.r2?.enabled) {
-        setShowCfSetup(false);
-        setCfMsg(`Connected! Cloudflare R2 bucket "${data.r2.bucket}" is active.`);
-      } else if (data.r2?.needsActivation) {
-        setCfMsg('Token verified — enable R2 once in Cloudflare Dashboard → R2 Object Storage to activate it.');
-      } else {
-        setCfMsg(data.r2?.error || 'Saved token, waiting for R2 availability.');
-      }
-    } catch (err) {
-      setCfMsg(err instanceof Error ? err.message : 'Failed to connect Cloudflare R2');
-    } finally {
-      setCfBusy(false);
-    }
-  };
-
   const handleCleanupPosted = async () => {
     setCleanupBusy(true);
-    setCfMsg(null);
+    setVaultMsg(null);
     try {
       const res = await fetch('/api/v1/vault/cleanup', {
         method: 'POST',
@@ -181,10 +141,10 @@ export function SettingsView({
       if (!res.ok) throw new Error(data.error || 'Cleanup failed');
       const freedMb = ((data.freedBytes ?? 0) / (1024 * 1024)).toFixed(1);
       const removed = data.deletedFiles ?? data.deletedCount ?? 0;
-      setCfMsg(`Cleaned ${removed} posted video file(s), freed ${freedMb} MB (duplicate history kept).`);
+      setVaultMsg(`Cleaned ${removed} posted video file(s), freed ${freedMb} MB (duplicate history kept).`);
       await loadVaultStatus();
     } catch (err) {
-      setCfMsg(err instanceof Error ? err.message : 'Cleanup failed');
+      setVaultMsg(err instanceof Error ? err.message : 'Cleanup failed');
     } finally {
       setCleanupBusy(false);
     }
@@ -376,7 +336,7 @@ export function SettingsView({
         error?: string;
         apify?: { activeTokens?: number; totalTokens?: number };
         supabase?: { connected?: boolean; schema?: string; counts?: { profiles?: number } };
-        credentialsSynced?: { bufferHydrated?: boolean; tiktokHydrated?: boolean; r2Hydrated?: boolean };
+        credentialsSynced?: { bufferHydrated?: boolean; tiktokHydrated?: boolean };
       };
       if (!res.ok) throw new Error(data.error || 'Failed to connect Supabase');
       setSbManagementToken('');
@@ -387,7 +347,6 @@ export function SettingsView({
       const extra: string[] = [];
       if (data.credentialsSynced?.bufferHydrated) extra.push('Buffer');
       if (data.credentialsSynced?.tiktokHydrated) extra.push('TikTok');
-      if (data.credentialsSynced?.r2Hydrated) extra.push('Cloudflare R2');
       const extraText = extra.length > 0 ? ` + ${extra.join(', ')}` : '';
       setSbMsg(
         `Connected! Auto-loaded ${tokenCount} Apify tokens, ${profileCount} saved profiles${extraText} from Supabase.`
@@ -676,11 +635,9 @@ export function SettingsView({
               </h2>
               <p className="text-[11px] text-[var(--text-muted)]">
                 {vaultStatus
-                  ? vaultStatus.activeProvider === 'r2'
-                    ? `Active: Cloudflare R2 (${vaultStatus.r2.bucket}) · ${vaultStatus.counts.ready} ready · ${((vaultStatus.counts.totalBytes || 0) / (1024 * 1024)).toFixed(1)} MB stored`
-                    : vaultStatus.activeProvider === 'supabase'
-                      ? `Active: Private Supabase Storage (${vaultStatus.supabase.bucket}) · ${vaultStatus.counts.ready} ready · ${((vaultStatus.counts.totalBytes || 0) / (1024 * 1024)).toFixed(1)} MB stored`
-                      : 'Cloud storage not ready yet — configure Cloudflare R2 or Supabase Storage.'
+                  ? vaultStatus.activeProvider === 'supabase'
+                    ? `Active: Private Supabase Storage (${vaultStatus.supabase.bucket}) · ${vaultStatus.counts.ready} ready · ${((vaultStatus.counts.totalBytes || 0) / (1024 * 1024)).toFixed(1)} MB stored`
+                    : 'Cloud storage not ready yet — connect Supabase above.'
                   : 'Checking cloud video storage status…'}
               </p>
             </div>
@@ -704,58 +661,10 @@ export function SettingsView({
               <Trash2 className="h-3.5 w-3.5" />
               {cleanupBusy ? 'Cleaning…' : 'Clean Posted (7d+)'}
             </button>
-            <button
-              type="button"
-              onClick={() => setShowCfSetup((v) => !v)}
-              className="rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
-            >
-              {showCfSetup ? 'Hide R2 Setup' : 'Configure R2'}
-            </button>
           </div>
         </div>
 
-        {cfMsg && <p className="text-[11px] font-medium text-[var(--text-primary)]">{cfMsg}</p>}
-
-        {showCfSetup && (
-          <form
-            onSubmit={handleConnectCloudflare}
-            className="space-y-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3"
-          >
-            <div className="grid gap-2 sm:grid-cols-3">
-              <input
-                type="password"
-                placeholder="Cloudflare API Token (server-side only)"
-                value={cfToken}
-                onChange={(e) => setCfToken(e.target.value)}
-                className="sm:col-span-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
-              />
-              <input
-                type="text"
-                placeholder="Bucket (mba-cloud-vault)"
-                value={cfBucket}
-                onChange={(e) => setCfBucket(e.target.value)}
-                className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
-              />
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <input
-                type="text"
-                placeholder="Account ID (optional — auto-detected)"
-                value={cfAccountId}
-                onChange={(e) => setCfAccountId(e.target.value)}
-                className="min-w-[220px] flex-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
-              />
-              <button
-                type="submit"
-                disabled={cfBusy || !cfToken.trim()}
-                className="accent-btn inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold disabled:opacity-50"
-              >
-                {cfBusy ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Cloud className="h-3.5 w-3.5" />}
-                <span>{cfBusy ? 'Verifying…' : 'Connect R2'}</span>
-              </button>
-            </div>
-          </form>
-        )}
+        {vaultMsg && <p className="text-[11px] font-medium text-[var(--text-primary)]">{vaultMsg}</p>}
       </section>
 
       {/* Multi-Account TikTok Drafts Integration */}

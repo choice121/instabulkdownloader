@@ -21,8 +21,7 @@ Instead, MediaBulkArchiver uses **Supabase (`mba` schema) as your permanent Encr
              ├── mba.credentials
              │     ├── buffer_api        (Buffer GraphQL/tus API key)
              │     ├── apify_tokens      (All rotating Apify tokens)
-             │     ├── tiktok_oauth      (TikTok Sandbox Client Key/Secret)
-             │     └── cloudflare_r2     (Optional Cloudflare R2 keys)
+             │     └── tiktok_oauth      (TikTok Sandbox Client Key/Secret)
              ├── mba.tiktok_accounts     (Connected TikTok OAuth tokens)
              ├── mba.cloud_assets        (Cloud Vault videos, captions, plans)
              ├── mba.post_rotation_state (City/CTA/hashtag cooldown memory)
@@ -36,7 +35,7 @@ Instead, MediaBulkArchiver uses **Supabase (`mba` schema) as your permanent Encr
 2. **Server Startup (`autoBootstrapCloudEnv()` in `server.ts`)**:
    - Reads your platform **Secrets / Environment Variables**.
    - If only `SUPABASE_ACCESS_TOKEN` (plus optional `SUPABASE_PROJECT_NAME`) is set, it automatically looks up your Supabase project, retrieves `service_role`, applies `supabase/mba_schema.sql` cleanly (`IF NOT EXISTS`), ensures the `mba` schema is exposed in PostgREST, and writes a local gitignored `.env`.
-   - Bi-directionally syncs `mba.credentials` (`Buffer`, `TikTok OAuth`, `Apify Pool`, optional `Cloudflare R2`) into memory & `.env`.
+   - Bi-directionally syncs `mba.credentials` (`Buffer`, `TikTok OAuth`, `Apify Pool`) into memory & `.env`.
    - Starts the **60-second background TikTok Inbox dispatcher**.
 3. **One-Click Fallback in Browser:** Even if you import to a brand-new platform *without* adding platform Secrets first, just open **Settings → Cross-Device Cloud Sync (Supabase)**, paste your `sbp_...` token (or URL + Service Role Key) **once**, and clicking **Connect & Auto-Hydrate** immediately restores **Supabase + Apify + Buffer + TikTok + Cloud Vault** together.
 

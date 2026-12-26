@@ -10,13 +10,13 @@ This manual trains **any AI coding agent or operator** to run, maintain, edit, p
 - **Frontend:** React 19 + Vite + Tailwind CSS v4 (`src/components/CloudVaultView.tsx`, `PostStudioModal.tsx`, `SettingsView.tsx`, `MasteringControls.tsx`, `ExportDrawer.tsx`, `QueueView.tsx`)
 - **Backend:** Express (`server.ts`, port `3000`, `"dev": "tsx server.ts"`, `"start": "tsx server.ts"`)
 - **Media Engine:** System `/usr/bin/ffmpeg` + `/usr/bin/ffprobe` (preferred!) with `ffmpeg-static`/`ffprobe-static` fallback; bundled `assets/fonts/Poppins-ExtraBold.ttf` & `Poppins-Bold.ttf` (OFL 1.1) + 12 CC0-1.0 instrumental tracks in `assets/music/`
-- **Database & Private Media Vault:** Supabase isolated **`mba`** PostgreSQL schema + private bucket **`mba-cloud-vault`** (`public: false`; optional Cloudflare R2)
+- **Database & Private Media Vault:** Supabase isolated **`mba`** PostgreSQL schema + private bucket **`mba-cloud-vault`** (`public: false`)
 - **AI Safety Scan (optional):** `@google/genai` (`gemini-helium` via `ai.interactions.create`) when `GEMINI_API_KEY` is present; safely skips to deterministic FFmpeg checks when absent.
 
 ### Supabase `mba` Schema Tables (Never touch `public` or `auth`)
 | Table | Purpose |
 | :--- | :--- |
-| `mba.credentials` | Encrypted/synced keys: `buffer_api`, `apify_tokens`, `tiktok_oauth`, `cloudflare_r2` |
+| `mba.credentials` | Encrypted/synced keys: `buffer_api`, `apify_tokens`, `tiktok_oauth` |
 | `mba.tiktok_accounts` | Connected TikTok OAuth tokens (`open_id`, `access_token`, `refresh_token`, daily counter) |
 | `mba.cloud_assets` | Vault videos, raw `object_key`, `prepared_object_key`, `post_plan_json`, `buffer_post_id`, `buffer_status`, `scheduled_for`, `file_deleted_at` (dedup tombstones kept forever) |
 | `mba.post_rotation_state` | Per-account memory: `last_city`, `last_layout`, `last_bridge`, `last_cta`, `recent_cta_history` (48h), `recent_hashtag_sets` (capped at 8), `recent_cities`, `okc_counter` |
@@ -47,7 +47,7 @@ This manual trains **any AI coding agent or operator** to run, maintain, edit, p
 | `server/mediaMaster.ts` | General download remastering engine (`PROFESSIONAL_REMASTER_DEFAULTS`: `crf: 18`, `preset: 'medium'`) |
 | `server/bufferService.ts` | Buffer GraphQL + `tus` upload, `scheduleBufferVideoPost()`, `editBufferScheduledPost()`, `deleteBufferScheduledPost()`, `reconcilePublishedBufferPosts()` |
 | `server/autopilotService.ts` | End-to-end batch orchestrator: slot picking → plan generation → safety scan & render → Buffer/TikTok Inbox scheduling → rotation recording |
-| `server/cloudVault.ts` | R2/Supabase Storage stream/upload/delete (`updateCloudVaultAssetStatus(..., { deleteFile: true })` deletes **both** raw + prepared blobs) |
+| `server/cloudVault.ts` | Supabase Storage stream/upload/delete (`updateCloudVaultAssetStatus(..., { deleteFile: true })` deletes **both** raw + prepared blobs) |
 | `server/tiktokDrafts.ts` | TikTok OAuth, chunked Inbox upload, `fetchTikTokPublishStatus()`, 60-second background dispatcher + Buffer auto-cleanup sweeper |
 
 ---
@@ -219,7 +219,7 @@ Every clip goes through `preparePropertyVideoAsset()` (`server/videoPrep.ts`) **
 
 ### C. Automatic Post-Publish Cloud Cleanup (Zero Manual Work)
 - `startVaultScheduleDispatcher()` (`server/tiktokDrafts.ts`) runs every **60 seconds**:
-  - Calls `reconcilePublishedBufferPosts()` (`server/bufferService.ts`): checks due Buffer posts; once Buffer reports `status === 'sent'`, calls `updateCloudVaultAssetStatus(id, 'posted', { deleteFile: true })` which deletes **both** `object_key` and `prepared_object_key` from Supabase Storage/R2 and marks `file_deleted_at`.
+  - Calls `reconcilePublishedBufferPosts()` (`server/bufferService.ts`): checks due Buffer posts; once Buffer reports `status === 'sent'`, calls `updateCloudVaultAssetStatus(id, 'posted', { deleteFile: true })` which deletes **both** `object_key` and `prepared_object_key` from Supabase Storage and marks `file_deleted_at`.
   - Checks sent TikTok Inbox items (`fetchTikTokPublishStatus`) and deletes both blobs once `PUBLISH_COMPLETE`.
   - Permanent rows stay in `mba.cloud_assets` and `mba.downloaded` so clips are **never accidentally re-downloaded or re-posted**.
 

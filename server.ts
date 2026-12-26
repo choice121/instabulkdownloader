@@ -93,7 +93,6 @@ import {
 import {
   assignCloudVaultAssetAccount,
   cleanupPostedCloudVaultFiles,
-  connectCloudflareR2,
   deleteCloudVaultAssetFile,
   fetchCloudVaultObjectStream,
   getCloudVaultAssetById,
@@ -341,34 +340,13 @@ async function startServer() {
     }
   });
 
-  // Cloud Video Vault endpoints (Cloudflare R2 primary + isolated private Supabase Storage fallback)
+  // Cloud Video Vault endpoints (isolated private Supabase Storage)
   app.get('/api/v1/vault/status', async (_req, res) => {
     try {
       const status = await getCloudVaultStatus(false);
       return res.json(status);
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to check Cloud Vault status.' });
-    }
-  });
-
-  app.post('/api/v1/vault/connect-cloudflare', async (req, res) => {
-    try {
-      const { apiToken, accountId, bucket } = (req.body || {}) as {
-        apiToken?: string;
-        accountId?: string;
-        bucket?: string;
-      };
-      if (!apiToken || !apiToken.trim()) {
-        return res.status(400).json({ error: 'Provide a valid Cloudflare API token.' });
-      }
-      const status = await connectCloudflareR2({
-        apiToken: apiToken.trim(),
-        accountId: accountId?.trim(),
-        bucket: bucket?.trim(),
-      });
-      return res.json({ ok: true, vault: status });
-    } catch (err) {
-      return res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to connect Cloudflare R2.' });
     }
   });
 

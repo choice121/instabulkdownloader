@@ -9,7 +9,7 @@ Full-stack **Instagram, YouTube & TikTok** bulk downloader, FFmpeg video prepara
   - **Pro Remaster (`remaster`):** Adaptive exposure/noise/loudness analysis, lossless H.264 stream-copy when clean, two-pass EBU R128 loudness normalization, sharpening, and exact FPS preservation.
   - **Creative Edit (`creative`):** Genuine scene boundary detection, `xfade`/`acrossfade` transitions, color looks, SRT subtitle burning, and injection-safe `textfile=` overlays.
   - **Social Ready (`social`):** `9:16`, `16:9`, `1:1`, and `4:5` reframing, H.264 / H.265 / VP9 encoding, BT.709 color tags, and automated QA validation (`SSIM`, `PSNR`, A/V sync).
-- **Cloud Video Vault (Zero Phone Storage):** Server-side upload to private **Supabase Storage** (`mba-cloud-vault`) or **Cloudflare R2** with ID + SHA-256 deduplication, Range video streaming, status workflow (`ready` / `shared` / `posted`), 7-day cleanup, and mobile **Prepare & Share to TikTok**.
+- **Cloud Video Vault (Zero Phone Storage):** Server-side upload to private **Supabase Storage** (`mba-cloud-vault`) with ID + SHA-256 deduplication, Range video streaming, status workflow (`ready` / `shared` / `posted`), 7-day cleanup, and mobile **Prepare & Share to TikTok**.
 - **Property Post Studio (Reach v2) + Multi-Account Auto-Publishing:**
   - **Reach v2 Engine & Compliance Validator:** 26 city markets, `A/B/C/D` copy rotation, 48h CTA cooldown, 6-post hashtag gap, isolated Pinned Comments, and **1080×1920 FFmpeg Video Prep** (metadata strip + centered safe-zone overlays).
   - **Buffer Auto-Publishing (Free 3-Channel Support):** GraphQL + `tus` resumable video uploads straight from Cloud Vault to up to 3 connected TikTok channels on automatic schedules (no TikTok Business account verification needed).
@@ -34,7 +34,6 @@ When this repository is pushed to GitHub and imported into a new **Google AI Stu
    - **Buffer API Key** (`mba.credentials` → `buffer_api`)
    - **Apify Scraping Token Pool** (`mba.credentials` → `apify_tokens`, or encrypted Gist vault)
    - **TikTok OAuth Client Key/Secret & Connected Accounts** (`mba.credentials` → `tiktok_oauth` + `mba.tiktok_accounts`)
-   - **Optional Cloudflare R2** (`mba.credentials` → `cloudflare_r2`)
    - **All Cloud Vault Clips, Saved Profiles, Bookmarks, Rotation History & Dedup Logs**
    - **Never** commit raw API keys, `.env`, or tokens to GitHub.
 3. **One-Time UI Fallback:** Even without host Secrets, opening **Settings → Cross-Device Cloud Sync (Supabase)** and connecting once auto-hydrates Apify, Buffer, TikTok, and Cloud Vault together.
@@ -64,7 +63,7 @@ When this repository is pushed to GitHub and imported into a new **Google AI Stu
 - **`server/supabaseSync.ts`** — Isolated `mba` persistence, `SUPABASE_ACCESS_TOKEN` auto-discovery + schema/PostgREST setup, bidirectional credential sync, and workspace bootstrap.
 - **`server/postComposer.ts` & `server/videoPrep.ts`** — Reach v2 property copy engine, anti-spam cooldown tracker, compliance validator, and 1080×1920 FFmpeg overlay/fingerprint renderer.
 - **`server/bufferService.ts` & `server/tiktokDrafts.ts`** — Buffer GraphQL + `tus` scheduled publisher (up to 3 free channels) and multi-account TikTok OAuth + Inbox dispatcher + status poller.
-- **`server/cloudVault.ts`** — Cloud Video Vault storage engine (Supabase Storage private bucket / optional Cloudflare R2) with SHA-256 deduplication and Range streaming.
+- **`server/cloudVault.ts`** — Cloud Video Vault storage engine (private Supabase Storage bucket) with SHA-256 deduplication and Range streaming.
 - **`server/mediaAnalyzer.ts`, `server/mediaMaster.ts`, `server/masterCache.ts`, `server/processingJobs.ts`** — Adaptive FFmpeg probing, two-pass loudness, lossless stream copy, hardlink master cache, and QA validator.
 - **`server/apifyPool.ts`, `server/tokenVault.ts`, `server/instagramService.ts`, `server/tiktokService.ts`, `server/youtubeService.ts`, `server/ytdlpEngine.ts`, `server/zipWorker.ts`** — Multi-platform downloader, failover token pool, AES-256-GCM vault, and ZIP builder/splitter.
 - **`legal-site/`** — Standalone static privacy policy, terms of service, and 1024×1024 PNG icon for OAuth app verification (`/terms` and `/privacy` are also served directly by Express).

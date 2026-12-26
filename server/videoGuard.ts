@@ -227,9 +227,10 @@ export async function inspectSourceVideoForSafety(input: {
   const caption = String(input.sourceCaption || '');
   const captionHasRealtorSignature =
     /02362184|559-917-0085|downtown\s+realty|listing\s+courtesy|erik\s+vazquez|dre\s*#?/i.test(caption);
-  const captionHasFresnoGeo = /\bfresno\b|\bvisalia\b|\bclovis\b|\bsanger\b|\breedy\b|\bcentral\s+valley\b/i.test(
-    caption
-  );
+  const captionHasFresnoGeo =
+    /\bfresno\b|\bvisalia\b|\bclovis\b|\bsanger\b|\breedley\b|\bmadera\b|\btulare\b|\bhanford\b|\bbakersfield\b|\bmodesto\b|\bstockton\b|\bmerced\b|\bturlock\b|\bcentral\s+valley\b/i.test(
+      caption
+    );
 
   const tailProbeTs = outroCutSec ? Math.max(1, outroCutSec - 0.6) : Math.max(1, dur - 1.2);
   const vision = await scanKeyframesWithGeminiVision(input.rawPath, dur, input.workDir, tailProbeTs);

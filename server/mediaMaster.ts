@@ -155,7 +155,8 @@ export const PROFESSIONAL_REMASTER_DEFAULTS: MasteringOptions = {
   ...ORIGINAL_MUTE_DEFAULTS,
   enabled: true,
   profile: 'remaster',
-  crf: 23,
+  crf: 18,
+  preset: 'medium',
   maxResolutionHeight: null,
 };
 

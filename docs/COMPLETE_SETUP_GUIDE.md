@@ -143,7 +143,7 @@ Before rendering any video (and again after rendering before upload), every sour
 - **Realtor Outro Auto-Trim:** Detects frozen solid-black business card outros in the tail window (such as Erik's DRE/phone end card) using FFmpeg `blackdetect` + `freezedetect` + optional Gemini Vision frame check (`gemini-helium`) and hard-cuts before the outro starts.
 - **Opening Burned-Text Shield:** Detects stamped location/phone text (e.g., `FRESNO CA 93728`) in the opening exterior frames and either trims past the intro card or covers the lower-third zone cleanly with an opaque plate.
 - **Speech & Duration Guardrail:** Automatically mutes narration if realtor intro/outro voiceovers are flagged and quarantines clips that shrink below `11.5s` clean walkthrough footage instead of publishing a realtor's contact info.
-- **Spatial, Temporal & Audio Originality Shield:** Applies seeded `1.05×` zoom-crop into `1080×1920`, `1.04×` pacing shift, subtle color micro-grade, EBU R128 `-14 LUFS` audio remix/mute, metadata strip (`-map_metadata -1`), and 2-block high-contrast safe overlays (`textfile=`).
+- **Adaptive High-Quality Originality Shield:** Scales every stage with `flags=lanczos` into `1080×1920`, applies gentle `hqdn3d` + `cas=0.30` restoration for older/lower-bitrate clips (or clean `cas=0.16` without denoise on crisp 1080p clips), encodes `libx264` High L4.1/4.2 (`-preset medium -crf 18`, `10/12 Mbps` VBV cap, 2s GOP, BT.709 SDR tags, `+faststart`), remixes/normalizes stereo audio at `48 kHz / 192k AAC` (`-14 LUFS`), strips metadata (`-map_metadata -1`), and burns 2-block high-contrast safe overlays (`textfile=`). See [`AGENTS.md`](../AGENTS.md) and [`AI_OPERATIONS_PLAYBOOK.md`](./AI_OPERATIONS_PLAYBOOK.md) for full AI operating rules.
 
 ---
 

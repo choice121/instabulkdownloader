@@ -569,12 +569,106 @@ export function findCityMarket(cityInput?: string | null, stateInput?: string | 
   );
 }
 
-export function defaultPriceForMarket(market: CityMarketPreset, beds: number, baths: number, postType: PropertyPostType): number {
+export interface ParsedPropertySpecs {
+  rawBeds?: number;
+  beds?: number;
+  baths?: number;
+  sqft?: number;
+  hasAcreage?: boolean;
+  isCustom?: boolean;
+  hasBigYard?: boolean;
+  isManufactured?: boolean;
+}
+
+export function parsePropertySpecsFromCaption(sourceCaption: string): ParsedPropertySpecs {
+  const text = String(sourceCaption || '').replace(/\uFE0F/g, '');
+  if (!text.trim()) return {};
+
+  // Match "3 bed", "3-bedroom", "3br", "3bd", "3 🛏", etc.
+  const bedMatch =
+    text.match(/\b([1-6])\s*(?:\+\s*)?(?:-|\s)?(?:beds?|bedrooms?|br|bd)\b/i) ||
+    text.match(/\b([1-6])\s*🛏/);
+  // Match "2 bath", "2-bathroom", "2.5 bath", "2ba", "2 🛁", etc.
+  const bathMatch =
+    text.match(/\b([1-4](?:\.\d+)?)\s*(?:-|\s)?(?:baths?|bathrooms?|ba)\b/i) ||
+    text.match(/\b([1-4](?:\.\d+)?)\s*🛁/);
+  // Match "1,488 sqft", "1,400+ Sq Ft", "2,200 square feet"
+  const sqftMatch = text.match(/\b(\d{1},?\d{3}|\d{3,4})\s*\+?\s*(?:sq\.?\s*ft\.?|sqft|square\s*feet)\b/i);
+
+  const rawBedNum = bedMatch ? Number(bedMatch[1]) : NaN;
+  const rawBeds = Number.isFinite(rawBedNum) && rawBedNum >= 1 ? rawBedNum : undefined;
+  const beds =
+    rawBeds !== undefined ? (rawBeds <= 2 ? 2 : rawBeds === 3 ? 3 : 4) : undefined;
+
+  const rawBathNum = bathMatch ? Math.round(Number(bathMatch[1])) : NaN;
+  const baths =
+    Number.isFinite(rawBathNum) && rawBathNum >= 1
+      ? Math.max(1, Math.min(3, rawBathNum))
+      : undefined;
+
+  const rawSqft = sqftMatch ? Number(sqftMatch[1].replace(/,/g, '')) : NaN;
+  const sqft = Number.isFinite(rawSqft) && rawSqft >= 400 && rawSqft <= 12_000 ? rawSqft : undefined;
+
+  return {
+    rawBeds,
+    beds,
+    baths,
+    sqft,
+    hasAcreage: /\b(?:acre|acres)\b/i.test(text),
+    isCustom: /\bcustom\s+home\b/i.test(text),
+    hasBigYard: /\b(?:big|large|huge)\s+(?:back)?yard\b/i.test(text),
+    isManufactured: /\b(?:manufactured|mobile)\s+home\b/i.test(text),
+  };
+}
+
+function roundToMeaningfulRent(price: number): number {
+  const clamped = Math.max(1095, price);
+  const rounded25 = Math.round(clamped / 25) * 25;
+  // Slightly prefer classic *95 / *75 / *50 / *25 rental price endings
+  return rounded25 % 100 === 0 ? rounded25 - 5 : rounded25;
+}
+
+export function defaultPriceForMarket(
+  market: CityMarketPreset,
+  beds: number,
+  baths: number,
+  postType: PropertyPostType,
+  specs?: ParsedPropertySpecs
+): number {
   if (postType === 'executive') return market.executivePrice;
-  if (beds >= 4) return market.defaultPrice4x2;
-  if (beds === 3 && baths >= 3) return market.defaultPrice3x3;
-  if (beds >= 3) return market.defaultPrice3x2;
-  return market.defaultPrice2x2;
+  let price = market.defaultPrice2x2;
+  if (beds >= 4) price = market.defaultPrice4x2;
+  else if (beds === 3 && baths >= 3) price = market.defaultPrice3x3;
+  else if (beds >= 3) price = market.defaultPrice3x2;
+
+  // Adjust for 1-bath 3+ bed homes so pricing never feels inflated for 1 bathroom
+  if (beds >= 3 && baths === 1) {
+    price -= market.defaultPrice3x2 >= 1750 ? 175 : 125;
+  }
+
+  // Adjust for 5+ bedrooms capped to 4-bed display
+  if (specs?.rawBeds && specs.rawBeds >= 5) {
+    price += 175;
+  }
+
+  // Adjust for larger interior square footage so big homes don't look suspiciously underpriced
+  if (specs?.sqft) {
+    if (specs.sqft >= 2000) price += 200;
+    else if (specs.sqft >= 1400 && beds <= 2) price += 150;
+    else if (specs.sqft >= 1400 && beds >= 3) price += 100;
+  }
+
+  // Mild realistic tiering for acreage / custom build / big yard / manufactured
+  if (specs?.hasAcreage || specs?.isCustom) {
+    price += 125;
+  } else if (specs?.hasBigYard) {
+    price += 50;
+  }
+  if (specs?.isManufactured && !(specs?.rawBeds && specs.rawBeds >= 5)) {
+    price -= 50;
+  }
+
+  return roundToMeaningfulRent(price);
 }
 
 async function getRotationState(accountKey: string): Promise<RotationRow> {
@@ -980,30 +1074,16 @@ export async function generatePropertyPostPlan(input: {
     market = pickNextCity(rot, postType, Boolean(input.okcWeighted), accountKey, input.accountLabel);
   }
 
-  const captionText = String(input.sourceCaption || '');
-  const parsedBedMatch = captionText.match(/\b([1-6])\s*(?:\+\s*)?(?:beds?|bedrooms?|br)\b/i);
-  const parsedBathMatch = captionText.match(/\b([1-4](?:\.\d+)?)\s*(?:baths?|bathrooms?|ba)\b/i);
-  const inferredBedRaw = parsedBedMatch ? Number(parsedBedMatch[1]) : NaN;
-  const inferredBeds = Number.isFinite(inferredBedRaw)
-    ? inferredBedRaw <= 2
-      ? 2
-      : inferredBedRaw === 3
-        ? 3
-        : 4
-    : undefined;
-  const inferredBathRaw = parsedBathMatch ? Math.round(Number(parsedBathMatch[1])) : NaN;
-  const inferredBaths = Number.isFinite(inferredBathRaw)
-    ? Math.max(1, Math.min(3, inferredBathRaw))
-    : undefined;
+  const parsedSpecs = parsePropertySpecsFromCaption(String(input.sourceCaption || ''));
 
   const beds = [2, 3, 4].includes(Number(input.beds))
     ? Number(input.beds)
-    : inferredBeds ?? (postType === 'executive' ? 3 : 2);
-  const baths = [1, 2, 3].includes(Number(input.baths)) ? Number(input.baths) : inferredBaths ?? 2;
+    : parsedSpecs.beds ?? (postType === 'executive' ? 3 : 2);
+  const baths = [1, 2, 3].includes(Number(input.baths)) ? Number(input.baths) : parsedSpecs.baths ?? 2;
   const hasExplicitPrice = Number.isFinite(Number(input.priceMonthly)) && Number(input.priceMonthly) > 0;
   const priceMonthly = hasExplicitPrice
     ? Math.round(Number(input.priceMonthly))
-    : defaultPriceForMarket(market, beds, baths, postType);
+    : defaultPriceForMarket(market, beds, baths, postType, parsedSpecs);
 
   const layout: OverlayLayoutCode =
     input.layout && OVERLAY_LAYOUTS.includes(input.layout)

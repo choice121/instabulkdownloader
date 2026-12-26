@@ -1,0 +1,44 @@
+# AGENTS.md — MediaBulkArchiver AI Agent Constitution
+
+Read **[`docs/AI_OPERATIONS_PLAYBOOK.md`](./docs/AI_OPERATIONS_PLAYBOOK.md)** BEFORE editing code, scheduling posts, modifying video pipelines, updating prices/captions, or pushing to GitHub. This file summarizes the non-negotiable rules every AI agent MUST follow automatically without asking the user to repeat them.
+
+## 1. Core Identity & Active Accounts
+- **Repo:** MediaBulkArchiver (`React 19 + Vite + Tailwind v4` + `Express server.ts` on port `3000`).
+- **Default Source Channel:** `https://www.instagram.com/erikvazquezrealestate` (oldest → newest workflow).
+- **Permanent State & Vault:** Supabase isolated **`mba` schema** + private **`mba-cloud-vault`** bucket (or optional Cloudflare R2). Never touch `public`, `auth`, or sibling schemas.
+- **Active Buffer TikTok Channels (auto-publishing, free tier = max 10 queued/channel):**
+  - `choiceproperties0` (`6b2f394001be4a856c00a007`) — geo-pod **`tx_okc`**, stagger **`+0m`**
+  - `rentagainwithchoi` (`6b2fa1f901be4a856c0648e8`) — geo-pod **`ok_kc`** (OKC weighted), stagger **`+20m`**
+  - `choicerentalsolutions1` (`6b2fa15401be4a856c063fdb`) — geo-pod **`sunbelt_se`**, stagger **`+40m`**
+
+## 2. Non-Negotiable Safety, Compliance & Copy Rules
+1. **Never write literal phone digits, brand name `"Choice Properties"`, `"for rent"`, `"move-in ready"`, `"no application fee"`, `"no credit check"`, `"bad credit ok"`, `"guaranteed"`, `"call"`, `"cheap"`, `"affordable"`, `"below market"`, `"everyone qualifies"`, `"fast approval"`, or spam hashtags (`#fyp`, `#foryou`, `#viral`, `#trending`, `#pov`).**
+2. **Never include the disallowed public-comment restriction phrase** anywhere in code, docs, captions, overlays, or replies (already enforced by regex in `server/postComposer.ts` → `validatePropertyPostPlan`).
+3. **Never write emojis inside Reach v2 overlays or main captions.**
+4. **Always run `validatePropertyPostPlan()`** after generating or editing any post plan.
+5. **Always keep eviction/broken-lease/denial details out of burned-in video overlays.**
+   - **Discovery slots (first 3/day):** clean housing/location focus; keep flexible-screening language ONLY in `pinnedComment`.
+   - **Second-Chance slots (last 2/day):** safe flexible-screening inquiry wording in caption + `#SecondChance*` / `#Flexible*` Slot 5 tag; still NO harsh claims inside video overlay.
+6. **Always match video overlay text, caption, beds/baths, city/state, and rent price 100%.** If you change beds/baths/price/city on a scheduled post, **re-render the video from raw (`useRaw: true`) AND replace the Buffer post atomically** (create replacement first, verify success, THEN delete old post).
+
+## 3. Non-Negotiable Video Editing & High-Quality Rules
+1. **Always use system FFmpeg (`/usr/bin/ffmpeg`) when available** — `ffmpeg-static` 7.0.2 in this project does **NOT** include `drawtext`! `server/mediaAnalyzer.ts` resolves `/usr/bin/ffmpeg` first automatically; never override `FFMPEG_PATH` with `ffmpeg-static`.
+2. **Always run `preparePropertyVideoAsset()` (`server/videoPrep.ts`) on raw source video (`useRaw: true`)**, never double-encode an already-prepared MP4.
+3. **Never bypass `server/videoGuard.ts`** (`inspectSourceVideoForSafety` + `verifyPreparedVideoSafety`):
+   - **Newest clips:** auto-trims trailing black-canvas realtor business cards/freezes, skips or masks opening burned-in CA location/phone text (`drawbox`), mutes detected realtor speech narration, quarantines `< 11.5s` clean footage or persistent mid-video branding.
+   - **Oldest clips:** leaves clean footage unmasked (no unnecessary black box when there is no burned text or outro), applies gentle `hqdn3d=1.2:0.9:3.0:2.2` + `cas=strength=0.30` restoration when `< 900p` or low bitrate (`bpp < 0.06`).
+4. **Always preserve highest safe TikTok quality:**
+   - `1080×1920`, Lanczos scaling (`flags=lanczos`), `libx264`, `-preset medium`, `-crf 18`, `-profile:v high`, `-level:v 4.1` (`4.2` for 60fps), `-maxrate 10000k` (`12000k` for 60fps), `-pix_fmt yuv420p`, 2-second GOP, BT.709 tags on SDR sources, `-movflags +faststart`, `48 kHz` stereo AAC at `192k` (`loudnorm=I=-14:TP=-1.5:LRA=11`), `-map_metadata -1`.
+   - Keep the Supabase `45 MB` compact fallback intact (caps video up to `8000k` while preserving `192k` audio).
+
+## 4. Schedule, Pricing & Hashtag Guardrails
+- **Schedule:** `America/Chicago` (`US Central`), max **5 posts/day/account** at `[9:30 AM, 12:30 PM, 3:30 PM, 6:30 PM, 9:30 PM]` + account stagger (`+0m`, `+20m`, `+40m`).
+- **Climate safety:** Keep cold-winter northern cities (`manualOnly: true`) out of automatic rotation so sunny exterior clips stay believable.
+- **Pricing:** Always parse specs via `parsePropertySpecsFromCaption()` (catches hyphenated `"3-bedroom"`, emoji `"3 🛏"` / `"2 🛁"`, `sqft`, `acres`, `custom home`, `big yard`, `manufactured`) and price via `defaultPriceForMarket(..., specs)` + `roundToMeaningfulRent()` (classic `*95/*75/*50/*25` endings, `>= $1095`).
+- **Hashtags:** Always **exactly 5 hashtags** for TikTok (`[cityTag, slot2Tour, slot3Intent, slot4NeighborhoodOrAlt, slot5StateOrSecondChance]`), rotated via `selectRotatedHashtags()` using `lastSet` exclusion + `seedOffset`.
+
+## 5. Auto-Delete, Buffer API & Verification Rules
+- **Post-publish cleanup:** `reconcilePublishedBufferPosts()` (`server/bufferService.ts`) and `fetchTikTokPublishStatus()` (`server/tiktokDrafts.ts`) run every 60s and delete **both** `object_key` and `prepared_object_key` once published, preserving permanent dedup tombstones.
+- **Buffer GraphQL trap:** `filter: { status: [scheduled] }` **MUST** use an unquoted GraphQL enum literal (`scheduled`, NOT `"scheduled"`).
+- **One-off `tsx -e` trap:** Wrap async code in `async function main()` (no top-level `await` in CJS eval mode).
+- **Secrets & Git:** NEVER commit `.env`, API keys, Supabase keys, Buffer keys, or GitHub PATs. Never persist PATs in `.git/config`. Always run `npm run lint` (`tsc --noEmit`) and `npm run build` (`vite build`) before pushing.

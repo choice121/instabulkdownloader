@@ -49,7 +49,9 @@ When this repository is pushed to GitHub and imported into a new **Google AI Stu
 
 ## Documentation
 
-- **[`docs/COMPLETE_SETUP_GUIDE.md`](./docs/COMPLETE_SETUP_GUIDE.md)** — **Master handbook**: permanent GitHub/host auto-sync architecture, Supabase setup, Buffer API & 3-channel auto-posting, TikTok Developer Portal & legal pages walkthrough, Apify encrypted vault, Property Post Studio, FFmpeg prep, and daily workflow.
+- **[`AGENTS.md`](./AGENTS.md)** — **Start here for any AI agent**: non-negotiable guardrails, active channels, video quality rules, compliance rules, and verification checklist.
+- **[`docs/AI_OPERATIONS_PLAYBOOK.md`](./docs/AI_OPERATIONS_PLAYBOOK.md)** — **Complete AI & Operator Training Manual**: step-by-step daily workflow, 3+2 intent split & geo-pods, 5-slot hashtag rotation, property spec parsing & pricing formula, oldest-vs-newest video editing & safety shield, high-quality encoding spec (`1080×1920`, Lanczos, CRF 18, `medium`, BT.709, `48 kHz 192k` AAC), auto-delete cleanup, and Buffer GraphQL recipes.
+- **[`docs/COMPLETE_SETUP_GUIDE.md`](./docs/COMPLETE_SETUP_GUIDE.md)** — **Master setup handbook**: permanent GitHub/host auto-sync architecture, Supabase setup, Buffer API & 3-channel auto-posting, TikTok Developer Portal & legal pages walkthrough, Apify encrypted vault, and portable deployment.
 - **[`docs/CLOUD_VAULT.md`](./docs/CLOUD_VAULT.md)** — Zero-phone-storage Cloud Video Vault setup, deduplication, mobile Share Sheet handoff, and TikTok Inbox API details.
 - **[`docs/DOWNLOAD_SYSTEM.md`](./docs/DOWNLOAD_SYSTEM.md)** — End-to-end download pipeline engineering reference (extraction, mute-by-default policy, hardlink caching, ZIP splitting, Range streaming, and tests).
 - **[`docs/SUPABASE_SYNC.md`](./docs/SUPABASE_SYNC.md)** — Isolated `mba` PostgreSQL schema, RLS guarantees, and cross-device cloud sync setup.

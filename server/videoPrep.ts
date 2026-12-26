@@ -151,13 +151,26 @@ export async function preparePropertyVideoAsset(input: {
     const safeCropX = Math.max(0, Math.min(slackX, cropX));
     const safeCropY = Math.max(0, Math.min(slackY, cropY));
 
+    const minSourceDim = probe.width > 0 && probe.height > 0 ? Math.min(probe.width, probe.height) : 1080;
+    const sourceFps = probe.fps > 0 ? probe.fps : 30;
+    const targetFps = sourceFps >= 48 ? 60 : 30;
+    const h264Level = targetFps >= 60 ? '4.2' : '4.1';
+    const bitsPerPixelPerFrame =
+      probe.width > 0 && probe.height > 0 && sourceFps > 0 && probe.bitRate > 0
+        ? probe.bitRate / (probe.width * probe.height * sourceFps)
+        : 0;
+    const isOlderOrSoftSource =
+      minSourceDim < 900 || (bitsPerPixelPerFrame > 0 && bitsPerPixelPerFrame < 0.06);
+    const isHdrSource =
+      probe.colorTransfer === 'smpte2084' || probe.colorTransfer === 'arib-std-b67';
+
     const filterStages: string[] = [];
     let currentLabel = '[0:v]';
 
     if (isLandscape) {
       filterStages.push(
-        `[0:v]scale=1080:1920:force_original_aspect_ratio=increase,boxblur=24:6,crop=1080:1920[bg]`,
-        `[0:v]scale=1080:1920:force_original_aspect_ratio=decrease[fg]`,
+        `[0:v]scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,boxblur=24:6,crop=1080:1920[bg]`,
+        `[0:v]scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos[fg]`,
         zoomFactor > 1.005
           ? `[bg][fg]overlay=(W-w)/2:(H-h)/2,scale=${scaledW}:${scaledH}:flags=lanczos,crop=1080:1920:${safeCropX}:${safeCropY},setsar=1[scaled]`
           : `[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[scaled]`
@@ -167,7 +180,7 @@ export async function preparePropertyVideoAsset(input: {
       filterStages.push(
         zoomFactor > 1.005
           ? `[0:v]scale=${scaledW}:${scaledH}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920:${safeCropX}:${safeCropY},setsar=1[scaled]`
-          : `[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1[scaled]`
+          : `[0:v]scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920,setsar=1[scaled]`
       );
       currentLabel = '[scaled]';
     }
@@ -179,11 +192,20 @@ export async function preparePropertyVideoAsset(input: {
     if (Math.abs(speedFactor - 1) > 0.005) {
       toneFilters.push(`setpts=PTS/${speedFactor.toFixed(4)}`);
     }
+    // Adaptive restoration: gently denoise + sharpen older/low-bitrate clips; keep newer 1080p clips crisp & natural
+    if (isOlderOrSoftSource) {
+      toneFilters.push('hqdn3d=1.2:0.9:3.0:2.2');
+    }
     if (refresh) {
-      const contrast = (1.02 + ((seedHash % 4) * 0.008)).toFixed(3);
-      const saturation = (1.02 + (((seedHash >> 2) % 4) * 0.009)).toFixed(3);
-      const brightness = (((seedHash >> 5) % 3) * 0.006 - 0.004).toFixed(3);
-      toneFilters.push(`eq=contrast=${contrast}:saturation=${saturation}:brightness=${brightness}`, 'unsharp=3:3:0.35:3:3:0.0');
+      const contrast = (1.016 + ((seedHash % 4) * 0.006)).toFixed(3);
+      const saturation = (1.018 + (((seedHash >> 2) % 4) * 0.007)).toFixed(3);
+      const brightness = (((seedHash >> 5) % 3) * 0.005 - 0.003).toFixed(3);
+      toneFilters.push(
+        `eq=contrast=${contrast}:saturation=${saturation}:brightness=${brightness}`,
+        isOlderOrSoftSource ? 'cas=strength=0.30' : 'cas=strength=0.16'
+      );
+    } else if (isOlderOrSoftSource) {
+      toneFilters.push('cas=strength=0.28');
     }
 
     // If source clip showed opening lower-third California text risk, anchor an opaque frosted dark card for first 6.5s
@@ -230,6 +252,7 @@ export async function preparePropertyVideoAsset(input: {
       args.push('-t', clipDuration.toFixed(2));
     }
 
+    const maxRateK = targetFps >= 60 ? 12000 : 10000;
     args.push(
       '-filter_complex',
       filterComplex,
@@ -240,18 +263,29 @@ export async function preparePropertyVideoAsset(input: {
       '-c:v',
       'libx264',
       '-preset',
-      'veryfast',
+      'medium',
       '-crf',
-      '23',
+      '18',
+      '-profile:v',
+      'high',
+      '-level:v',
+      h264Level,
       '-maxrate',
-      '4500k',
+      `${maxRateK}k`,
       '-bufsize',
-      '9000k',
+      `${maxRateK * 2}k`,
       '-pix_fmt',
       'yuv420p',
       '-r',
-      '30'
+      String(targetFps),
+      '-g',
+      String(targetFps * 2),
+      '-keyint_min',
+      String(targetFps)
     );
+    if (!isHdrSource) {
+      args.push('-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709');
+    }
 
     const effectiveAudioMode =
       input.plan.muteAudio || input.plan.audioRemixMode === 'mute' || guard.forceMuteAudio
@@ -263,18 +297,18 @@ export async function preparePropertyVideoAsset(input: {
     } else if (effectiveAudioMode === 'unique_remix') {
       const pitchShift = 1.018 + ((seedHash % 7) * 0.002);
       const tempoAdjust = Math.max(0.92, Math.min(1.12, speedFactor / pitchShift));
-      const shiftedRate = Math.round(44100 * pitchShift);
+      const shiftedRate = Math.round(48000 * pitchShift);
       args.push(
         '-map',
         '0:a?',
         '-af',
-        `aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,asetrate=${shiftedRate},aresample=44100,atempo=${tempoAdjust.toFixed(4)},loudnorm=I=-14:TP=-1.5:LRA=11`,
+        `aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,asetrate=${shiftedRate},aresample=48000,atempo=${tempoAdjust.toFixed(4)},loudnorm=I=-14:TP=-1.5:LRA=11`,
         '-c:a',
         'aac',
         '-b:a',
-        '128k',
+        '192k',
         '-ar',
-        '44100',
+        '48000',
         '-ac',
         '2'
       );
@@ -288,9 +322,9 @@ export async function preparePropertyVideoAsset(input: {
         '-c:a',
         'aac',
         '-b:a',
-        '128k',
+        '192k',
         '-ar',
-        '44100',
+        '48000',
         '-ac',
         '2'
       );
@@ -299,7 +333,7 @@ export async function preparePropertyVideoAsset(input: {
     args.push('-movflags', '+faststart', outPath);
 
     try {
-      await execFileAsync(FFMPEG_BIN, args, { timeout: 120_000, maxBuffer: 4 * 1024 * 1024 });
+      await execFileAsync(FFMPEG_BIN, args, { timeout: 180_000, maxBuffer: 4 * 1024 * 1024 });
     } catch (err) {
       const msg = err instanceof Error ? sanitizeProcessingError(err.message) : 'FFmpeg processing failed';
       throw new Error(`Could not render prepared video: ${msg}`);
@@ -315,38 +349,42 @@ export async function preparePropertyVideoAsset(input: {
     if (existing.storageProvider === 'supabase' && outProbe.fileSizeBytes > SUPABASE_SAFE_MAX_BYTES) {
       const compactPath = path.join(workDir, 'prepared_compact.mp4');
       const dur = Math.max(5, outProbe.durationSec || duration);
-      const targetVideoKbps = Math.max(900, Math.min(3500, Math.floor(((40 * 1024 * 1024 * 8) / dur - 128000) / 1000)));
-      await execFileAsync(
-        FFMPEG_BIN,
-        [
-          '-y',
-          '-hide_banner',
-          '-threads',
-          '2',
-          '-i',
-          outPath,
-          '-map_metadata',
-          '-1',
-          '-c:v',
-          'libx264',
-          '-preset',
-          'veryfast',
-          '-b:v',
-          `${targetVideoKbps}k`,
-          '-maxrate',
-          `${targetVideoKbps}k`,
-          '-bufsize',
-          `${targetVideoKbps * 2}k`,
-          '-pix_fmt',
-          'yuv420p',
-          '-c:a',
-          'copy',
-          '-movflags',
-          '+faststart',
-          compactPath,
-        ],
-        { timeout: 120_000, maxBuffer: 4 * 1024 * 1024 }
-      );
+      const targetVideoKbps = Math.max(1500, Math.min(8000, Math.floor(((40 * 1024 * 1024 * 8) / dur - 192000) / 1000)));
+      const compactArgs = [
+        '-y',
+        '-hide_banner',
+        '-threads',
+        '2',
+        '-i',
+        outPath,
+        '-map_metadata',
+        '-1',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'medium',
+        '-profile:v',
+        'high',
+        '-level:v',
+        h264Level,
+        '-b:v',
+        `${targetVideoKbps}k`,
+        '-maxrate',
+        `${targetVideoKbps}k`,
+        '-bufsize',
+        `${targetVideoKbps * 2}k`,
+        '-pix_fmt',
+        'yuv420p',
+        '-c:a',
+        'copy',
+        '-movflags',
+        '+faststart',
+      ];
+      if (!isHdrSource) {
+        compactArgs.push('-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709');
+      }
+      compactArgs.push(compactPath);
+      await execFileAsync(FFMPEG_BIN, compactArgs, { timeout: 180_000, maxBuffer: 4 * 1024 * 1024 });
       const compactProbe = await probeMediaDetailed(compactPath);
       if (compactProbe.hasVideo && compactProbe.fileSizeBytes > 0) {
         await fs.promises.rename(compactPath, outPath);

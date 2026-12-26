@@ -7,6 +7,7 @@ import {
   fetchCloudVaultObjectStream,
   getCloudVaultAssetById,
   updateCloudVaultAssetFields,
+  updateCloudVaultAssetStatus,
 } from './cloudVault';
 import { recordRotationUsed } from './postComposer';
 import { isSupabaseConfigured } from './supabaseSync';
@@ -512,4 +513,144 @@ export async function scheduleBufferVideoPost(input: {
     }).catch(() => {});
     throw new Error(msg);
   }
+}
+
+export async function editBufferScheduledPost(input: {
+  bufferPostId: string;
+  dueAtMs?: number;
+  text?: string;
+}): Promise<{ id: string; status?: string; dueAt?: string }> {
+  const { apiKey } = await resolveBufferApiKey();
+  if (!apiKey) throw new Error('Buffer API key not configured.');
+
+  const payloadInput: Record<string, unknown> = { id: input.bufferPostId };
+  if (typeof input.text === 'string' && input.text.trim()) {
+    payloadInput.text = input.text.trim();
+  }
+  if (typeof input.dueAtMs === 'number' && Number.isFinite(input.dueAtMs)) {
+    payloadInput.dueAt = new Date(Math.max(Date.now() + 60_000, input.dueAtMs)).toISOString();
+    payloadInput.mode = 'customScheduled';
+  }
+
+  const mutation = `mutation EditScheduledPost($input: EditPostInput!) {
+    editPost(input: $input) {
+      __typename
+      ... on PostActionSuccess {
+        post {
+          id
+          status
+          dueAt
+        }
+      }
+      ... on MutationError {
+        message
+      }
+    }
+  }`;
+  const data = await bufferGraphql<{
+    editPost?: {
+      __typename?: string;
+      post?: { id: string; status?: string; dueAt?: string };
+      message?: string;
+    };
+  }>(apiKey, mutation, { input: payloadInput });
+  if (!data.editPost?.post?.id) {
+    throw new Error(data.editPost?.message || `Buffer editPost failed (${data.editPost?.__typename || 'unknown'})`);
+  }
+  return data.editPost.post;
+}
+
+export async function deleteBufferScheduledPost(bufferPostId: string): Promise<boolean> {
+  const { apiKey } = await resolveBufferApiKey();
+  if (!apiKey) throw new Error('Buffer API key not configured.');
+
+  const mutation = `mutation DeleteScheduledPost($input: DeletePostInput!) {
+    deletePost(input: $input) {
+      __typename
+      ... on DeletePostSuccess {
+        id
+      }
+      ... on VoidMutationError {
+        message
+      }
+    }
+  }`;
+  const data = await bufferGraphql<{
+    deletePost?: { __typename?: string; id?: string; message?: string };
+  }>(apiKey, mutation, { input: { id: bufferPostId } });
+  if (data.deletePost?.__typename === 'DeletePostSuccess') return true;
+  throw new Error(data.deletePost?.message || 'Buffer deletePost failed.');
+}
+
+/**
+ * Checks scheduled Buffer posts that are past/due and automatically deletes both raw & prepared
+ * video blobs from Cloud Storage once Buffer confirms status === 'sent', keeping the permanent dedup record.
+ */
+export async function reconcilePublishedBufferPosts(): Promise<{
+  checked: number;
+  cleaned: number;
+  errors: number;
+}> {
+  const { apiKey } = await resolveBufferApiKey();
+  const db = getDb();
+  if (!apiKey || !db) return { checked: 0, cleaned: 0, errors: 0 };
+
+  const cutoffMs = Date.now() + 2 * 60 * 1000;
+  const { data, error } = await db
+    .from('cloud_assets')
+    .select('id, buffer_post_id, scheduled_for, status, file_deleted_at')
+    .eq('publish_channel', 'buffer')
+    .neq('status', 'posted')
+    .not('buffer_post_id', 'is', null)
+    .is('file_deleted_at', null)
+    .lte('scheduled_for', cutoffMs)
+    .limit(20);
+
+  if (error || !Array.isArray(data) || data.length === 0) {
+    return { checked: 0, cleaned: 0, errors: 0 };
+  }
+
+  let checked = 0;
+  let cleaned = 0;
+  let errors = 0;
+  const query = `query GetPostStatus($input: PostInput!) {
+    post(input: $input) {
+      id
+      status
+      sentAt
+      error {
+        message
+      }
+    }
+  }`;
+
+  for (const row of data as Array<{ id: string; buffer_post_id: string | null }>) {
+    if (!row.buffer_post_id) continue;
+    checked += 1;
+    try {
+      const res = await bufferGraphql<{
+        post?: { id?: string; status?: string; sentAt?: string | null; error?: { message?: string } | null } | null;
+      }>(apiKey, query, { input: { id: row.buffer_post_id } });
+
+      const status = String(res.post?.status || '').toLowerCase();
+      if (status === 'sent') {
+        await updateCloudVaultAssetStatus(row.id, 'posted', { deleteFile: true });
+        await updateCloudVaultAssetFields(row.id, {
+          buffer_status: 'sent',
+          buffer_error: null,
+        });
+        cleaned += 1;
+      } else if (status === 'error') {
+        await updateCloudVaultAssetFields(row.id, {
+          buffer_status: 'error',
+          buffer_error: (res.post?.error?.message || 'Buffer reported a publish error.').slice(0, 500),
+        });
+        errors += 1;
+      }
+    } catch {
+      errors += 1;
+    }
+  }
+
+  return { checked, cleaned, errors };
 }

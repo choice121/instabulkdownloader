@@ -10,7 +10,9 @@ import {
   fetchCloudVaultObjectStream,
   getCloudVaultAssetById,
   updateCloudVaultAssetFields,
+  updateCloudVaultAssetStatus,
 } from './cloudVault';
+import { reconcilePublishedBufferPosts } from './bufferService';
 import { recordRotationUsed } from './postComposer';
 import { isSupabaseConfigured } from './supabaseSync';
 
@@ -741,13 +743,9 @@ export async function fetchTikTokPublishStatus(assetId: string): Promise<{
   let updated = asset;
 
   if (statusText === 'PUBLISH_COMPLETE') {
-    const now = Date.now();
     updated =
-      (await updateCloudVaultAssetFields(asset.id, {
-        status: 'posted',
-        posted_at: asset.postedAt || now,
-        tiktok_last_error: null,
-      })) || asset;
+      (await updateCloudVaultAssetStatus(asset.id, 'posted', { deleteFile: true })) || asset;
+    await updateCloudVaultAssetFields(asset.id, { tiktok_last_error: null }).catch(() => {});
   } else if (statusText === 'FAILED' && failReason) {
     updated =
       (await updateCloudVaultAssetFields(asset.id, {
@@ -799,6 +797,23 @@ export async function runDueScheduledDispatches(): Promise<void> {
         });
       } catch {
         // Error already persisted on row by sendCloudAssetToTikTokDrafts
+      }
+    }
+    // Auto-delete cloud video files once Buffer confirms a scheduled post is 'sent'
+    await reconcilePublishedBufferPosts().catch(() => {});
+
+    // Also auto-check sent TikTok Inbox items and delete cloud blobs once PUBLISH_COMPLETE
+    const { data: sentTt } = await db
+      .from('cloud_assets')
+      .select('id')
+      .eq('publish_channel', 'tiktok_inbox')
+      .neq('status', 'posted')
+      .not('tiktok_publish_id', 'is', null)
+      .is('file_deleted_at', null)
+      .limit(10);
+    if (Array.isArray(sentTt)) {
+      for (const row of sentTt as Array<{ id: string }>) {
+        await fetchTikTokPublishStatus(row.id).catch(() => {});
       }
     }
   } finally {

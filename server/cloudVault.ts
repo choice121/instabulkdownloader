@@ -669,8 +669,12 @@ export async function updateCloudVaultAssetStatus(
   if (options?.deleteFile && existing.fileAvailable) {
     if (existing.storageProvider === 'r2') {
       await deleteFromR2(existing.objectKey);
+      if (existing.preparedObjectKey) await deleteFromR2(existing.preparedObjectKey).catch(() => {});
     } else {
       await deleteFromSupabaseStorage(existing.storageBucket, existing.objectKey);
+      if (existing.preparedObjectKey) {
+        await deleteFromSupabaseStorage(existing.storageBucket, existing.preparedObjectKey).catch(() => {});
+      }
     }
     patch.file_deleted_at = now;
   }

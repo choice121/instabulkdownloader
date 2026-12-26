@@ -492,14 +492,33 @@ const FB_TRUST_SIGNALS = [
   'Available options nearby.',
 ];
 
-const DISCOVERY_TAGS_SLOT2 = ['#ApartmentTour', '#HouseHunting', '#HomeTour', '#ApartmentHunting'];
-const INTENT_TAGS_SLOT3 = ['#HouseHunting', '#RentalHomes', '#ApartmentHunting', '#RentalLiving'];
-const BROAD_TAGS_SLOT5 = ['#RentalHomes', '#ApartmentsForRent', '#Rentals', '#HomeSearch'];
+const DISCOVERY_TAGS_SLOT2 = [
+  '#HouseTour',
+  '#ApartmentTour',
+  '#HomeWalkthrough',
+  '#PropertyTour',
+  '#HomeTour',
+];
+const INTENT_TAGS_SLOT3 = [
+  '#RentalProperty',
+  '#HouseHunting',
+  '#AvailableNow',
+  '#RentalLiving',
+  '#ApartmentHunting',
+];
+const BROAD_TAGS_SLOT5 = [
+  '#LocalRentals',
+  '#RentalHomes',
+  '#ApartmentsForRent',
+  '#CityLiving',
+];
 const SECOND_CHANCE_SEARCH_TAGS = [
+  '#SecondChanceHousing',
+  '#FlexibleLease',
   '#SecondChanceRentals',
+  '#SecondChanceLeasing',
+  '#FreshStartRentals',
   '#FlexibleRentals',
-  '#SecondChanceApartments',
-  '#RentAgain',
 ];
 
 const OVERLAY_LAYOUTS: OverlayLayoutCode[] = ['A', 'B', 'C', 'D'];
@@ -767,22 +786,46 @@ function selectRotatedHashtags(
   market: CityMarketPreset,
   neighborhood: string,
   recentSets: string[][],
-  intentMode: 'discovery' | 'second_chance' = 'discovery'
+  intentMode: 'discovery' | 'second_chance' = 'discovery',
+  seedOffset = 0
 ): string[] {
   const prevKeys = new Set(recentSets.slice(0, 6).map((arr) => arr.join(' ').toLowerCase()));
+  const lastSet = new Set((recentSets[0] || []).map((t) => t.toLowerCase()));
   const slot1 = market.cityTag;
-  const neighTag = neighborhood
+  const customNeighTag = neighborhood
     ? `#${neighborhood.replace(/^#/, '').replace(/[^a-zA-Z0-9]+/g, '')}`
     : '';
+  const slot4Options =
+    customNeighTag && customNeighTag.length > 2
+      ? [customNeighTag]
+      : [...(market.neighborhoods || []), market.altCityTag, market.stateTag].filter(
+          (t, i, arr) => Boolean(t) && t !== slot1 && arr.indexOf(t) === i
+        );
 
-  for (let offset = 0; offset < 12; offset += 1) {
-    const slot2 = DISCOVERY_TAGS_SLOT2[(recentSets.length + offset) % DISCOVERY_TAGS_SLOT2.length];
-    const slot3Pool = INTENT_TAGS_SLOT3.filter((t) => t !== slot2);
-    const slot3 = slot3Pool[(recentSets.length + offset) % slot3Pool.length] || '#RentalHomes';
-    const slot4 = neighTag && neighTag.length > 2 ? neighTag : offset % 3 === 1 ? market.altCityTag : market.stateTag;
-    const slot5Source = intentMode === 'second_chance' ? SECOND_CHANCE_SEARCH_TAGS : BROAD_TAGS_SLOT5;
-    const slot5Pool = slot5Source.filter((t) => t !== slot2 && t !== slot3 && t !== slot4);
-    const slot5 = slot5Pool[(recentSets.length + offset) % slot5Pool.length] || slot5Source[0];
+  const cityHash = Array.from(market.city).reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+  const startIdx = Math.abs(seedOffset + cityHash + recentSets.length);
+
+  for (let offset = 0; offset < 24; offset += 1) {
+    const idx = startIdx + offset;
+    const s2Pool =
+      offset < 12 ? DISCOVERY_TAGS_SLOT2.filter((t) => !lastSet.has(t.toLowerCase())) : DISCOVERY_TAGS_SLOT2;
+    const slot2 = (s2Pool.length > 0 ? s2Pool : DISCOVERY_TAGS_SLOT2)[idx % Math.max(1, s2Pool.length || DISCOVERY_TAGS_SLOT2.length)];
+
+    const s3Base = INTENT_TAGS_SLOT3.filter((t) => t !== slot2);
+    const s3Pool = offset < 12 ? s3Base.filter((t) => !lastSet.has(t.toLowerCase())) : s3Base;
+    const slot3 = (s3Pool.length > 0 ? s3Pool : s3Base)[(idx + offset * 2) % Math.max(1, s3Pool.length || s3Base.length)] || '#RentalProperty';
+
+    const s4Pool = offset < 12 ? slot4Options.filter((t) => !lastSet.has(t.toLowerCase())) : slot4Options;
+    const slot4 = (s4Pool.length > 0 ? s4Pool : slot4Options)[idx % Math.max(1, s4Pool.length || slot4Options.length)] || market.stateTag;
+
+    const slot5Base = (
+      intentMode === 'second_chance'
+        ? SECOND_CHANCE_SEARCH_TAGS
+        : [market.stateTag, ...BROAD_TAGS_SLOT5].filter((t, i, arr) => arr.indexOf(t) === i)
+    ).filter((t) => t !== slot1 && t !== slot2 && t !== slot3 && t !== slot4);
+    const s5Pool = offset < 12 ? slot5Base.filter((t) => !lastSet.has(t.toLowerCase())) : slot5Base;
+    const slot5 = (s5Pool.length > 0 ? s5Pool : slot5Base)[idx % Math.max(1, s5Pool.length || slot5Base.length)] || slot5Base[0];
+
     const candidate = [slot1, slot2, slot3, slot4, slot5];
     if (!prevKeys.has(candidate.join(' ').toLowerCase())) {
       return candidate;
@@ -791,10 +834,10 @@ function selectRotatedHashtags(
 
   return [
     slot1,
-    '#ApartmentTour',
-    '#HouseHunting',
-    neighTag || market.stateTag,
-    intentMode === 'second_chance' ? '#SecondChanceRentals' : '#RentalHomes',
+    '#HouseTour',
+    '#RentalProperty',
+    slot4Options[0] || market.altCityTag || market.stateTag,
+    intentMode === 'second_chance' ? '#SecondChanceHousing' : '#LocalRentals',
   ];
 }
 
@@ -982,7 +1025,8 @@ export async function generatePropertyPostPlan(input: {
 
   const pinnedComment = pickNextFromPool(PINNED_COMMENT_POOL, rot.last_pinned_comment);
   const neighborhood = String(input.neighborhood || '').trim();
-  const hashtags = selectRotatedHashtags(market, neighborhood, rot.recent_hashtag_sets, resolvedIntent);
+  const tagSeed = (typeof input.slotIndexInDay === 'number' ? input.slotIndexInDay * 3 : 0) + (rot.okc_counter || 0);
+  const hashtags = selectRotatedHashtags(market, neighborhood, rot.recent_hashtag_sets, resolvedIntent, tagSeed);
 
   const overlay = buildOverlayLines({
     layout,

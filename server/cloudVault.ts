@@ -14,12 +14,18 @@ import type {
   InstagramMediaItem,
   MasteringOptions,
   PlatformType,
+  PropertyPostPlan,
   YouTubeFormat,
   YouTubeQuality,
 } from '../src/types/instagram';
 import { isAllowedInstagramMediaUrl, resolveInstagramItemsMedia } from './instagramService';
 import { masterMediaFile, normalizeMasteringOptions } from './mediaMaster';
-import { isSupabaseConfigured, upsertDownloadedInCloud } from './supabaseSync';
+import {
+  isSupabaseConfigured,
+  setCloudCredential,
+  upsertDownloadedInCloud,
+  upsertLocalEnvVars,
+} from './supabaseSync';
 import { resolveTikTokNoWatermarkUrls } from './tiktokService';
 import { resolveYouTubeMediaUrls } from './youtubeService';
 import { downloadWithYtdlpToFile } from './ytdlpEngine';
@@ -55,6 +61,15 @@ interface CloudAssetRow {
   tiktok_sent_at?: number | null;
   tiktok_send_status?: 'idle' | 'sending' | 'sent' | 'error' | null;
   tiktok_last_error?: string | null;
+  post_plan_json?: PropertyPostPlan | null;
+  scheduled_for?: number | null;
+  publish_channel?: 'buffer' | 'tiktok_inbox' | null;
+  buffer_post_id?: string | null;
+  buffer_channel_id?: string | null;
+  buffer_status?: 'scheduled' | 'sent' | 'error' | null;
+  buffer_error?: string | null;
+  prepared_object_key?: string | null;
+  prepared_at?: number | null;
 }
 
 const vaultJobs = new Map<string, CloudVaultJobStatus>();
@@ -153,6 +168,15 @@ function rowToAsset(row: CloudAssetRow): CloudVaultAsset {
     tiktokSentAt: row.tiktok_sent_at ? Number(row.tiktok_sent_at) : null,
     tiktokSendStatus: row.tiktok_send_status || null,
     tiktokLastError: row.tiktok_last_error || null,
+    preparedObjectKey: row.prepared_object_key || null,
+    preparedAt: row.prepared_at ? Number(row.prepared_at) : null,
+    scheduledFor: row.scheduled_for ? Number(row.scheduled_for) : null,
+    publishChannel: row.publish_channel || null,
+    bufferPostId: row.buffer_post_id || null,
+    bufferChannelId: row.buffer_channel_id || null,
+    bufferStatus: row.buffer_status || null,
+    bufferError: row.buffer_error || null,
+    postPlan: row.post_plan_json || null,
   };
 }
 
@@ -486,24 +510,18 @@ export async function connectCloudflareR2(input: {
   process.env.CLOUDFLARE_ACCOUNT_ID = accountId;
   process.env.CLOUDFLARE_R2_BUCKET = bucket;
 
-  try {
-    const envPath = path.resolve(process.cwd(), '.env');
-    const existing = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
-    const kept = existing
-      .split(/\r?\n/)
-      .filter(
-        (l) =>
-          l.trim() &&
-          !l.startsWith('CLOUDFLARE_API_TOKEN=') &&
-          !l.startsWith('CLOUDFLARE_ACCOUNT_ID=') &&
-          !l.startsWith('CLOUDFLARE_R2_BUCKET=')
-      );
-    kept.push(`CLOUDFLARE_ACCOUNT_ID=${accountId}`);
-    kept.push(`CLOUDFLARE_API_TOKEN=${token}`);
-    kept.push(`CLOUDFLARE_R2_BUCKET=${bucket}`);
-    fs.writeFileSync(envPath, `${kept.join('\n')}\n`, 'utf8');
-  } catch {
-    // ignore read-only FS
+  upsertLocalEnvVars({
+    CLOUDFLARE_ACCOUNT_ID: accountId,
+    CLOUDFLARE_API_TOKEN: token,
+    CLOUDFLARE_R2_BUCKET: bucket,
+  });
+
+  if (isSupabaseConfigured()) {
+    await setCloudCredential('cloudflare_r2', {
+      apiToken: token,
+      accountId,
+      bucket,
+    }).catch(() => {});
   }
 
   return getCloudVaultStatus(true);
@@ -564,15 +582,51 @@ export async function getCloudVaultAssetById(id: string): Promise<CloudVaultAsse
 
 export async function fetchCloudVaultObjectStream(
   asset: CloudVaultAsset,
-  rangeHeader?: string
+  rangeHeader?: string,
+  options?: { useRaw?: boolean }
 ): Promise<Response> {
   if (!asset.fileAvailable) {
     throw new Error('Video file was removed from cloud storage (dedup record preserved).');
   }
+  const activeKey = !options?.useRaw && asset.preparedObjectKey ? asset.preparedObjectKey : asset.objectKey;
   if (asset.storageProvider === 'r2') {
-    return fetchFromR2(asset.objectKey, rangeHeader);
+    return fetchFromR2(activeKey, rangeHeader);
   }
-  return fetchFromSupabaseStorage(asset.storageBucket, asset.objectKey, rangeHeader);
+  return fetchFromSupabaseStorage(asset.storageBucket, activeKey, rangeHeader);
+}
+
+export async function uploadFileToCloudVaultStorage(input: {
+  provider: 'r2' | 'supabase';
+  bucket: string;
+  objectKey: string;
+  filePath: string;
+  mimeType: string;
+}): Promise<void> {
+  if (input.provider === 'r2') {
+    await uploadToR2(input.objectKey, input.filePath, input.mimeType);
+  } else {
+    await uploadToSupabaseStorage(input.bucket, input.objectKey, input.filePath, input.mimeType);
+  }
+}
+
+export async function updateCloudVaultAssetFields(
+  id: string,
+  patch: Record<string, unknown>
+): Promise<CloudVaultAsset | null> {
+  const clients = getSupabaseClients();
+  if (!clients) throw new Error('Supabase is not configured.');
+  const { data, error } = await clients.db
+    .from('cloud_assets')
+    .update({
+      ...patch,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', id)
+    .select('*')
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data) return null;
+  return rowToAsset(data as CloudAssetRow);
 }
 
 export async function updateCloudVaultAssetStatus(
@@ -646,8 +700,10 @@ export async function deleteCloudVaultAssetFile(id: string): Promise<CloudVaultA
   if (existing.fileAvailable) {
     if (existing.storageProvider === 'r2') {
       await deleteFromR2(existing.objectKey);
+      if (existing.preparedObjectKey) await deleteFromR2(existing.preparedObjectKey).catch(() => {});
     } else {
       await deleteFromSupabaseStorage(existing.storageBucket, existing.objectKey);
+      if (existing.preparedObjectKey) await deleteFromSupabaseStorage(existing.storageBucket, existing.preparedObjectKey).catch(() => {});
     }
   }
 

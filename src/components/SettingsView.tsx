@@ -21,6 +21,7 @@ import { MasteringControls } from './MasteringControls';
 import { ThemeControls } from './ThemeControls';
 import { PATH_TEMPLATE_PRESETS } from '../lib/templates';
 import type {
+  BufferStatus,
   CloudVaultStatus,
   ColorMode,
   ExportDestination,
@@ -106,6 +107,11 @@ export function SettingsView({
   const [ttMsg, setTtMsg] = useState<string | null>(null);
   const [copiedTtUri, setCopiedTtUri] = useState(false);
   const ttPopupRef = useRef<Window | null>(null);
+  const [bufStatus, setBufStatus] = useState<BufferStatus | null>(null);
+  const [showBufSetup, setShowBufSetup] = useState(false);
+  const [bufKeyInput, setBufKeyInput] = useState('');
+  const [bufBusy, setBufBusy] = useState(false);
+  const [bufMsg, setBufMsg] = useState<string | null>(null);
 
   const loadVaultStatus = useCallback(async () => {
     try {
@@ -195,9 +201,60 @@ export function SettingsView({
     }
   }, []);
 
+  const loadBufferStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/v1/buffer/status');
+      if (!res.ok) return;
+      const data = (await res.json()) as BufferStatus;
+      setBufStatus(data);
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
   useEffect(() => {
     void loadTikTokStatus();
-  }, [loadTikTokStatus]);
+    void loadBufferStatus();
+  }, [loadTikTokStatus, loadBufferStatus]);
+
+  const handleSaveBufferKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!bufKeyInput.trim()) return;
+    setBufBusy(true);
+    setBufMsg(null);
+    try {
+      const res = await fetch('/api/v1/buffer/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiKey: bufKeyInput.trim() }),
+      });
+      const data = (await res.json()) as BufferStatus & { error?: string };
+      if (!res.ok) throw new Error(data.error || 'Could not verify Buffer API key.');
+      setBufStatus(data);
+      setBufKeyInput('');
+      setShowBufSetup(false);
+      setBufMsg(`Connected Buffer! Found ${data.channels.length} channel(s).`);
+    } catch (err) {
+      setBufMsg(err instanceof Error ? err.message : 'Failed to connect Buffer.');
+    } finally {
+      setBufBusy(false);
+    }
+  };
+
+  const handleDisconnectBuffer = async () => {
+    setBufBusy(true);
+    setBufMsg(null);
+    try {
+      const res = await fetch('/api/v1/buffer/config', { method: 'DELETE' });
+      const data = (await res.json()) as BufferStatus;
+      if (res.ok) setBufStatus(data);
+      setBufMsg('Disconnected Buffer API key.');
+    } catch {
+      setBufMsg('Failed to disconnect Buffer.');
+    } finally {
+      setBufBusy(false);
+    }
+  };
 
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
@@ -319,6 +376,7 @@ export function SettingsView({
         error?: string;
         apify?: { activeTokens?: number; totalTokens?: number };
         supabase?: { connected?: boolean; schema?: string; counts?: { profiles?: number } };
+        credentialsSynced?: { bufferHydrated?: boolean; tiktokHydrated?: boolean; r2Hydrated?: boolean };
       };
       if (!res.ok) throw new Error(data.error || 'Failed to connect Supabase');
       setSbManagementToken('');
@@ -326,15 +384,21 @@ export function SettingsView({
       setShowSupabaseSetup(false);
       const tokenCount = data.apify?.totalTokens ?? 0;
       const profileCount = data.supabase?.counts?.profiles ?? 0;
+      const extra: string[] = [];
+      if (data.credentialsSynced?.bufferHydrated) extra.push('Buffer');
+      if (data.credentialsSynced?.tiktokHydrated) extra.push('TikTok');
+      if (data.credentialsSynced?.r2Hydrated) extra.push('Cloudflare R2');
+      const extraText = extra.length > 0 ? ` + ${extra.join(', ')}` : '';
       setSbMsg(
-        `Connected! Auto-loaded ${tokenCount} Apify tokens and ${profileCount} saved profiles from Supabase.`
+        `Connected! Auto-loaded ${tokenCount} Apify tokens, ${profileCount} saved profiles${extraText} from Supabase.`
       );
+      await Promise.all([loadBufferStatus(), loadTikTokStatus(), loadVaultStatus()]);
       if (onSupabaseConnected) {
         await onSupabaseConnected();
       } else {
         onRefreshStatus();
       }
-      window.setTimeout(() => setSbMsg(null), 5000);
+      window.setTimeout(() => setSbMsg(null), 6000);
     } catch (err) {
       setSbMsg(err instanceof Error ? err.message : 'Failed to connect Supabase');
     } finally {
@@ -582,7 +646,8 @@ export function SettingsView({
 
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-[11px] text-[var(--text-muted)]">
-                Credentials are saved locally in .env and automatically hydrate your Apify pool + archived registry.
+                Tip: Add <code className="font-mono">SUPABASE_ACCESS_TOKEN</code> (or URL + Service Role Key) once in your host’s{' '}
+                <strong>Secrets</strong> so fresh GitHub imports auto-restore Apify, Buffer, TikTok &amp; Cloud Vault on boot.
               </p>
               <button
                 type="submit"
@@ -648,15 +713,6 @@ export function SettingsView({
             </button>
           </div>
         </div>
-
-        {vaultStatus?.r2?.needsActivation && (
-          <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300">
-            Cloudflare token is verified, but R2 isn&apos;t enabled on your account yet. Open{' '}
-            <strong>Cloudflare Dashboard → R2 Object Storage</strong> and click <strong>Enable R2</strong> once to
-            switch to 10 GB free storage with zero egress fees. Videos currently save safely to your private Supabase
-            Storage vault.
-          </div>
-        )}
 
         {cfMsg && <p className="text-[11px] font-medium text-[var(--text-primary)]">{cfMsg}</p>}
 
@@ -828,6 +884,123 @@ export function SettingsView({
                   <Trash2 className="h-3 w-3" />
                   Disconnect
                 </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Buffer Auto-Publishing (Free 3-Channel Integration) */}
+      <section className="surface-card space-y-3 rounded-xl p-4 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <Send className="h-4 w-4 accent-text" />
+            <div>
+              <h2 className="font-display text-sm font-bold text-[var(--text-primary)]">
+                Buffer Auto-Publishing (Up to 3 Free Channels)
+              </h2>
+              <p className="text-[11px] text-[var(--text-muted)]">
+                {bufStatus?.configured
+                  ? `${bufStatus.channels.length} connected channel${bufStatus.channels.length === 1 ? '' : 's'} · Key saved server-side (${bufStatus.apiKeyMasked})`
+                  : 'Connect your Buffer API key (buffer.com → Settings → API) with channels:read, posts:write & assets:write to auto-schedule TikTok & Reels.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void loadBufferStatus()}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Refresh Channels
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowBufSetup((v) => !v)}
+              className="accent-btn inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold"
+            >
+              {showBufSetup ? 'Hide Key Form' : bufStatus?.configured ? 'Update Buffer Key' : 'Connect Buffer API'}
+            </button>
+          </div>
+        </div>
+
+        {bufStatus?.error && (
+          <p className="text-[11px] font-medium text-amber-600 dark:text-amber-400">{bufStatus.error}</p>
+        )}
+        {bufMsg && <p className="text-[11px] font-medium text-[var(--text-primary)]">{bufMsg}</p>}
+
+        {(showBufSetup || !bufStatus?.configured) && (
+          <form
+            onSubmit={handleSaveBufferKey}
+            className="space-y-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="password"
+                placeholder="Paste Buffer API Key (Bearer token)"
+                value={bufKeyInput}
+                onChange={(e) => setBufKeyInput(e.target.value)}
+                className="min-w-[240px] flex-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
+              />
+              <button
+                type="submit"
+                disabled={bufBusy || !bufKeyInput.trim()}
+                className="accent-btn inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold disabled:opacity-50"
+              >
+                {bufBusy ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+                <span>{bufBusy ? 'Verifying…' : 'Verify & Save Key'}</span>
+              </button>
+              {bufStatus?.configured && (
+                <button
+                  type="button"
+                  disabled={bufBusy}
+                  onClick={() => void handleDisconnectBuffer()}
+                  className="rounded-lg border border-[var(--border-hairline)] px-2.5 py-2 text-xs font-medium text-[var(--text-secondary)] hover:border-red-500/40 hover:text-red-500"
+                >
+                  Disconnect
+                </button>
+              )}
+            </div>
+            <p className="text-[11px] text-[var(--text-muted)]">
+              Buffer Free supports up to 3 connected channels. Enable <strong>channels:read</strong>,{' '}
+              <strong>posts:write</strong>, and <strong>assets:write</strong> when creating your key in Buffer Settings.
+            </p>
+          </form>
+        )}
+
+        {bufStatus && bufStatus.channels.length > 0 && (
+          <div className="divide-y divide-[var(--border-hairline)] overflow-hidden rounded-lg border border-[var(--border-hairline)]">
+            {bufStatus.channels.map((ch) => (
+              <div key={ch.id} className="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  {ch.avatar ? (
+                    <img
+                      src={ch.avatar}
+                      alt={ch.displayName}
+                      referrerPolicy="no-referrer"
+                      className="h-8 w-8 rounded-full object-cover"
+                    />
+                  ) : (
+                    <span className="flex h-8 w-8 items-center justify-center rounded-full bg-[var(--bg-subtle)] text-[11px] font-bold uppercase text-[var(--text-secondary)]">
+                      {ch.service.slice(0, 2)}
+                    </span>
+                  )}
+                  <div className="min-w-0">
+                    <p className="truncate font-semibold text-[var(--text-primary)]">{ch.displayName}</p>
+                    <p className="text-[11px] uppercase text-[var(--text-muted)]">
+                      {ch.service} · {ch.organizationName}
+                    </p>
+                  </div>
+                </div>
+                <span
+                  className={`font-mono text-[11px] font-semibold ${
+                    ch.isQueuePaused ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'
+                  }`}
+                >
+                  {ch.isQueuePaused ? 'Queue Paused' : 'Ready'}
+                </span>
               </div>
             ))}
           </div>

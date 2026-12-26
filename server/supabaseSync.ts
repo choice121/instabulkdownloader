@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type {
   DownloadedRecord,
@@ -748,3 +750,348 @@ export async function pullFullCloudBootstrap(): Promise<{
     };
   }
 }
+
+export function upsertLocalEnvVars(updates: Record<string, string | null>): void {
+  try {
+    const envPath = path.resolve(process.cwd(), '.env');
+    const existing = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
+    const lines = existing ? existing.split(/\r?\n/) : [];
+    const seen = new Set<string>();
+    const nextLines: string[] = [];
+
+    for (const line of lines) {
+      const idx = line.indexOf('=');
+      if (idx <= 0 || line.trim().startsWith('#')) {
+        if (line.trim()) nextLines.push(line);
+        continue;
+      }
+      const k = line.slice(0, idx).trim();
+      if (Object.prototype.hasOwnProperty.call(updates, k)) {
+        seen.add(k);
+        const val = updates[k];
+        if (val !== null) nextLines.push(`${k}=${val}`);
+      } else if (line.trim()) {
+        nextLines.push(line);
+      }
+    }
+
+    for (const [k, v] of Object.entries(updates)) {
+      if (!seen.has(k) && v !== null) nextLines.push(`${k}=${v}`);
+    }
+
+    fs.writeFileSync(envPath, nextLines.length > 0 ? `${nextLines.join('\n')}\n` : '', { mode: 0o600 });
+  } catch {
+    // Ignore on read-only filesystems
+  }
+}
+
+async function ensurePostgrestExposesSchema(
+  projectId: string,
+  managementToken: string,
+  targetSchema: string
+): Promise<void> {
+  try {
+    const res = await fetch(`https://api.supabase.com/v1/projects/${projectId}/postgrest`, {
+      headers: { Authorization: `Bearer ${managementToken}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) return;
+    const cfg = (await res.json()) as { db_schema?: string };
+    if (!cfg.db_schema || typeof cfg.db_schema !== 'string') return;
+    const existingSchemas = cfg.db_schema
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (existingSchemas.includes(targetSchema)) return;
+
+    await fetch(`https://api.supabase.com/v1/projects/${projectId}/postgrest`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${managementToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        db_schema: [...existingSchemas, targetSchema].join(', '),
+      }),
+      signal: AbortSignal.timeout(10_000),
+    }).catch(() => {});
+  } catch {
+    // Non-fatal
+  }
+}
+
+export async function resolveAndConnectSupabase(input: {
+  managementToken?: string;
+  projectName?: string;
+  supabaseUrl?: string;
+  serviceRoleKey?: string;
+  schema?: string;
+}): Promise<{ url: string; schema: string; projectId?: string }> {
+  const targetSchema = /^[a-z_][a-z0-9_]*$/i.test((input.schema || '').trim())
+    ? input.schema!.trim()
+    : (process.env.SUPABASE_SCHEMA || 'mba').trim() || 'mba';
+
+  let resolvedUrl = (input.supabaseUrl || '').trim();
+  let resolvedKey = (input.serviceRoleKey || '').trim();
+  let projectId: string | undefined;
+
+  if (input.managementToken && input.managementToken.trim()) {
+    const token = input.managementToken.trim();
+    const projectsRes = await fetch('https://api.supabase.com/v1/projects', {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!projectsRes.ok) {
+      throw new Error(`Supabase API rejected access token (HTTP ${projectsRes.status})`);
+    }
+    const projects = (await projectsRes.json()) as Array<{
+      id: string;
+      name?: string;
+      status?: string;
+    }>;
+    if (!Array.isArray(projects) || projects.length === 0) {
+      throw new Error('No Supabase projects found for this access token.');
+    }
+    const preferredName = String(input.projectName || process.env.SUPABASE_PROJECT_NAME || '')
+      .trim()
+      .toLowerCase();
+    let match =
+      (preferredName ? projects.find((p) => (p.name || '').toLowerCase() === preferredName) : undefined) ||
+      (preferredName ? projects.find((p) => (p.name || '').toLowerCase().includes(preferredName)) : undefined);
+
+    if (!match) {
+      const activeProjects = projects.filter((p) => String(p.status || '').toUpperCase().includes('ACTIVE'));
+      if (activeProjects.length > 1) {
+        const probes = await Promise.allSettled(
+          activeProjects.slice(0, 6).map(async (p) => {
+            const qRes = await fetch(`https://api.supabase.com/v1/projects/${p.id}/database/query`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                query: `SELECT 1 AS ok FROM information_schema.schemata WHERE schema_name = '${targetSchema}';`,
+              }),
+              signal: AbortSignal.timeout(8_000),
+            });
+            if (!qRes.ok) return null;
+            const rows = (await qRes.json().catch(() => [])) as Array<{ ok?: number }>;
+            return Array.isArray(rows) && rows.length > 0 ? p : null;
+          })
+        );
+        for (const r of probes) {
+          if (r.status === 'fulfilled' && r.value) {
+            match = r.value;
+            break;
+          }
+        }
+      }
+      if (!match) {
+        match = activeProjects[0] || projects[0];
+      }
+    }
+
+    projectId = match.id;
+    resolvedUrl = `https://${match.id}.supabase.co`;
+
+    const keysRes = await fetch(`https://api.supabase.com/v1/projects/${match.id}/api-keys`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!keysRes.ok) {
+      throw new Error(`Failed to fetch project API keys (HTTP ${keysRes.status})`);
+    }
+    const apiKeys = (await keysRes.json()) as Array<{ name?: string; api_key?: string }>;
+    const serviceRole = apiKeys.find((k) => k.name === 'service_role' && k.api_key);
+    if (!serviceRole?.api_key) {
+      throw new Error('Could not locate service_role key for selected Supabase project.');
+    }
+    resolvedKey = serviceRole.api_key;
+
+    const schemaPath = path.resolve(process.cwd(), 'supabase', 'mba_schema.sql');
+    if (fs.existsSync(schemaPath)) {
+      const sql = fs.readFileSync(schemaPath, 'utf8');
+      await fetch(`https://api.supabase.com/v1/projects/${match.id}/database/query`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ query: sql }),
+        signal: AbortSignal.timeout(20_000),
+      }).catch(() => {});
+    }
+
+    await ensurePostgrestExposesSchema(match.id, token, targetSchema);
+  }
+
+  if (!/^https:\/\//i.test(resolvedUrl) || !resolvedKey) {
+    throw new Error(
+      'Provide a valid Supabase Access Token or both SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.'
+    );
+  }
+
+  process.env.SUPABASE_URL = resolvedUrl;
+  process.env.SUPABASE_SERVICE_ROLE_KEY = resolvedKey;
+  process.env.SUPABASE_SCHEMA = targetSchema;
+  resetSupabaseClient();
+
+  upsertLocalEnvVars({
+    SUPABASE_URL: resolvedUrl,
+    SUPABASE_SERVICE_ROLE_KEY: resolvedKey,
+    SUPABASE_SCHEMA: targetSchema,
+  });
+
+  return { url: resolvedUrl, schema: targetSchema, projectId };
+}
+
+export interface CredentialSyncSummary {
+  bufferHydrated: boolean;
+  tiktokHydrated: boolean;
+  r2Hydrated: boolean;
+  pushedKeys: string[];
+}
+
+export async function syncCredentialsWithCloud(): Promise<CredentialSyncSummary> {
+  const summary: CredentialSyncSummary = {
+    bufferHydrated: false,
+    tiktokHydrated: false,
+    r2Hydrated: false,
+    pushedKeys: [],
+  };
+  if (!isSupabaseConfigured()) return summary;
+
+  const envUpdates: Record<string, string | null> = {};
+
+  // 1. Buffer API Key <-> mba.credentials('buffer_api')
+  try {
+    const localBufferKey = (process.env.BUFFER_API_KEY || '').trim();
+    const cloudBuffer = await getCloudCredential<{ apiKey?: string }>('buffer_api');
+    const cloudBufferKey = String(cloudBuffer?.apiKey || '').trim();
+
+    if (localBufferKey && localBufferKey !== cloudBufferKey) {
+      await setCloudCredential('buffer_api', { apiKey: localBufferKey });
+      summary.pushedKeys.push('buffer_api');
+      summary.bufferHydrated = true;
+    } else if (!localBufferKey && cloudBufferKey) {
+      process.env.BUFFER_API_KEY = cloudBufferKey;
+      envUpdates.BUFFER_API_KEY = cloudBufferKey;
+      summary.bufferHydrated = true;
+    } else if (localBufferKey) {
+      summary.bufferHydrated = true;
+    }
+  } catch {
+    // non-fatal
+  }
+
+  // 2. TikTok OAuth Client Key/Secret <-> mba.credentials('tiktok_oauth')
+  try {
+    const localTtKey = (process.env.TIKTOK_CLIENT_KEY || '').trim();
+    const localTtSecret = (process.env.TIKTOK_CLIENT_SECRET || '').trim();
+    const cloudTt = await getCloudCredential<{ clientKey?: string; clientSecret?: string }>('tiktok_oauth');
+    const cloudTtKey = String(cloudTt?.clientKey || '').trim();
+    const cloudTtSecret = String(cloudTt?.clientSecret || '').trim();
+
+    if (localTtKey && localTtSecret && (localTtKey !== cloudTtKey || localTtSecret !== cloudTtSecret)) {
+      await setCloudCredential('tiktok_oauth', {
+        clientKey: localTtKey,
+        clientSecret: localTtSecret,
+      });
+      summary.pushedKeys.push('tiktok_oauth');
+      summary.tiktokHydrated = true;
+    } else if ((!localTtKey || !localTtSecret) && cloudTtKey && cloudTtSecret) {
+      process.env.TIKTOK_CLIENT_KEY = cloudTtKey;
+      process.env.TIKTOK_CLIENT_SECRET = cloudTtSecret;
+      envUpdates.TIKTOK_CLIENT_KEY = cloudTtKey;
+      envUpdates.TIKTOK_CLIENT_SECRET = cloudTtSecret;
+      summary.tiktokHydrated = true;
+    } else if (localTtKey && localTtSecret) {
+      summary.tiktokHydrated = true;
+    }
+  } catch {
+    // non-fatal
+  }
+
+  // 3. Optional Cloudflare R2 <-> mba.credentials('cloudflare_r2')
+  try {
+    const localCfToken = (process.env.CLOUDFLARE_API_TOKEN || '').trim();
+    const localCfAccount = (process.env.CLOUDFLARE_ACCOUNT_ID || '').trim();
+    const localCfBucket = (process.env.CLOUDFLARE_R2_BUCKET || '').trim();
+    const cloudCf = await getCloudCredential<{
+      apiToken?: string;
+      accountId?: string;
+      bucket?: string;
+    }>('cloudflare_r2');
+    const cloudCfToken = String(cloudCf?.apiToken || '').trim();
+    const cloudCfAccount = String(cloudCf?.accountId || '').trim();
+    const cloudCfBucket = String(cloudCf?.bucket || 'mba-cloud-vault').trim();
+
+    if (localCfToken && localCfAccount && (localCfToken !== cloudCfToken || localCfAccount !== cloudCfAccount)) {
+      await setCloudCredential('cloudflare_r2', {
+        apiToken: localCfToken,
+        accountId: localCfAccount,
+        bucket: localCfBucket || 'mba-cloud-vault',
+      });
+      summary.pushedKeys.push('cloudflare_r2');
+      summary.r2Hydrated = true;
+    } else if ((!localCfToken || !localCfAccount) && cloudCfToken && cloudCfAccount) {
+      process.env.CLOUDFLARE_API_TOKEN = cloudCfToken;
+      process.env.CLOUDFLARE_ACCOUNT_ID = cloudCfAccount;
+      if (cloudCfBucket) process.env.CLOUDFLARE_R2_BUCKET = cloudCfBucket;
+      envUpdates.CLOUDFLARE_API_TOKEN = cloudCfToken;
+      envUpdates.CLOUDFLARE_ACCOUNT_ID = cloudCfAccount;
+      if (cloudCfBucket) envUpdates.CLOUDFLARE_R2_BUCKET = cloudCfBucket;
+      summary.r2Hydrated = true;
+    } else if (localCfToken && localCfAccount) {
+      summary.r2Hydrated = true;
+    }
+  } catch {
+    // non-fatal
+  }
+
+  if (Object.keys(envUpdates).length > 0) {
+    upsertLocalEnvVars(envUpdates);
+  }
+
+  return summary;
+}
+
+export async function autoBootstrapCloudEnv(): Promise<{
+  supabaseBootstrapped: boolean;
+  credentialsSynced: CredentialSyncSummary | null;
+}> {
+  let supabaseBootstrapped = false;
+
+  if (!isSupabaseConfigured()) {
+    const mgmtToken = (
+      process.env.SUPABASE_ACCESS_TOKEN ||
+      process.env.SUPABASE_MANAGEMENT_TOKEN ||
+      ''
+    ).trim();
+    if (mgmtToken) {
+      try {
+        await resolveAndConnectSupabase({
+          managementToken: mgmtToken,
+          projectName: process.env.SUPABASE_PROJECT_NAME,
+          schema: process.env.SUPABASE_SCHEMA || 'mba',
+        });
+        supabaseBootstrapped = true;
+        console.log('[bootstrap] Auto-connected Supabase via SUPABASE_ACCESS_TOKEN.');
+      } catch (err) {
+        console.warn(
+          '[bootstrap] Could not auto-connect Supabase via SUPABASE_ACCESS_TOKEN:',
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    }
+  }
+
+  if (!isSupabaseConfigured()) {
+    return { supabaseBootstrapped, credentialsSynced: null };
+  }
+
+  const credentialsSynced = await syncCredentialsWithCloud();
+  return { supabaseBootstrapped, credentialsSynced };
+}
+

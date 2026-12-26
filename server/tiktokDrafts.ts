@@ -5,8 +5,13 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import type { TikTokConnectedAccount, TikTokDraftsStatus } from '../src/types/instagram';
-import { fetchCloudVaultObjectStream, getCloudVaultAssetById } from './cloudVault';
+import type { CloudVaultAsset, TikTokConnectedAccount, TikTokDraftsStatus } from '../src/types/instagram';
+import {
+  fetchCloudVaultObjectStream,
+  getCloudVaultAssetById,
+  updateCloudVaultAssetFields,
+} from './cloudVault';
+import { recordRotationUsed } from './postComposer';
 import { isSupabaseConfigured } from './supabaseSync';
 
 export const TIKTOK_CALLBACK_PATH = '/api/v1/tiktok/oauth/callback';
@@ -15,6 +20,7 @@ const TIKTOK_AUTH_URL = 'https://www.tiktok.com/v2/auth/authorize/';
 const TIKTOK_TOKEN_URL = 'https://open.tiktokapis.com/v2/oauth/token/';
 const TIKTOK_USER_INFO_URL = 'https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,avatar_url';
 const TIKTOK_INBOX_INIT_URL = 'https://open.tiktokapis.com/v2/post/publish/inbox/video/init/';
+const TIKTOK_STATUS_FETCH_URL = 'https://open.tiktokapis.com/v2/post/publish/status/fetch/';
 const TIKTOK_SCOPE = 'user.info.basic,video.upload';
 const STATE_TTL_MS = 10 * 60 * 1000;
 const MAX_PENDING_STATES = 500;
@@ -150,7 +156,11 @@ async function resolveTikTokCredentials(): Promise<{
       .maybeSingle();
     const val = (data?.value_json || {}) as { clientKey?: string; clientSecret?: string };
     if (val.clientKey && val.clientSecret) {
-      return { clientKey: val.clientKey.trim(), clientSecret: val.clientSecret.trim(), source: 'supabase' };
+      const ck = val.clientKey.trim();
+      const cs = val.clientSecret.trim();
+      process.env.TIKTOK_CLIENT_KEY = ck;
+      process.env.TIKTOK_CLIENT_SECRET = cs;
+      return { clientKey: ck, clientSecret: cs, source: 'supabase' };
     }
   }
   return { clientKey: '', clientSecret: '', source: 'none' };
@@ -600,18 +610,24 @@ export async function sendCloudAssetToTikTokDrafts(input: {
     const today = todayUtc();
     const nextDailyCount = account.daily_sent_date === today ? (Number(account.daily_sent_count) || 0) + 1 : 1;
 
+    const nextPlan = asset.postPlan
+      ? { ...asset.postPlan, reviewStatus: 'published' as const, updatedAt: now }
+      : undefined;
+
     await Promise.all([
       db
         .from('cloud_assets')
         .update({
           status: 'shared',
           shared_at: asset.sharedAt || now,
+          publish_channel: 'tiktok_inbox',
           target_account_id: account.open_id,
           target_account_label: accountLabel,
           tiktok_publish_id: publishId,
           tiktok_sent_at: now,
           tiktok_send_status: 'sent',
           tiktok_last_error: null,
+          ...(nextPlan ? { post_plan_json: nextPlan } : {}),
           updated_at: new Date(now).toISOString(),
         })
         .eq('id', asset.id),
@@ -624,6 +640,10 @@ export async function sendCloudAssetToTikTokDrafts(input: {
         })
         .eq('open_id', account.open_id),
     ]);
+
+    if (asset.postPlan) {
+      await recordRotationUsed(account.open_id, asset.postPlan).catch(() => {});
+    }
 
     const updatedAsset = await getCloudVaultAssetById(asset.id);
     return { publishId, accountLabel, asset: updatedAsset };
@@ -642,3 +662,162 @@ export async function sendCloudAssetToTikTokDrafts(input: {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 }
+
+export async function scheduleCloudAssetForTikTokInbox(input: {
+  assetId: string;
+  openId: string;
+  dueAtMs: number;
+  allowReassign?: boolean;
+}): Promise<CloudVaultAsset> {
+  const asset = await getCloudVaultAssetById(input.assetId);
+  if (!asset) throw new Error('Cloud Vault video not found.');
+  if (!asset.fileAvailable) throw new Error('Video file was already cleared from cloud storage.');
+
+  if (
+    asset.tiktokSentAt &&
+    asset.targetAccountId &&
+    asset.targetAccountId !== input.openId &&
+    !input.allowReassign
+  ) {
+    throw new Error(
+      `This video was already sent to ${asset.targetAccountLabel || 'another TikTok account'}. Pick a unique clip or confirm reassignment.`
+    );
+  }
+
+  const { row: account } = await getValidAccountAccessToken(input.openId);
+  const accountLabel = account.display_name || account.username || 'TikTok Account';
+  const now = Date.now();
+  const nextPlan = asset.postPlan
+    ? { ...asset.postPlan, reviewStatus: 'scheduled' as const, updatedAt: now }
+    : undefined;
+
+  const updated = await updateCloudVaultAssetFields(asset.id, {
+    target_account_id: account.open_id,
+    target_account_label: accountLabel,
+    scheduled_for: input.dueAtMs,
+    publish_channel: 'tiktok_inbox',
+    tiktok_send_status: 'idle',
+    tiktok_last_error: null,
+    ...(nextPlan ? { post_plan_json: nextPlan } : {}),
+  });
+
+  if (asset.postPlan) {
+    await recordRotationUsed(account.open_id, asset.postPlan).catch(() => {});
+  }
+  return updated || asset;
+}
+
+export async function fetchTikTokPublishStatus(assetId: string): Promise<{
+  publishStatus: string;
+  failReason: string | null;
+  asset: CloudVaultAsset;
+}> {
+  const asset = await getCloudVaultAssetById(assetId);
+  if (!asset) throw new Error('Cloud Vault video not found.');
+  if (!asset.tiktokPublishId || !asset.targetAccountId) {
+    throw new Error('This video has not been sent to a TikTok Inbox yet.');
+  }
+
+  const { accessToken } = await getValidAccountAccessToken(asset.targetAccountId);
+  const res = await fetch(TIKTOK_STATUS_FETCH_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json; charset=UTF-8',
+    },
+    body: JSON.stringify({ publish_id: asset.tiktokPublishId }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  const json = (await res.json().catch(() => ({}))) as {
+    data?: { status?: string; fail_reason?: string };
+    error?: { code?: string; message?: string };
+  };
+  if (!res.ok) {
+    throw new Error(json.error?.message || json.error?.code || `TikTok status HTTP ${res.status}`);
+  }
+
+  const statusText = String(json.data?.status || 'UNKNOWN');
+  const failReason = json.data?.fail_reason ? String(json.data.fail_reason) : null;
+  let updated = asset;
+
+  if (statusText === 'PUBLISH_COMPLETE') {
+    const now = Date.now();
+    updated =
+      (await updateCloudVaultAssetFields(asset.id, {
+        status: 'posted',
+        posted_at: asset.postedAt || now,
+        tiktok_last_error: null,
+      })) || asset;
+  } else if (statusText === 'FAILED' && failReason) {
+    updated =
+      (await updateCloudVaultAssetFields(asset.id, {
+        tiktok_send_status: 'error',
+        tiktok_last_error: failReason.slice(0, 500),
+      })) || asset;
+  }
+
+  return {
+    publishStatus: statusText,
+    failReason,
+    asset: updated,
+  };
+}
+
+let dispatchRunning = false;
+
+export async function runDueScheduledDispatches(): Promise<void> {
+  if (dispatchRunning) return;
+  const db = getDbOrNull();
+  if (!db) return;
+  dispatchRunning = true;
+  try {
+    const now = Date.now();
+    const { data, error } = await db
+      .from('cloud_assets')
+      .select('id, target_account_id, scheduled_for, tiktok_send_status, tiktok_sent_at')
+      .eq('publish_channel', 'tiktok_inbox')
+      .is('file_deleted_at', null)
+      .is('tiktok_sent_at', null)
+      .lte('scheduled_for', now)
+      .limit(10);
+
+    if (error || !Array.isArray(data)) return;
+    for (const row of data as Array<{
+      id: string;
+      target_account_id: string | null;
+      tiktok_send_status: string | null;
+    }>) {
+      if (!row.target_account_id) continue;
+      if (row.tiktok_send_status === 'sending' || row.tiktok_send_status === 'sent' || row.tiktok_send_status === 'error') {
+        continue;
+      }
+      try {
+        await sendCloudAssetToTikTokDrafts({
+          assetId: row.id,
+          openId: row.target_account_id,
+          allowReassign: true,
+        });
+      } catch {
+        // Error already persisted on row by sendCloudAssetToTikTokDrafts
+      }
+    }
+  } finally {
+    dispatchRunning = false;
+  }
+}
+
+function getDbOrNull(): SupabaseClient<any, string> | null {
+  return getSupabaseDb();
+}
+
+export function startVaultScheduleDispatcher(): void {
+  const g = globalThis as typeof globalThis & { __mbaScheduleTimer?: ReturnType<typeof setInterval> };
+  if (g.__mbaScheduleTimer) return;
+  g.__mbaScheduleTimer = setInterval(() => {
+    void runDueScheduledDispatches().catch(() => {});
+  }, 60_000);
+  if (typeof g.__mbaScheduleTimer.unref === 'function') {
+    g.__mbaScheduleTimer.unref();
+  }
+}
+

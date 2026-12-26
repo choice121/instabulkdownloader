@@ -73,6 +73,7 @@ import {
   validateExternalMediaTargetUrl,
 } from './server/ytdlpEngine';
 import {
+  autoBootstrapCloudEnv,
   clearDownloadedInCloud,
   deleteBookmarkInCloud,
   deleteDownloadedInCloud,
@@ -81,8 +82,9 @@ import {
   getSupabaseSyncStatus,
   isSupabaseConfigured,
   pullFullCloudBootstrap,
-  resetSupabaseClient,
+  resolveAndConnectSupabase,
   saveStudioStateInCloud,
+  syncCredentialsWithCloud,
   upsertBookmarkInCloud,
   upsertDownloadedInCloud,
   upsertFetchedProfileSnapshot,
@@ -100,19 +102,37 @@ import {
   listCloudVaultAssets,
   listCloudVaultJobs,
   startCloudVaultSaveJob,
+  updateCloudVaultAssetFields,
   updateCloudVaultAssetStatus,
 } from './server/cloudVault';
+import {
+  clearBufferApiKey,
+  getBufferStatus,
+  saveBufferApiKey,
+  scheduleBufferVideoPost,
+} from './server/bufferService';
+import {
+  APPROVED_CITY_MARKETS,
+  computeNextSpacedSlot,
+  generatePropertyPostPlan,
+  rebuildPlanText,
+  validatePropertyPostPlan,
+} from './server/postComposer';
+import { preparePropertyVideoAsset } from './server/videoPrep';
 import {
   TIKTOK_CALLBACK_PATH,
   TIKTOK_STATE_COOKIE_NAME,
   buildTikTokAuthorizeUrl,
   completeTikTokOAuthCallback,
   disconnectTikTokAccount,
+  fetchTikTokPublishStatus,
   getTikTokDraftsStatus,
   parseCookieHeader,
   renderTikTokOAuthCallbackHtml,
   saveTikTokCredentials,
+  scheduleCloudAssetForTikTokInbox,
   sendCloudAssetToTikTokDrafts,
+  startVaultScheduleDispatcher,
 } from './server/tiktokDrafts';
 import type {
   CloudAssetStatus,
@@ -121,11 +141,13 @@ import type {
   InstagramMediaItem,
   MasteringOptions,
   PlatformType,
+  PropertyPostPlan,
   YouTubeFormat,
   YouTubeQuality,
 } from './src/types/instagram';
 
 async function startServer() {
+  await autoBootstrapCloudEnv();
   await apifyPool.initVault();
 
   const app = express();
@@ -402,7 +424,8 @@ async function startServer() {
         return res.status(410).json({ error: 'Video file was removed to save cloud space (duplicate protection remains active).' });
       }
       const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
-      const upstream = await fetchCloudVaultObjectStream(asset, rangeHeader);
+      const useRaw = req.query.raw === '1';
+      const upstream = await fetchCloudVaultObjectStream(asset, rangeHeader, { useRaw });
       if (!upstream.ok && upstream.status !== 206) {
         return res.status(upstream.status || 502).json({ error: `Cloud storage returned HTTP ${upstream.status}` });
       }
@@ -521,6 +544,234 @@ async function startServer() {
       return res.json({ ok: true, ...result });
     } catch (err) {
       return res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to send draft to TikTok.' });
+    }
+  });
+
+  app.post('/api/v1/vault/assets/:id/check-tiktok-status', async (req, res) => {
+    try {
+      const id = decodeURIComponent(req.params.id);
+      const result = await fetchTikTokPublishStatus(id);
+      return res.json({ ok: true, ...result });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Could not check TikTok status.' });
+    }
+  });
+
+  // Choice Properties Reach v2 Composer, FFmpeg Prep & Multi-Account Scheduler API
+  app.get('/api/v1/studio/markets', (_req, res) => {
+    return res.json({ markets: APPROVED_CITY_MARKETS });
+  });
+
+  app.post('/api/v1/vault/assets/:id/generate-plan', async (req, res) => {
+    try {
+      const id = decodeURIComponent(req.params.id);
+      const asset = await getCloudVaultAssetById(id);
+      if (!asset) return res.status(404).json({ error: 'Cloud Vault asset not found.' });
+
+      const body = (req.body || {}) as Record<string, any>;
+      const accountKey = String(body.accountKey || asset.targetAccountId || 'default');
+      const plan = await generatePropertyPostPlan({
+        accountKey,
+        city: body.city,
+        state: body.state,
+        neighborhood: body.neighborhood,
+        beds: body.beds,
+        baths: body.baths,
+        priceMonthly: body.priceMonthly,
+        postType: body.postType,
+        style: body.style,
+        layout: body.layout,
+        sourceCaption: asset.caption,
+        okcWeighted: Boolean(body.okcWeighted),
+        burnOverlay: body.burnOverlay !== false,
+        muteAudio: Boolean(body.muteAudio),
+        refreshFingerprint: body.refreshFingerprint !== false,
+        trimStartSec: body.trimStartSec,
+        trimEndSec: body.trimEndSec,
+        coverOffsetMs: body.coverOffsetMs,
+      });
+
+      const allAssets = await listCloudVaultAssets({});
+      const existingScheduled = allAssets
+        .filter((a) => a.scheduledFor && (!accountKey || accountKey === 'default' || a.targetAccountId === accountKey))
+        .map((a) => Number(a.scheduledFor));
+      const suggestedSlotMs = computeNextSpacedSlot(existingScheduled);
+
+      const updated = await updateCloudVaultAssetFields(id, {
+        post_plan_json: plan,
+      });
+
+      return res.json({ ok: true, plan, suggestedSlotMs, asset: updated || asset });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to generate property post plan.' });
+    }
+  });
+
+  app.patch('/api/v1/vault/assets/:id/plan', async (req, res) => {
+    try {
+      const id = decodeURIComponent(req.params.id);
+      const asset = await getCloudVaultAssetById(id);
+      if (!asset) return res.status(404).json({ error: 'Cloud Vault asset not found.' });
+
+      const body = (req.body || {}) as { plan?: PropertyPostPlan; rebuildFromMeta?: boolean };
+      if (!body.plan) return res.status(400).json({ error: 'Missing plan payload.' });
+
+      let nextPlan: PropertyPostPlan = {
+        ...body.plan,
+        updatedAt: Date.now(),
+      };
+      if (body.rebuildFromMeta) {
+        nextPlan = rebuildPlanText(nextPlan);
+      } else {
+        const validation = validatePropertyPostPlan(nextPlan);
+        nextPlan.compliancePassed = validation.passed;
+        nextPlan.complianceIssues = validation.issues;
+      }
+
+      const updated = await updateCloudVaultAssetFields(id, {
+        post_plan_json: nextPlan,
+      });
+      return res.json({ ok: true, plan: nextPlan, asset: updated || asset });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save post plan.' });
+    }
+  });
+
+  app.post('/api/v1/vault/assets/:id/prepare-video', async (req, res) => {
+    try {
+      const id = decodeURIComponent(req.params.id);
+      const asset = await getCloudVaultAssetById(id);
+      if (!asset) return res.status(404).json({ error: 'Cloud Vault asset not found.' });
+
+      const body = (req.body || {}) as { plan?: PropertyPostPlan };
+      const plan = body.plan || asset.postPlan || (await generatePropertyPostPlan({ sourceCaption: asset.caption }));
+
+      const result = await preparePropertyVideoAsset({ assetId: id, plan });
+      return res.json({ ok: true, ...result });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to render prepared video.' });
+    }
+  });
+
+  app.post('/api/v1/vault/assets/:id/schedule', async (req, res) => {
+    try {
+      const id = decodeURIComponent(req.params.id);
+      const asset = await getCloudVaultAssetById(id);
+      if (!asset) return res.status(404).json({ error: 'Cloud Vault asset not found.' });
+
+      const body = (req.body || {}) as {
+        channel?: 'buffer' | 'tiktok_inbox';
+        targetId?: string;
+        targetLabel?: string;
+        organizationId?: string;
+        dueAtMs?: number;
+        allowReassign?: boolean;
+        forceBypassCompliance?: boolean;
+        plan?: PropertyPostPlan;
+      };
+
+      const channel = body.channel === 'buffer' ? 'buffer' : 'tiktok_inbox';
+      const targetId = String(body.targetId || asset.targetAccountId || '').trim();
+      if (!targetId) {
+        return res.status(400).json({ error: 'Select a target account or Buffer channel first.' });
+      }
+
+      let activePlan = body.plan || asset.postPlan;
+      if (activePlan) {
+        const validation = validatePropertyPostPlan(activePlan);
+        activePlan = {
+          ...activePlan,
+          compliancePassed: validation.passed,
+          complianceIssues: validation.issues,
+          updatedAt: Date.now(),
+        };
+        await updateCloudVaultAssetFields(id, { post_plan_json: activePlan });
+        if (!validation.passed && !body.forceBypassCompliance) {
+          return res.status(400).json({
+            error: `Compliance check failed: ${validation.issues[0] || 'Fix issues before scheduling.'}`,
+            issues: validation.issues,
+          });
+        }
+      }
+
+      // Compute spaced slot if none provided
+      const allAssets = await listCloudVaultAssets({});
+      const existingForAccount = allAssets
+        .filter((a) => a.id !== id && a.scheduledFor && a.targetAccountId === targetId)
+        .map((a) => Number(a.scheduledFor));
+
+      const dueAtMs =
+        body.dueAtMs && Number.isFinite(Number(body.dueAtMs)) && Number(body.dueAtMs) > Date.now()
+          ? Number(body.dueAtMs)
+          : computeNextSpacedSlot(existingForAccount);
+
+      // Guardrail: warn/block if >=2 posts already scheduled same calendar day on that account unless forced
+      const dueDate = new Date(dueAtMs);
+      const dayStart = new Date(dueDate.getFullYear(), dueDate.getMonth(), dueDate.getDate()).getTime();
+      const dayEnd = dayStart + 24 * 60 * 60 * 1000;
+      const sameDayCount = existingForAccount.filter((ts) => ts >= dayStart && ts < dayEnd).length;
+      if (sameDayCount >= 2 && !body.forceBypassCompliance) {
+        return res.status(400).json({
+          error: 'Spacing guardrail: this account already has 2 scheduled posts on that day. Pick another day or click Auto-Slot.',
+        });
+      }
+
+      if (channel === 'buffer') {
+        const captionText =
+          activePlan?.fullCaption ||
+          asset.caption ||
+          'Check out our available rentals. Text the number in our profile.';
+        const result = await scheduleBufferVideoPost({
+          assetId: id,
+          channelId: targetId,
+          organizationId: body.organizationId,
+          channelLabel: body.targetLabel,
+          dueAtMs,
+          text: captionText,
+          coverOffsetMs: activePlan?.coverOffsetMs ?? 3000,
+        });
+        return res.json({ ok: true, mode: 'buffer', dueAtMs, ...result });
+      }
+
+      // TikTok Inbox scheduled dispatch
+      const updated = await scheduleCloudAssetForTikTokInbox({
+        assetId: id,
+        openId: targetId,
+        dueAtMs,
+        allowReassign: Boolean(body.allowReassign),
+      });
+      return res.json({ ok: true, mode: 'tiktok_inbox', dueAtMs, asset: updated });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to schedule post.' });
+    }
+  });
+
+  // Buffer Auto-Publishing Integration Routes
+  app.get('/api/v1/buffer/status', async (_req, res) => {
+    try {
+      const status = await getBufferStatus();
+      return res.json(status);
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load Buffer status.' });
+    }
+  });
+
+  app.post('/api/v1/buffer/config', async (req, res) => {
+    try {
+      const { apiKey } = (req.body || {}) as { apiKey?: string };
+      const status = await saveBufferApiKey(String(apiKey || ''));
+      return res.json(status);
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Could not verify Buffer API key.' });
+    }
+  });
+
+  app.delete('/api/v1/buffer/config', async (_req, res) => {
+    try {
+      const status = await clearBufferApiKey();
+      return res.json(status);
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to disconnect Buffer.' });
     }
   });
 
@@ -780,107 +1031,21 @@ async function startServer() {
         schema?: string;
       };
 
-      const targetSchema = /^[a-z_][a-z0-9_]*$/i.test((rawSchema || '').trim())
-        ? rawSchema!.trim()
-        : (process.env.SUPABASE_SCHEMA || 'mba').trim();
+      await resolveAndConnectSupabase({
+        managementToken,
+        projectName,
+        supabaseUrl: rawUrl,
+        serviceRoleKey: rawKey,
+        schema: rawSchema,
+      });
 
-      let resolvedUrl = (rawUrl || '').trim();
-      let resolvedKey = (rawKey || '').trim();
-
-      if (managementToken && managementToken.trim()) {
-        const token = managementToken.trim();
-        const projectsRes = await fetch('https://api.supabase.com/v1/projects', {
-          headers: { Authorization: `Bearer ${token}` },
-          signal: AbortSignal.timeout(15_000),
-        });
-        if (!projectsRes.ok) {
-          throw new Error(`Supabase API rejected access token (HTTP ${projectsRes.status})`);
-        }
-        const projects = (await projectsRes.json()) as Array<{
-          id: string;
-          name?: string;
-          status?: string;
-        }>;
-        if (!Array.isArray(projects) || projects.length === 0) {
-          throw new Error('No Supabase projects found for this access token.');
-        }
-        const preferredName = String(projectName || '').trim().toLowerCase();
-        const match =
-          (preferredName ? projects.find((p) => (p.name || '').toLowerCase() === preferredName) : undefined) ||
-          (preferredName ? projects.find((p) => (p.name || '').toLowerCase().includes(preferredName)) : undefined) ||
-          projects.find((p) => String(p.status || '').toUpperCase().includes('ACTIVE')) ||
-          projects[0];
-
-        resolvedUrl = `https://${match.id}.supabase.co`;
-
-        const keysRes = await fetch(`https://api.supabase.com/v1/projects/${match.id}/api-keys`, {
-          headers: { Authorization: `Bearer ${token}` },
-          signal: AbortSignal.timeout(15_000),
-        });
-        if (!keysRes.ok) {
-          throw new Error(`Failed to fetch project API keys (HTTP ${keysRes.status})`);
-        }
-        const apiKeys = (await keysRes.json()) as Array<{ name?: string; api_key?: string }>;
-        const serviceRole = apiKeys.find((k) => k.name === 'service_role' && k.api_key);
-        if (!serviceRole?.api_key) {
-          throw new Error('Could not locate service_role key for selected Supabase project.');
-        }
-        resolvedKey = serviceRole.api_key;
-
-        // Ensure isolated `mba` schema & tables exist on the target database
-        const schemaPath = path.resolve(process.cwd(), 'supabase', 'mba_schema.sql');
-        if (fs.existsSync(schemaPath)) {
-          const sql = fs.readFileSync(schemaPath, 'utf8');
-          await fetch(`https://api.supabase.com/v1/projects/${match.id}/database/query`, {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({ query: sql }),
-            signal: AbortSignal.timeout(20_000),
-          }).catch(() => {});
-        }
-      }
-
-      if (!/^https:\/\//i.test(resolvedUrl) || !resolvedKey) {
-        return res.status(400).json({
-          error: 'Provide a valid Supabase Access Token or both SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.',
-        });
-      }
-
-      process.env.SUPABASE_URL = resolvedUrl;
-      process.env.SUPABASE_SERVICE_ROLE_KEY = resolvedKey;
-      process.env.SUPABASE_SCHEMA = targetSchema;
-      resetSupabaseClient();
-
-      // Persist connection variables into gitignored .env for restarts
-      try {
-        const envPath = path.resolve(process.cwd(), '.env');
-        const existing = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
-        const keptLines = existing
-          .split(/\r?\n/)
-          .filter(
-            (l) =>
-              l.trim() &&
-              !l.startsWith('SUPABASE_URL=') &&
-              !l.startsWith('SUPABASE_SERVICE_ROLE_KEY=') &&
-              !l.startsWith('SUPABASE_SCHEMA=')
-          );
-        keptLines.push(`SUPABASE_URL=${resolvedUrl}`);
-        keptLines.push(`SUPABASE_SERVICE_ROLE_KEY=${resolvedKey}`);
-        keptLines.push(`SUPABASE_SCHEMA=${targetSchema}`);
-        fs.writeFileSync(envPath, `${keptLines.join('\n')}\n`, 'utf8');
-      } catch {
-        // ignore if filesystem is read-only
-      }
-
+      const credentialsSynced = await syncCredentialsWithCloud();
       await apifyPool.initVault(true);
       const [supabase, apify] = await Promise.all([
         getSupabaseSyncStatus(),
         Promise.resolve(apifyPool.getSummary()),
       ]);
-      return res.json({ ok: true, supabase, apify });
+      return res.json({ ok: true, supabase, apify, credentialsSynced });
     } catch (err) {
       return res.status(400).json({
         error: err instanceof Error ? err.message : 'Failed to configure Supabase connection.',
@@ -2276,6 +2441,7 @@ async function startServer() {
 
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`MediaBulkArchiver Studio server listening on http://0.0.0.0:${PORT}`);
+    startVaultScheduleDispatcher();
   });
   server.timeout = 10 * 60 * 1000;
   server.keepAliveTimeout = 65 * 1000;

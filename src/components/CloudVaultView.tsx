@@ -1,4 +1,5 @@
 import {
+  Calendar,
   Check,
   CheckCircle2,
   Cloud,
@@ -6,17 +7,22 @@ import {
   Download,
   ExternalLink,
   Loader2,
+  MessageSquare,
   Play,
   RefreshCw,
   Search,
   Send,
   Share2,
+  SlidersHorizontal,
   Trash2,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { proxyMediaUrl } from '../lib/format';
+import { PostStudioModal } from './PostStudioModal';
 import type {
+  BufferStatus,
+  CityMarketPreset,
   CloudAssetStatus,
   CloudVaultAsset,
   CloudVaultJobStatus,
@@ -41,6 +47,16 @@ function formatShortDate(ms: number | null): string {
   return new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
+function formatScheduleSlot(ms: number | null | undefined): string {
+  if (!ms) return '';
+  return new Date(ms).toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
 export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProps) {
   const [statusInfo, setStatusInfo] = useState<CloudVaultStatus | null>(null);
   const [assets, setAssets] = useState<CloudVaultAsset[]>([]);
@@ -52,18 +68,24 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
   const [preparedFiles, setPreparedFiles] = useState<Record<string, File>>({});
   const [preparingId, setPreparingId] = useState<string | null>(null);
   const [previewAsset, setPreviewAsset] = useState<CloudVaultAsset | null>(null);
+  const [studioAsset, setStudioAsset] = useState<CloudVaultAsset | null>(null);
   const [cleaningUp, setCleaningUp] = useState(false);
   const [ttStatus, setTtStatus] = useState<TikTokDraftsStatus | null>(null);
+  const [bufferStatus, setBufferStatus] = useState<BufferStatus | null>(null);
+  const [markets, setMarkets] = useState<CityMarketPreset[]>([]);
   const [accountFilter, setAccountFilter] = useState<string>('all');
   const [sendingDraftId, setSendingDraftId] = useState<string | null>(null);
+  const [checkingStatusId, setCheckingStatusId] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
     try {
-      const [sRes, aRes, jRes, ttRes] = await Promise.all([
+      const [sRes, aRes, jRes, ttRes, bufRes, mktRes] = await Promise.all([
         fetch('/api/v1/vault/status'),
         fetch('/api/v1/vault/assets'),
         fetch('/api/v1/vault/jobs'),
         fetch('/api/v1/tiktok/oauth/status'),
+        fetch('/api/v1/buffer/status'),
+        fetch('/api/v1/studio/markets'),
       ]);
       if (sRes.ok) setStatusInfo((await sRes.json()) as CloudVaultStatus);
       if (aRes.ok) {
@@ -77,6 +99,13 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
       }
       if (ttRes.ok) {
         setTtStatus((await ttRes.json()) as TikTokDraftsStatus);
+      }
+      if (bufRes.ok) {
+        setBufferStatus((await bufRes.json()) as BufferStatus);
+      }
+      if (mktRes.ok) {
+        const mData = (await mktRes.json()) as { markets: CityMarketPreset[] };
+        setMarkets(mData.markets || []);
       }
     } catch {
       onToast('Could not load Cloud Vault.', 'error');
@@ -307,14 +336,51 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
     }
   };
 
-  const handleCopyCaption = async (caption: string) => {
+  const handleCopyCaption = async (caption: string, label = 'Caption') => {
     try {
       await navigator.clipboard.writeText(caption);
-      onToast('Caption copied to clipboard.', 'success');
+      onToast(`${label} copied to clipboard.`, 'success');
     } catch {
-      onToast('Could not copy caption.', 'error');
+      onToast(`Could not copy ${label.toLowerCase()}.`, 'error');
     }
   };
+
+  const handleCheckTikTokStatus = async (asset: CloudVaultAsset) => {
+    setCheckingStatusId(asset.id);
+    try {
+      const res = await fetch(`/api/v1/vault/assets/${encodeURIComponent(asset.id)}/check-tiktok-status`, {
+        method: 'POST',
+      });
+      const data = (await res.json()) as {
+        publishStatus?: string;
+        failReason?: string | null;
+        asset?: CloudVaultAsset;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || 'Could not check TikTok status.');
+      if (data.asset) {
+        setAssets((prev) => prev.map((a) => (a.id === data.asset!.id ? data.asset! : a)));
+      }
+      onToast(
+        data.publishStatus === 'PUBLISH_COMPLETE'
+          ? 'TikTok status: Published! Asset moved to Posted.'
+          : `TikTok Inbox status: ${data.publishStatus || 'Pending in Inbox'}${data.failReason ? ` — ${data.failReason}` : ''}`,
+        data.publishStatus === 'FAILED' ? 'error' : 'info'
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Status check failed.', 'error');
+    } finally {
+      setCheckingStatusId(null);
+    }
+  };
+
+  const scheduledAssets = useMemo(
+    () =>
+      assets
+        .filter((a) => a.scheduledFor && a.scheduledFor > Date.now() - 12 * 60 * 60 * 1000 && a.status !== 'posted')
+        .sort((a, b) => (a.scheduledFor || 0) - (b.scheduledFor || 0)),
+    [assets]
+  );
 
   const activeProviderLabel =
     statusInfo?.activeProvider === 'r2'
@@ -385,12 +451,40 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
         </div>
       </div>
 
-      {/* Cloudflare R2 One-Click Activation Notice */}
-      {statusInfo?.r2.needsActivation && (
-        <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-200">
-          <strong>Cloudflare R2 token verified — one step left to unlock 10 GB free with $0 egress:</strong>{' '}
-          Open the Cloudflare Dashboard → <strong>R2 Object Storage</strong> → click <strong>Get Started / Enable R2</strong> once.
-          Until then, Cloud Vault stores videos safely inside your private <code>mba-cloud-vault</code> Supabase Storage bucket so everything works right away.
+      {/* Upcoming Schedule Queue */}
+      {scheduledAssets.length > 0 && (
+        <div className="surface-card rounded-xl p-3.5 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-display font-bold text-[var(--text-primary)] flex items-center gap-1.5">
+              <Calendar className="h-4 w-4 accent-text" />
+              Scheduled Auto-Post &amp; Inbox Queue ({scheduledAssets.length})
+            </span>
+            <span className="text-[11px] text-[var(--text-muted)]">
+              Spaced 6–10 PM local · max 2 posts/day per account
+            </span>
+          </div>
+          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {scheduledAssets.slice(0, 6).map((s) => (
+              <button
+                key={s.id}
+                type="button"
+                onClick={() => setStudioAsset(s)}
+                className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 text-left text-[11px] transition hover:border-[var(--accent)]"
+              >
+                <div className="min-w-0">
+                  <p className="truncate font-semibold text-[var(--text-primary)]">
+                    {s.postPlan ? `${s.postPlan.city}, ${s.postPlan.state} · $${s.postPlan.priceMonthly}` : `@${s.owner}`}
+                  </p>
+                  <p className="truncate text-[10px] text-[var(--text-muted)]">
+                    {s.targetAccountLabel || s.publishChannel || 'Scheduled'}
+                  </p>
+                </div>
+                <span className="shrink-0 font-mono text-[10px] font-semibold text-[var(--text-secondary)] tabular-nums">
+                  {formatScheduleSlot(s.scheduledFor)}
+                </span>
+              </button>
+            ))}
+          </div>
         </div>
       )}
 
@@ -522,7 +616,7 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
                   )}
 
                   <span className="absolute left-2 top-2 rounded-md bg-black/70 px-2 py-0.5 font-mono text-[10px] font-semibold uppercase text-white">
-                    {asset.platform} · {asset.storageProvider === 'r2' ? 'R2' : 'SB'}
+                    {asset.platform} · {asset.preparedObjectKey ? 'PREPARED' : asset.storageProvider === 'r2' ? 'R2' : 'SB'}
                   </span>
                   <span
                     className={`absolute right-2 top-2 rounded-md px-2 py-0.5 text-[10px] font-semibold capitalize text-white ${
@@ -544,13 +638,32 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
 
                 <div className="flex flex-1 flex-col justify-between gap-3 p-3.5 text-xs">
                   <div className="space-y-1">
-                    <p className="truncate font-semibold text-[var(--text-primary)]">@{asset.owner}</p>
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="truncate font-semibold text-[var(--text-primary)]">@{asset.owner}</p>
+                      {asset.postPlan && (
+                        <span className="shrink-0 font-mono text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                          {asset.postPlan.city}, {asset.postPlan.state}
+                        </span>
+                      )}
+                    </div>
                     <p className="line-clamp-2 text-[11px] leading-snug text-[var(--text-secondary)]">
-                      {asset.caption || asset.title}
+                      {asset.postPlan?.fullCaption || asset.caption || asset.title}
                     </p>
                     <p className="font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
                       {formatBytes(asset.fileSizeBytes)} · {formatShortDate(asset.originalPostedAt || asset.archivedAt)}
                     </p>
+                    {asset.scheduledFor && (
+                      <p className="text-[10px] font-semibold text-indigo-600 dark:text-indigo-400 tabular-nums">
+                        Scheduled {formatScheduleSlot(asset.scheduledFor)} ·{' '}
+                        {asset.publishChannel === 'buffer' ? 'Buffer Auto-Post' : 'TikTok Inbox'}
+                        {asset.targetAccountLabel ? ` (${asset.targetAccountLabel})` : ''}
+                      </p>
+                    )}
+                    {asset.bufferError && (
+                      <p className="line-clamp-2 text-[10px] text-red-600 dark:text-red-400">
+                        Buffer: {asset.bufferError}
+                      </p>
+                    )}
                     {asset.tiktokSentAt && (
                       <p className="text-[10px] font-semibold text-sky-600 dark:text-sky-400">
                         Sent to {asset.targetAccountLabel || 'TikTok'} Drafts · {formatShortDate(asset.tiktokSentAt)}
@@ -564,6 +677,19 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
                   </div>
 
                   <div className="space-y-2">
+                    {asset.fileAvailable && (
+                      <button
+                        type="button"
+                        onClick={() => setStudioAsset(asset)}
+                        className="accent-btn flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold whitespace-nowrap"
+                      >
+                        <SlidersHorizontal className="h-3.5 w-3.5" />
+                        <span>
+                          {asset.postPlan ? 'Edit Post Studio & Schedule' : 'Open Post Studio & Edit'}
+                        </span>
+                      </button>
+                    )}
+
                     {ttStatus && ttStatus.accounts.length > 0 && (
                       <select
                         value={asset.targetAccountId || ''}
@@ -585,22 +711,33 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
                         type="button"
                         disabled={sendingDraftId === asset.id}
                         onClick={() => void handleSendToTikTokDraft(asset)}
-                        className="accent-btn flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold disabled:opacity-60"
+                        className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)] disabled:opacity-60"
                       >
                         {sendingDraftId === asset.id ? (
                           <>
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            <span>Sending to Drafts…</span>
+                            <span>Sending to Inbox…</span>
                           </>
                         ) : (
                           <>
                             <Send className="h-3.5 w-3.5" />
                             <span>
-                              Send to{' '}
-                              {asset.targetAccountLabel || ttStatus.accounts[0]?.displayName || 'TikTok'} Drafts
+                              Send Now to {asset.targetAccountLabel || ttStatus.accounts[0]?.displayName || 'TikTok'} Inbox
                             </span>
                           </>
                         )}
+                      </button>
+                    )}
+
+                    {asset.tiktokPublishId && asset.status !== 'posted' && (
+                      <button
+                        type="button"
+                        disabled={checkingStatusId === asset.id}
+                        onClick={() => void handleCheckTikTokStatus(asset)}
+                        className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--border-hairline)] px-3 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+                      >
+                        <RefreshCw className={`h-3 w-3 ${checkingStatusId === asset.id ? 'animate-spin' : ''}`} />
+                        <span>Check TikTok Publish Status</span>
                       </button>
                     )}
 
@@ -611,11 +748,7 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
                         onClick={() =>
                           prepared ? void handleSharePrepared(asset) : void handlePrepareVideo(asset)
                         }
-                        className={`flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold disabled:opacity-60 ${
-                          ttStatus && ttStatus.accounts.length > 0
-                            ? 'border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-primary)] hover:border-[var(--accent)]'
-                            : 'accent-btn'
-                        }`}
+                        className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] hover:border-[var(--accent)] disabled:opacity-60"
                       >
                         {isPreparing ? (
                           <>
@@ -630,7 +763,7 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
                         ) : (
                           <>
                             <Share2 className="h-3.5 w-3.5" />
-                            <span>Prepare &amp; Share</span>
+                            <span>Prepare &amp; Share (Phone)</span>
                           </>
                         )}
                       </button>
@@ -659,15 +792,29 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
                         </button>
                       )}
 
-                      {asset.caption && (
+                      {(asset.postPlan?.fullCaption || asset.caption) && (
                         <button
                           type="button"
-                          onClick={() => void handleCopyCaption(asset.caption)}
+                          onClick={() =>
+                            void handleCopyCaption(asset.postPlan?.fullCaption || asset.caption, 'Post caption')
+                          }
                           title="Copy caption"
                           aria-label="Copy caption"
                           className="rounded-lg border border-[var(--border-hairline)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
                         >
                           <Copy className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+
+                      {asset.postPlan?.pinnedComment && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyCaption(asset.postPlan!.pinnedComment, 'Pinned comment')}
+                          title="Copy pinned comment"
+                          aria-label="Copy pinned comment"
+                          className="rounded-lg border border-[var(--border-hairline)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                        >
+                          <MessageSquare className="h-3.5 w-3.5" />
                         </button>
                       )}
 
@@ -748,6 +895,22 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
             />
           </div>
         </div>
+      )}
+
+      {/* Post Studio & Video Prep Editor Modal */}
+      {studioAsset && (
+        <PostStudioModal
+          asset={studioAsset}
+          markets={markets}
+          bufferStatus={bufferStatus}
+          ttStatus={ttStatus}
+          onClose={() => setStudioAsset(null)}
+          onAssetUpdated={(updated) => {
+            setAssets((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+            setStudioAsset(updated);
+          }}
+          onToast={onToast}
+        />
       )}
     </div>
   );

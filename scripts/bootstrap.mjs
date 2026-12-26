@@ -153,10 +153,19 @@ async function main() {
   const hasSupabaseKey = Boolean(
     process.env.SUPABASE_SERVICE_ROLE_KEY || /^SUPABASE_SERVICE_ROLE_KEY=\S+/m.test(envText)
   );
-  if (hasSupabaseUrl && hasSupabaseKey) {
-    log('Supabase cloud sync configured — Apify tokens, saved profiles & download dedup will auto-hydrate.');
+  const hasSupabaseMgmt = Boolean(
+    process.env.SUPABASE_ACCESS_TOKEN ||
+      process.env.SUPABASE_MANAGEMENT_TOKEN ||
+      /^SUPABASE_(?:ACCESS|MANAGEMENT)_TOKEN=\S+/m.test(envText)
+  );
+  if ((hasSupabaseUrl && hasSupabaseKey) || hasSupabaseMgmt) {
+    log(
+      'Supabase auto-bootstrap configured — Apify, Buffer, TikTok & Cloud Vault will auto-hydrate on start.'
+    );
   } else {
-    log('Supabase service key not yet set; add SUPABASE_SERVICE_ROLE_KEY in .env or connect in Settings -> Cross-Device Cloud Sync.');
+    log(
+      'Supabase not yet set; add SUPABASE_ACCESS_TOKEN (or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY) in Secrets or connect in Settings -> Cross-Device Cloud Sync.'
+    );
   }
 
   const hasApifyEnv = Boolean(

@@ -1,71 +1,72 @@
-# MediaBulkArchiver (Instagram + YouTube + TikTok Bulk Downloader & Video Processing Studio)
+# MediaBulkArchiver (Instagram + YouTube + TikTok Bulk Downloader, Cloud Vault & Auto-Publisher)
 
-Full-stack **Instagram, YouTube & TikTok** bulk downloader and adaptive post-download video processing engine built with **React 19 + Vite + Tailwind CSS v4** and an **Express (`server.ts`)** backend:
+Full-stack **Instagram, YouTube & TikTok** bulk downloader, FFmpeg video preparation studio, Cloud Video Vault, and **Multi-Account TikTok Auto-Publisher** built with **React 19 + Vite + Tailwind CSS v4** and an **Express (`server.ts`)** backend:
 
 - **TikTok (No-Watermark):** Clean watermark-free MP4 videos, photo-mode slideshows, profile archives, reposts, `#hashtags`, topic search, original MP3 sounds, cover JPGs, and subtitles.
 - **YouTube:** Single Videos, Shorts, Full Channels, Playlists, and Search Queries — with muxed **MP4/WebM (360p–2160p 4K)**, **MP3/M4A** audio extraction, **HD thumbnails**, and **`.srt` subtitles**.
 - **Instagram:** Bulk Profiles, Posts, Reels, Stories, Highlights, Carousels, HD Profile Pictures, and CSV/JSON metadata scraping.
 - **Adaptive Post-Download Video Processing Engine:**
-  - **Pro Remaster (`remaster`):** Adaptive exposure/noise/loudness analysis, lossless H.264 video stream-copy when source is already clean, two-pass EBU R128 (`-14 LUFS`, `-1.5 dBTP`) loudness normalization with peak limiting, Contrast Adaptive Sharpening (`cas`), and exact fractional FPS preservation.
-  - **Creative Edit (`creative`):** Genuine scene boundary detection (preserving original chronology by default), optional `xfade`/`acrossfade` transitions, color looks (`vivid`, `warm`, `cool`, `noir`), SRT subtitle burning, and injection-safe `textfile=` brand watermarks/CTAs.
-  - **Social Ready (`social`):** `9:16`, `16:9`, `1:1`, and `4:5` ambient blur-pad or center-crop reframing, **H.264 / H.265 (`hvc1`) / VP9** encoding, BT.709 color tags, and automated QA validation (`SSIM`, `PSNR`, black/freeze detection, A/V sync drift, loudness & clipping checks).
-- **Cloud Video Vault (Zero Phone Storage):** Server-side upload to **Cloudflare R2** (primary) or private **Supabase Storage** (`mba-cloud-vault` fallback) with permanent ID + SHA-256 deduplication, Range-capable video streaming, status workflow (`ready` / `shared` / `posted`), 7-day posted-file cleanup, and two-step mobile **Prepare & Share to TikTok** handoff.
+  - **Pro Remaster (`remaster`):** Adaptive exposure/noise/loudness analysis, lossless H.264 stream-copy when clean, two-pass EBU R128 loudness normalization, sharpening, and exact FPS preservation.
+  - **Creative Edit (`creative`):** Genuine scene boundary detection, `xfade`/`acrossfade` transitions, color looks, SRT subtitle burning, and injection-safe `textfile=` overlays.
+  - **Social Ready (`social`):** `9:16`, `16:9`, `1:1`, and `4:5` reframing, H.264 / H.265 / VP9 encoding, BT.709 color tags, and automated QA validation (`SSIM`, `PSNR`, A/V sync).
+- **Cloud Video Vault (Zero Phone Storage):** Server-side upload to private **Supabase Storage** (`mba-cloud-vault`) or **Cloudflare R2** with ID + SHA-256 deduplication, Range video streaming, status workflow (`ready` / `shared` / `posted`), 7-day cleanup, and mobile **Prepare & Share to TikTok**.
+- **Property Post Studio (Reach v2) + Multi-Account Auto-Publishing:**
+  - **Reach v2 Engine & Compliance Validator:** 26 city markets, `A/B/C/D` copy rotation, 48h CTA cooldown, 6-post hashtag gap, isolated Pinned Comments, and **1080×1920 FFmpeg Video Prep** (metadata strip + centered safe-zone overlays).
+  - **Buffer Auto-Publishing (Free 3-Channel Support):** GraphQL + `tus` resumable video uploads straight from Cloud Vault to up to 3 connected TikTok channels on automatic schedules (no TikTok Business account verification needed).
+  - **TikTok Direct-to-Inbox (`video.upload`):** Multi-account OAuth + chunked inbox upload + 60s background schedule dispatcher + live publish status polling for manual GPS location-pin workflow.
 
 ---
 
-## Automated Setup Instructions (For Google AI Studio / Fresh Environments)
+## Zero-Hassle Auto-Configuration (GitHub Imports & Cross-Platform Hosts)
 
-When this repository is imported into a new Google AI Studio project or Node.js environment, run these steps automatically:
+> Full step-by-step instructions from TikTok Developer Portal down to cloud hosting live in **[`docs/COMPLETE_SETUP_GUIDE.md`](./docs/COMPLETE_SETUP_GUIDE.md)**.
 
-1. **Install Dependencies & Auto-Bootstrap Media Binaries:**
-   Run `npm install`.
-   - This installs runtime/dev dependencies (`tsx`, `typescript`, `vite`, `express`, `archiver`, etc.) **plus** bundled fallback binaries (`ffmpeg-static` and `ffprobe-static`).
-   - `postinstall` automatically runs `node scripts/bootstrap.mjs --quiet` to verify Node.js, FFmpeg/FFprobe (prefers full system binaries when installed, otherwise falls back to `ffmpeg-static`/`ffprobe-static`), overlay fonts, and env configuration.
-   - To also pre-download `yt-dlp` into `os.tmpdir()/mba-bin/`, run `npm run setup`.
-2. **Supabase Cloud Sync & Automatic Credentials (Fresh Imports / Cross-Device):**
-   - Provide server-side environment variables via your host's **Secrets / Environment Variables** UI or a local gitignored `.env` (`SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_SCHEMA=mba`, optional `SUPABASE_PROJECT_NAME`, or encrypted Gist vault `APIFY_VAULT_GIST_ID` + `VAULT_PASSPHRASE`).
-   - Once configured, the server automatically:
-     - Hydrates the shared **Apify token pool** (`mba.credentials` or encrypted vault) with zero manual token entry on subsequent imports.
-     - Restores **saved profile & channel snapshots** (`mba.fetched_profiles`) so already-loaded profiles never need to be re-scraped across devices or new environments (use **Refresh Live** when you want fresh posts).
-     - Enforces **server-side duplicate skipping** (`mba.downloaded`) and logs finished background ZIP downloads directly to Supabase even if the browser is closed.
-   - Optional overrides: `APIFY_API_TOKENS`, `FFMPEG_PATH`, `FFPROBE_PATH`, `OVERLAY_FONT_PATH`.
-   - **Never** hardcode or commit API keys, service role keys, or personal access tokens into tracked source files.
-3. **Audio Policy (Muted by Default):**
-   - All video downloads across **ZIP Archives**, **Direct Folder Save**, **Direct Browser Download**, and **Single-File Mastering** strip audio (`audioMode: 'mute'`) by default. Audio is only kept when the user explicitly selects original audio (`audioMode: 'original'` / `keepAudio=1`).
-4. **Verify Types, Build & Test Suites:**
-   - Run `npm run lint` (`tsc --noEmit`).
-   - Run `npm run build` (`vite build`).
-   - Run `npm run test:downloads` to verify URL canonicalization, MP4 `moov` validation, ZIP EOCD/bounds verification, `Content-Range` parsing, and mute-by-default enforcement.
-   - Optionally run `npm run test:processing` to execute the 10-case automated FFmpeg & QA test suite.
-5. **Run Full-Stack Server on Port `3000`:**
-   - Start/restart with `npm run dev` (`tsx server.ts` listening on `0.0.0.0:3000`).
-   - `vite.config.ts` includes `allowedHosts: true` so cloud preview proxy hostnames work out of the box.
-6. **Smoke-Test Health:**
-   - Verify `GET /api/v1/system/status` returns `{"ok":true,"unlimited":true,...}` including `ffmpeg.available: true`, `ytdlp.available: true`, `supabase.connected: true`, and `processing.ffmpegAvailable: true`.
-   - Verify `GET /api/v1/processing/capabilities` returns live compiled encoder/filter availability and worker pool limits.
+When this repository is pushed to GitHub and imported into a new **Google AI Studio** project or any Node host (**Render, Railway, Cloud Run, Fly.io, VPS**):
+
+1. **Install & Auto-Bootstrap (`npm install`):**
+   - `postinstall` automatically runs `node scripts/bootstrap.mjs --quiet` to verify Node.js, resolve FFmpeg/FFprobe (prefers system binaries, automatically falls back to bundled `ffmpeg-static`/`ffprobe-static`), and detect fonts/config.
+   - Run `npm run setup` to also pre-cache `yt-dlp` into `os.tmpdir()/mba-bin/`.
+2. **Add 1 Master Secret (Auto-Restores Every Key Everywhere):**
+   Set **either** of these in your host's **Secrets / Environment Variables** (or local gitignored `.env`):
+   - **1-Key Automatic:** `SUPABASE_ACCESS_TOKEN` (`sbp_...`, plus optional `SUPABASE_PROJECT_NAME`) — server startup (`autoBootstrapCloudEnv()`) auto-discovers your project, fetches `service_role`, applies `supabase/mba_schema.sql` (`mba` isolated schema), exposes `mba` in PostgREST, and writes `.env`.
+   - **OR Direct 2-Key:** `SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY` (+ `SUPABASE_SCHEMA=mba`).
+   Once connected, `server.ts` **automatically hydrates and bi-directionally syncs**:
+   - **Buffer API Key** (`mba.credentials` → `buffer_api`)
+   - **Apify Scraping Token Pool** (`mba.credentials` → `apify_tokens`, or encrypted Gist vault)
+   - **TikTok OAuth Client Key/Secret & Connected Accounts** (`mba.credentials` → `tiktok_oauth` + `mba.tiktok_accounts`)
+   - **Optional Cloudflare R2** (`mba.credentials` → `cloudflare_r2`)
+   - **All Cloud Vault Clips, Saved Profiles, Bookmarks, Rotation History & Dedup Logs**
+   - **Never** commit raw API keys, `.env`, or tokens to GitHub.
+3. **One-Time UI Fallback:** Even without host Secrets, opening **Settings → Cross-Device Cloud Sync (Supabase)** and connecting once auto-hydrates Apify, Buffer, TikTok, and Cloud Vault together.
+4. **TikTok OAuth Redirect Note (Inbox Mode Only):** Buffer needs zero domain changes. For TikTok Login Kit popup OAuth on a brand-new host domain, copy the **Active Callback URL** shown in **Settings → TikTok Accounts** (`https://<host>/api/v1/tiktok/oauth/callback`) and add it to TikTok Developer Portal → Login Kit → Redirect URIs.
+5. **Verify & Start on Port `3000`:**
+   - `npm run lint` (`tsc --noEmit`)
+   - `npm run build` (`vite build`)
+   - `npm run test:downloads` / `npm run test:processing`
+   - `npm run dev` (`tsx server.ts` on `0.0.0.0:3000`) or `NODE_ENV=production npm start`
 
 ---
 
 ## Documentation
 
-- **[`docs/CLOUD_VAULT.md`](./docs/CLOUD_VAULT.md)** — Zero-phone-storage Cloud Video Vault setup (Cloudflare R2 + private Supabase Storage fallback), SHA-256 deduplication, mobile Share Sheet flow, API reference, and security model.
-- **[`docs/DOWNLOAD_SYSTEM.md`](./docs/DOWNLOAD_SYSTEM.md)** — Full end-to-end download pipeline engineering guide (extraction, mute-by-default policy, hardlink caching, ZIP integrity, mobile saving, automated setup, and tests).
+- **[`docs/COMPLETE_SETUP_GUIDE.md`](./docs/COMPLETE_SETUP_GUIDE.md)** — **Master handbook**: permanent GitHub/host auto-sync architecture, Supabase setup, Buffer API & 3-channel auto-posting, TikTok Developer Portal & legal pages walkthrough, Apify encrypted vault, Property Post Studio, FFmpeg prep, and daily workflow.
+- **[`docs/CLOUD_VAULT.md`](./docs/CLOUD_VAULT.md)** — Zero-phone-storage Cloud Video Vault setup, deduplication, mobile Share Sheet handoff, and TikTok Inbox API details.
+- **[`docs/DOWNLOAD_SYSTEM.md`](./docs/DOWNLOAD_SYSTEM.md)** — End-to-end download pipeline engineering reference (extraction, mute-by-default policy, hardlink caching, ZIP splitting, Range streaming, and tests).
 - **[`docs/SUPABASE_SYNC.md`](./docs/SUPABASE_SYNC.md)** — Isolated `mba` PostgreSQL schema, RLS guarantees, and cross-device cloud sync setup.
 
 ---
 
 ## Architecture Overview
 
-- **`server.ts`** — Express entry point on port `3000` with Vite middleware in development and `dist/` static serving in production.
-- **`server/mediaAnalyzer.ts`** — Dynamic FFmpeg/FFprobe/font resolver, exact FPS probing, adaptive exposure/noise/loudness/crop/scene analysis, capability detection, and automated QA validator (`SSIM`, `PSNR`, `ebur128`, `blackdetect`, `freezedetect`, A/V drift).
-- **`server/mediaMaster.ts`** — Post-download processing engine supporting `passthrough`, `sanitize`, `remaster`, `creative`, and `social` profiles, lossless stream copy when clean, two-pass EBU R128 loudness, bounded worker queue, private `0o700` temp workspaces, and safe `textfile=` overlays.
-- **`server/masterCache.ts`** — Canonicalized SHA-256 media/master cache with hardlink-first (`linkOrCopyFile`) deduplication that survives rotating signed CDN tokens.
-- **`server/processingJobs.ts`** — Async background processing job manager with cancellation, TTL cleanup, and Range-enabled output streaming.
-- **`server/apifyPool.ts`**, **`server/instagramService.ts`**, **`server/tiktokService.ts`**, **`server/youtubeService.ts`**, **`server/ytdlpEngine.ts`**, **`server/zipWorker.ts`** — Multi-platform downloader, failover token pool, queued ZIP STORE builder, and O(N) ZIP part splitter.
-- **`scripts/bootstrap.mjs`** — Self-bootstrapping environment check & setup helper.
-- **`scripts/test-downloads.ts`** — Automated unit tests for cache canonicalization, MP4 `moov` checks, ZIP EOCD validation, `Content-Range` parsing, and mute-by-default rules.
-- **`scripts/test-processing.ts`** — Automated 10-test verification suite for the processing and QA engine.
-- **`src/`** — React 19 + Tailwind CSS v4 SPA with responsive mobile/desktop controls (`MasteringControls.tsx`, `ExportDrawer.tsx`, `SettingsView.tsx`, `QueueView.tsx`, `src/lib/folderSaver.ts`).
+- **`server.ts`** — Express entry point on port `3000` with Vite middleware in dev and `dist/` serving in production; auto-bootstraps cloud env & credentials on start.
+- **`server/supabaseSync.ts`** — Isolated `mba` persistence, `SUPABASE_ACCESS_TOKEN` auto-discovery + schema/PostgREST setup, bidirectional credential sync, and workspace bootstrap.
+- **`server/postComposer.ts` & `server/videoPrep.ts`** — Reach v2 property copy engine, anti-spam cooldown tracker, compliance validator, and 1080×1920 FFmpeg overlay/fingerprint renderer.
+- **`server/bufferService.ts` & `server/tiktokDrafts.ts`** — Buffer GraphQL + `tus` scheduled publisher (up to 3 free channels) and multi-account TikTok OAuth + Inbox dispatcher + status poller.
+- **`server/cloudVault.ts`** — Cloud Video Vault storage engine (Supabase Storage private bucket / optional Cloudflare R2) with SHA-256 deduplication and Range streaming.
+- **`server/mediaAnalyzer.ts`, `server/mediaMaster.ts`, `server/masterCache.ts`, `server/processingJobs.ts`** — Adaptive FFmpeg probing, two-pass loudness, lossless stream copy, hardlink master cache, and QA validator.
+- **`server/apifyPool.ts`, `server/tokenVault.ts`, `server/instagramService.ts`, `server/tiktokService.ts`, `server/youtubeService.ts`, `server/ytdlpEngine.ts`, `server/zipWorker.ts`** — Multi-platform downloader, failover token pool, AES-256-GCM vault, and ZIP builder/splitter.
+- **`legal-site/`** — Standalone static privacy policy, terms of service, and 1024×1024 PNG icon for OAuth app verification (`/terms` and `/privacy` are also served directly by Express).
+- **`src/`** — React 19 + Tailwind CSS v4 SPA (`PostStudioModal.tsx`, `CloudVaultView.tsx`, `SettingsView.tsx`, `MasteringControls.tsx`, `ExportDrawer.tsx`, `QueueView.tsx`).
 
 ---
 
@@ -73,24 +74,17 @@ When this repository is imported into a new Google AI Studio project or Node.js 
 
 | Endpoint | Method | Purpose |
 | :--- | :--- | :--- |
-| `/api/v1/system/status` | `GET` | Health, FFmpeg/yt-dlp/processing capabilities & Apify pool count |
-| `/api/v1/processing/capabilities` | `GET` | Live encoder, filter, hardware acceleration & worker pool summary |
-| `/api/v1/media/analyze` | `POST` | Adaptive pre-processing analysis (exposure, noise, loudness, scenes) |
-| `/api/v1/media/master` | `POST` | Processes & streams a single media file with QA response headers |
-| `/api/v1/media/master-download` | `GET` | 1-click professional remaster download endpoint |
-| `/api/v1/processing/jobs` | `GET` / `POST` | List or enqueue background processing jobs with full QA reports |
-| `/api/v1/processing/jobs/:jobId` | `GET` | Poll job stage, progress, analysis & QA report |
-| `/api/v1/processing/jobs/:jobId/output` | `GET` | Stream/download completed output (supports HTTP `Range` preview) |
-| `/api/v1/processing/jobs/:jobId/cancel` | `POST` | Cancel an active/queued job and clean up workspace files |
-| `/api/v1/instagram/inspect/start` | `POST` | Starts non-blocking streaming inspect job (IG/YT/TikTok) |
-| `/api/v1/instagram/inspect/:jobId` | `GET` | Polls live inspect progress & streamed items |
-| `/api/v1/tiktok/resolve` | `POST` | Resolves a watermark-free TikTok MP4 stream |
-| `/api/v1/youtube/resolve` | `POST` | Resolves a YouTube video/Short MP4/WebM/MP3/M4A stream |
-| `/api/v1/instagram/download` | `POST` | Starts background ZIP / JSON / CSV archive job |
-| `/api/v1/vault/status` | `GET` | Cloud Video Vault provider status, R2 activation flag & storage stats |
-| `/api/v1/vault/save` | `POST` | Uploads selected items to Cloud Vault with ID + SHA-256 deduplication |
-| `/api/v1/vault/assets` | `GET` | Lists Cloud Vault items filtered by status, platform, owner, or search |
-| `/api/v1/vault/assets/:id/stream` | `GET` | Streams a stored video with HTTP `Range` (`206`) & `nosniff` headers |
-| `/api/v1/vault/assets/:id/status` | `PATCH` | Updates status (`ready`/`shared`/`posted`) and optionally frees cloud space |
-| `/api/v1/vault/cleanup` | `POST` | Deletes cloud files for `posted` items older than N days (keeps dedup history) |
-| `/api/v1/image_proxy` | `GET` | Allowlisted CDN media proxy |
+| `/api/v1/system/status` | `GET` | Health, FFmpeg/yt-dlp/processing capabilities, Supabase & Apify pool count |
+| `/api/v1/system/connect-supabase` | `POST` | Connect Supabase via `sbp_` token or URL/key and auto-hydrate Apify, Buffer & TikTok |
+| `/api/v1/buffer/status` / `config` | `GET` / `POST` / `DELETE` | Verify Buffer API key, list connected channels, or clear key |
+| `/api/v1/tiktok/oauth/status` / `config` / `url` / `callback` | `GET` / `POST` | Configure TikTok Sandbox keys and connect multiple TikTok accounts |
+| `/api/v1/studio/markets` | `GET` | List curated city markets for Reach v2 composer |
+| `/api/v1/vault/assets/:id/generate-plan` / `plan` | `POST` / `PATCH` | Generate, customize, and validate Reach v2 post plans & spaced slots |
+| `/api/v1/vault/assets/:id/prepare-video` | `POST` | Render 1080×1920 clean MP4 with stripped metadata & burned overlays |
+| `/api/v1/vault/assets/:id/schedule` | `POST` | Schedule clip to Buffer (auto-post) or TikTok Inbox dispatcher |
+| `/api/v1/vault/assets/:id/send-tiktok-draft` / `check-tiktok-status` | `POST` | Immediate send to TikTok Inbox & live publish status polling |
+| `/api/v1/vault/status` / `save` / `assets` / `cleanup` | `GET` / `POST` | Cloud Vault storage status, async upload, listing & 7-day cleanup |
+| `/api/v1/inspect/start` / `:jobId` / `:jobId/events` | `POST` / `GET` | Non-blocking streaming inspect jobs + SSE updates (IG/YT/TikTok) |
+| `/api/v1/media/analyze` / `master` / `processing/jobs` | `POST` / `GET` | Adaptive FFmpeg analysis, mastering, and background processing jobs |
+| `/api/v1/instagram/download` / `/download/:jobId/*` | `POST` / `GET` | Background ZIP archives, O(N) parts, staged streaming & verification |
+| `/terms` & `/privacy` | `GET` | Public Terms of Service & Privacy Policy pages for OAuth apps |

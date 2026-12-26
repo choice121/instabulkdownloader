@@ -111,10 +111,23 @@ ALTER TABLE mba.cloud_assets
   ADD COLUMN IF NOT EXISTS tiktok_publish_id text,
   ADD COLUMN IF NOT EXISTS tiktok_sent_at bigint,
   ADD COLUMN IF NOT EXISTS tiktok_send_status text,
-  ADD COLUMN IF NOT EXISTS tiktok_last_error text;
+  ADD COLUMN IF NOT EXISTS tiktok_last_error text,
+  ADD COLUMN IF NOT EXISTS post_plan_json jsonb,
+  ADD COLUMN IF NOT EXISTS scheduled_for bigint,
+  ADD COLUMN IF NOT EXISTS publish_channel text,
+  ADD COLUMN IF NOT EXISTS buffer_post_id text,
+  ADD COLUMN IF NOT EXISTS buffer_channel_id text,
+  ADD COLUMN IF NOT EXISTS buffer_status text,
+  ADD COLUMN IF NOT EXISTS buffer_error text,
+  ADD COLUMN IF NOT EXISTS prepared_object_key text,
+  ADD COLUMN IF NOT EXISTS prepared_at bigint;
 
 CREATE INDEX IF NOT EXISTS mba_cloud_assets_target_account_idx
   ON mba.cloud_assets (target_account_id, status);
+
+CREATE INDEX IF NOT EXISTS mba_cloud_assets_scheduled_idx
+  ON mba.cloud_assets (publish_channel, scheduled_for)
+  WHERE scheduled_for IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS mba.tiktok_accounts (
   open_id text PRIMARY KEY,
@@ -135,6 +148,23 @@ CREATE TABLE IF NOT EXISTS mba.tiktok_accounts (
 CREATE INDEX IF NOT EXISTS mba_tiktok_accounts_connected_at_idx
   ON mba.tiktok_accounts (connected_at ASC);
 
+CREATE TABLE IF NOT EXISTS mba.post_rotation_state (
+  account_key text PRIMARY KEY,
+  last_city text,
+  last_layout text,
+  last_bridge text,
+  last_cta text,
+  last_cta_at bigint,
+  last_pinned_comment text,
+  last_service_paragraph text,
+  last_trust_signal text,
+  recent_cta_history jsonb NOT NULL DEFAULT '[]'::jsonb,
+  recent_hashtag_sets jsonb NOT NULL DEFAULT '[]'::jsonb,
+  recent_cities jsonb NOT NULL DEFAULT '[]'::jsonb,
+  okc_counter integer NOT NULL DEFAULT 0,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
 ALTER TABLE mba.fetched_profiles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mba.bookmarks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mba.downloaded ENABLE ROW LEVEL SECURITY;
@@ -142,7 +172,9 @@ ALTER TABLE mba.studio_state ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mba.credentials ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mba.cloud_assets ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mba.tiktok_accounts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE mba.post_rotation_state ENABLE ROW LEVEL SECURITY;
 
 GRANT USAGE ON SCHEMA mba TO service_role;
 GRANT ALL ON ALL TABLES IN SCHEMA mba TO service_role;
 ALTER DEFAULT PRIVILEGES IN SCHEMA mba GRANT ALL ON TABLES TO service_role;
+

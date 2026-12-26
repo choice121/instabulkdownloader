@@ -566,6 +566,91 @@ export interface CloudVaultAsset {
   tiktokSentAt?: number | null;
   tiktokSendStatus?: 'idle' | 'sending' | 'sent' | 'error' | null;
   tiktokLastError?: string | null;
+  preparedObjectKey?: string | null;
+  preparedAt?: number | null;
+  scheduledFor?: number | null;
+  publishChannel?: 'buffer' | 'tiktok_inbox' | null;
+  bufferPostId?: string | null;
+  bufferChannelId?: string | null;
+  bufferStatus?: 'scheduled' | 'sent' | 'error' | null;
+  bufferError?: string | null;
+  postPlan?: PropertyPostPlan | null;
+}
+
+export type PropertyPostType = 'standard' | 'executive' | 'reach';
+export type PropertyPostStyle = 'reach_v2' | 'emoji_c' | 'facebook_stripped';
+export type OverlayLayoutCode = 'A' | 'B' | 'C' | 'D';
+export type PostReviewStatus = 'draft' | 'approved' | 'scheduled' | 'published';
+
+export interface CityMarketPreset {
+  city: string;
+  state: string;
+  stateFull: string;
+  executiveAllowed?: boolean;
+  defaultPrice2x2: number;
+  defaultPrice3x2: number;
+  defaultPrice3x3: number;
+  defaultPrice4x2: number;
+  executivePrice: number;
+  cityTag: string;
+  altCityTag: string;
+  stateTag: string;
+  neighborhoods: string[];
+}
+
+export interface PropertyPostPlan {
+  postType: PropertyPostType;
+  style: PropertyPostStyle;
+  city: string;
+  state: string;
+  neighborhood: string;
+  beds: number;
+  baths: number;
+  priceMonthly: number;
+  isIllustrativePrice: boolean;
+  layout: OverlayLayoutCode;
+  overlayTopLines: string[];
+  overlayBottomLines: string[];
+  overlayBlock: string;
+  bridgeLine: string;
+  captionLine1: string;
+  ctaLine: string;
+  hashtags: string[];
+  fullCaption: string;
+  pinnedComment: string;
+  facebookCaption: string;
+  locationTag: string;
+  // Video prep / editing settings
+  trimStartSec: number;
+  trimEndSec: number | null;
+  coverOffsetMs: number;
+  burnOverlay: boolean;
+  muteAudio: boolean;
+  refreshFingerprint: boolean;
+  // Compliance & review state
+  compliancePassed: boolean;
+  complianceIssues: string[];
+  reviewStatus: PostReviewStatus;
+  updatedAt: number;
+}
+
+export interface BufferChannel {
+  id: string;
+  organizationId: string;
+  organizationName: string;
+  name: string;
+  displayName: string;
+  service: string;
+  avatar: string | null;
+  isQueuePaused: boolean;
+}
+
+export interface BufferStatus {
+  configured: boolean;
+  apiKeyMasked: string | null;
+  source: 'env' | 'supabase' | 'none';
+  channels: BufferChannel[];
+  error: string | null;
 }
 
 export interface CloudVaultStatus {

@@ -14,6 +14,7 @@ import {
   uploadFileToCloudVaultStorage,
 } from './cloudVault';
 import { FFMPEG_BIN, OVERLAY_FONT_FILE, probeMediaDetailed, sanitizeProcessingError } from './mediaAnalyzer';
+import { inspectSourceVideoForSafety, verifyPreparedVideoSafety } from './videoGuard';
 
 const execFileAsync = promisify(execFile);
 
@@ -71,24 +72,84 @@ export async function preparePropertyVideoAsset(input: {
     }
 
     const duration = probe.durationSec || 12;
+
+    // Hands-off Video Safety Guard: detects Erik's realtor business card outros, burned intro text & speech risk
+    const guard = await inspectSourceVideoForSafety({
+      rawPath,
+      durationSec: duration,
+      width: probe.width,
+      height: probe.height,
+      hasAudio: probe.hasAudio,
+      sourceCaption: existing.caption,
+      workDir,
+    });
+
+    if (guard.safetyReport.quarantined) {
+      throw new Error(
+        `Safety Gate Quarantined: ${guard.safetyReport.visionBlockedReason || guard.safetyReport.notes[0] || 'Clip failed hands-off realtor safety scan'}`
+      );
+    }
+
+    const nowSeed = Date.now();
+    let seedHash = 0;
+    const seedSrc = `${existing.id}:${existing.targetAccountId || ''}:${nowSeed}`;
+    for (let i = 0; i < seedSrc.length; i += 1) {
+      seedHash = (seedHash * 31 + seedSrc.charCodeAt(i)) >>> 0;
+    }
+
+    const refresh = input.plan.refreshFingerprint !== false;
     const requestedStart = Math.max(0, Number(input.plan.trimStartSec) || 0);
-    const startSec =
-      requestedStart > 0
-        ? Math.min(requestedStart, Math.max(0, duration - 1.5))
-        : input.plan.refreshFingerprint && duration > 6
-          ? 0.25
+    const autoHeadTrim =
+      guard.recommendedTrimStartSec && guard.recommendedTrimStartSec > 0
+        ? guard.recommendedTrimStartSec
+        : refresh && duration > 5
+          ? 0.35 + (seedHash % 70) / 100
           : 0;
+    const startSec =
+      requestedStart > 0 ? Math.min(requestedStart, Math.max(0, duration - 1.5)) : autoHeadTrim;
 
     const requestedEnd =
       input.plan.trimEndSec !== null && input.plan.trimEndSec !== undefined
         ? Number(input.plan.trimEndSec)
         : 0;
+    const guardTailEnd = guard.recommendedTrimEndSec;
+    const effectiveEndTarget =
+      requestedEnd > startSec + 1.2 && guardTailEnd
+        ? Math.min(requestedEnd, guardTailEnd)
+        : requestedEnd > startSec + 1.2
+          ? requestedEnd
+          : guardTailEnd || 0;
+
+    const autoTailTrim =
+      effectiveEndTarget > 0
+        ? 0
+        : refresh && duration > 8
+          ? 0.25 + ((seedHash >> 4) % 30) / 100
+          : 0;
     const clipDuration =
-      requestedEnd > startSec + 1.2
-        ? Math.min(requestedEnd - startSec, Math.max(1.2, duration - startSec))
-        : null;
+      effectiveEndTarget > startSec + 1.2
+        ? Math.min(effectiveEndTarget - startSec, Math.max(1.2, duration - startSec))
+        : autoTailTrim > 0 && duration - startSec - autoTailTrim > 2.5
+          ? duration - startSec - autoTailTrim
+          : null;
 
     const isLandscape = probe.width > probe.height && probe.width > 0 && probe.height > 0;
+    const zoomFactor = refresh
+      ? Math.max(1.02, Math.min(1.12, Number(input.plan.zoomCropFactor) || 1.05))
+      : 1;
+    const speedFactor = refresh
+      ? Math.max(0.98, Math.min(1.08, Number(input.plan.speedFactor) || 1.04))
+      : 1;
+
+    // Even integer dimensions with slight seeded crop offset so pixel grids never align 1:1 with prior uploads
+    const scaledW = Math.round((1080 * zoomFactor) / 2) * 2;
+    const scaledH = Math.round((1920 * zoomFactor) / 2) * 2;
+    const slackX = Math.max(0, scaledW - 1080);
+    const slackY = Math.max(0, scaledH - 1920);
+    const cropX = slackX > 4 ? Math.round(slackX / 2) + ((seedHash % 9) - 4) * Math.min(1, Math.floor(slackX / 8)) : Math.floor(slackX / 2);
+    const cropY = slackY > 4 ? Math.round(slackY / 2) + (((seedHash >> 3) % 9) - 4) * Math.min(1, Math.floor(slackY / 8)) : Math.floor(slackY / 2);
+    const safeCropX = Math.max(0, Math.min(slackX, cropX));
+    const safeCropY = Math.max(0, Math.min(slackY, cropY));
 
     const filterStages: string[] = [];
     let currentLabel = '[0:v]';
@@ -97,19 +158,37 @@ export async function preparePropertyVideoAsset(input: {
       filterStages.push(
         `[0:v]scale=1080:1920:force_original_aspect_ratio=increase,boxblur=24:6,crop=1080:1920[bg]`,
         `[0:v]scale=1080:1920:force_original_aspect_ratio=decrease[fg]`,
-        `[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[scaled]`
+        zoomFactor > 1.005
+          ? `[bg][fg]overlay=(W-w)/2:(H-h)/2,scale=${scaledW}:${scaledH}:flags=lanczos,crop=1080:1920:${safeCropX}:${safeCropY},setsar=1[scaled]`
+          : `[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[scaled]`
       );
       currentLabel = '[scaled]';
     } else {
       filterStages.push(
-        `[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1[scaled]`
+        zoomFactor > 1.005
+          ? `[0:v]scale=${scaledW}:${scaledH}:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920:${safeCropX}:${safeCropY},setsar=1[scaled]`
+          : `[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1[scaled]`
       );
       currentLabel = '[scaled]';
     }
 
     const toneFilters: string[] = [];
-    if (input.plan.refreshFingerprint) {
-      toneFilters.push('eq=contrast=1.03:saturation=1.04', 'unsharp=3:3:0.35:3:3:0.0');
+    if (input.plan.mirrorVideo) {
+      toneFilters.push('hflip');
+    }
+    if (Math.abs(speedFactor - 1) > 0.005) {
+      toneFilters.push(`setpts=PTS/${speedFactor.toFixed(4)}`);
+    }
+    if (refresh) {
+      const contrast = (1.02 + ((seedHash % 4) * 0.008)).toFixed(3);
+      const saturation = (1.02 + (((seedHash >> 2) % 4) * 0.009)).toFixed(3);
+      const brightness = (((seedHash >> 5) % 3) * 0.006 - 0.004).toFixed(3);
+      toneFilters.push(`eq=contrast=${contrast}:saturation=${saturation}:brightness=${brightness}`, 'unsharp=3:3:0.35:3:3:0.0');
+    }
+
+    // If source clip showed opening lower-third California text risk, anchor an opaque frosted dark card for first 6.5s
+    if (guard.coverOpeningLowerThird && input.plan.burnOverlay) {
+      toneFilters.push(`drawbox=x=70:y=1385:w=940:h=345:color=black@0.88:t=fill:enable='lt(t,6.5)'`);
     }
 
     if (input.plan.burnOverlay && fs.existsSync(OVERLAY_FONT_FILE)) {
@@ -122,7 +201,7 @@ export async function preparePropertyVideoAsset(input: {
         await fs.promises.writeFile(lineFile, topLines[i], { encoding: 'utf8', mode: 0o600 });
         const yPos = 190 + i * 72;
         toneFilters.push(
-          `drawtext=fontfile='${fontEsc}':textfile='${escapeDrawtextPath(lineFile)}':expansion=none:fontcolor=white@0.98:fontsize=46:box=1:boxcolor=black@0.64:boxborderw=14:x=(w-text_w)/2:y=${yPos}`
+          `drawtext=fontfile='${fontEsc}':textfile='${escapeDrawtextPath(lineFile)}':expansion=none:fontcolor=white@0.98:fontsize=46:box=1:boxcolor=black@0.72:boxborderw=14:x=(w-text_w)/2:y=${yPos}`
         );
       }
 
@@ -131,7 +210,7 @@ export async function preparePropertyVideoAsset(input: {
         await fs.promises.writeFile(lineFile, bottomLines[i], { encoding: 'utf8', mode: 0o600 });
         const yPos = 1410 + i * 58;
         toneFilters.push(
-          `drawtext=fontfile='${fontEsc}':textfile='${escapeDrawtextPath(lineFile)}':expansion=none:fontcolor=white@0.96:fontsize=34:box=1:boxcolor=black@0.64:boxborderw=12:x=(w-text_w)/2:y=${yPos}`
+          `drawtext=fontfile='${fontEsc}':textfile='${escapeDrawtextPath(lineFile)}':expansion=none:fontcolor=white@0.96:fontsize=34:box=1:boxcolor=black@0.76:boxborderw=14:x=(w-text_w)/2:y=${yPos}`
         );
       }
     }
@@ -163,21 +242,49 @@ export async function preparePropertyVideoAsset(input: {
       '-preset',
       'veryfast',
       '-crf',
-      '21',
+      '23',
+      '-maxrate',
+      '4500k',
+      '-bufsize',
+      '9000k',
       '-pix_fmt',
       'yuv420p',
       '-r',
       '30'
     );
 
-    if (input.plan.muteAudio || !probe.hasAudio) {
+    const effectiveAudioMode =
+      input.plan.muteAudio || input.plan.audioRemixMode === 'mute' || guard.forceMuteAudio
+        ? 'mute'
+        : input.plan.audioRemixMode || (refresh ? 'unique_remix' : 'original');
+
+    if (effectiveAudioMode === 'mute' || !probe.hasAudio) {
       args.push('-an');
-    } else {
+    } else if (effectiveAudioMode === 'unique_remix') {
+      const pitchShift = 1.018 + ((seedHash % 7) * 0.002);
+      const tempoAdjust = Math.max(0.92, Math.min(1.12, speedFactor / pitchShift));
+      const shiftedRate = Math.round(44100 * pitchShift);
       args.push(
         '-map',
         '0:a?',
         '-af',
-        'loudnorm=I=-14:TP=-1.5:LRA=11',
+        `aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,asetrate=${shiftedRate},aresample=44100,atempo=${tempoAdjust.toFixed(4)},loudnorm=I=-14:TP=-1.5:LRA=11`,
+        '-c:a',
+        'aac',
+        '-b:a',
+        '128k',
+        '-ar',
+        '44100',
+        '-ac',
+        '2'
+      );
+    } else {
+      const audioTempo = Math.abs(speedFactor - 1) > 0.005 ? `atempo=${speedFactor.toFixed(4)},` : '';
+      args.push(
+        '-map',
+        '0:a?',
+        '-af',
+        `${audioTempo}loudnorm=I=-14:TP=-1.5:LRA=11`,
         '-c:a',
         'aac',
         '-b:a',
@@ -198,9 +305,58 @@ export async function preparePropertyVideoAsset(input: {
       throw new Error(`Could not render prepared video: ${msg}`);
     }
 
-    const outProbe = await probeMediaDetailed(outPath);
+    let outProbe = await probeMediaDetailed(outPath);
     if (!outProbe.hasVideo || outProbe.fileSizeBytes <= 0) {
       throw new Error('Prepared output video failed verification.');
+    }
+
+    // Ensure Supabase Storage free-tier 50 MB per-object limit is never exceeded
+    const SUPABASE_SAFE_MAX_BYTES = 45 * 1024 * 1024;
+    if (existing.storageProvider === 'supabase' && outProbe.fileSizeBytes > SUPABASE_SAFE_MAX_BYTES) {
+      const compactPath = path.join(workDir, 'prepared_compact.mp4');
+      const dur = Math.max(5, outProbe.durationSec || duration);
+      const targetVideoKbps = Math.max(900, Math.min(3500, Math.floor(((40 * 1024 * 1024 * 8) / dur - 128000) / 1000)));
+      await execFileAsync(
+        FFMPEG_BIN,
+        [
+          '-y',
+          '-hide_banner',
+          '-threads',
+          '2',
+          '-i',
+          outPath,
+          '-map_metadata',
+          '-1',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-b:v',
+          `${targetVideoKbps}k`,
+          '-maxrate',
+          `${targetVideoKbps}k`,
+          '-bufsize',
+          `${targetVideoKbps * 2}k`,
+          '-pix_fmt',
+          'yuv420p',
+          '-c:a',
+          'copy',
+          '-movflags',
+          '+faststart',
+          compactPath,
+        ],
+        { timeout: 120_000, maxBuffer: 4 * 1024 * 1024 }
+      );
+      const compactProbe = await probeMediaDetailed(compactPath);
+      if (compactProbe.hasVideo && compactProbe.fileSizeBytes > 0) {
+        await fs.promises.rename(compactPath, outPath);
+        outProbe = compactProbe;
+      }
+    }
+
+    const postCheck = await verifyPreparedVideoSafety(outPath);
+    if (!postCheck.passed) {
+      throw new Error(postCheck.reason || 'Post-render safety audit failed — upload blocked.');
     }
 
     const now = Date.now();
@@ -219,6 +375,9 @@ export async function preparePropertyVideoAsset(input: {
       prepared_at: now,
       post_plan_json: {
         ...input.plan,
+        muteAudio: effectiveAudioMode === 'mute',
+        audioRemixMode: effectiveAudioMode,
+        safetyReport: guard.safetyReport,
         reviewStatus: input.plan.reviewStatus === 'draft' ? 'approved' : input.plan.reviewStatus,
         updatedAt: now,
       },

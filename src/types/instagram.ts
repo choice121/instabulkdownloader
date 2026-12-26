@@ -579,14 +579,32 @@ export interface CloudVaultAsset {
 
 export type PropertyPostType = 'standard' | 'executive' | 'reach';
 export type PropertyPostStyle = 'reach_v2' | 'emoji_c' | 'facebook_stripped';
+export type PropertyIntentMode = 'auto_3_plus_2' | 'discovery' | 'second_chance';
 export type OverlayLayoutCode = 'A' | 'B' | 'C' | 'D';
 export type PostReviewStatus = 'draft' | 'approved' | 'scheduled' | 'published';
+
+export interface VideoSafetyReport {
+  outroDetected: boolean;
+  outroCutSec: number | null;
+  headCutSec: number | null;
+  openingTextRisk: boolean;
+  coverOpeningLowerThird: boolean;
+  speechDetected: boolean;
+  audioAction: 'kept' | 'remixed' | 'muted_speech_guard';
+  visionScanned: boolean;
+  visionBlockedReason?: string | null;
+  quarantined: boolean;
+  notes: string[];
+  verifiedAt: number;
+}
 
 export interface CityMarketPreset {
   city: string;
   state: string;
   stateFull: string;
   executiveAllowed?: boolean;
+  geoPod?: 'tx_okc' | 'ok_kc' | 'sunbelt_se' | 'midwest_north';
+  manualOnly?: boolean;
   defaultPrice2x2: number;
   defaultPrice3x2: number;
   defaultPrice3x3: number;
@@ -601,6 +619,8 @@ export interface CityMarketPreset {
 export interface PropertyPostPlan {
   postType: PropertyPostType;
   style: PropertyPostStyle;
+  intentMode?: 'discovery' | 'second_chance';
+  geoPod?: string;
   city: string;
   state: string;
   neighborhood: string;
@@ -620,17 +640,22 @@ export interface PropertyPostPlan {
   pinnedComment: string;
   facebookCaption: string;
   locationTag: string;
-  // Video prep / editing settings
+  // Video prep / editing & originality shield settings
   trimStartSec: number;
   trimEndSec: number | null;
   coverOffsetMs: number;
   burnOverlay: boolean;
   muteAudio: boolean;
   refreshFingerprint: boolean;
+  speedFactor?: number;
+  zoomCropFactor?: number;
+  mirrorVideo?: boolean;
+  audioRemixMode?: 'original' | 'unique_remix' | 'mute';
   // Compliance & review state
   compliancePassed: boolean;
   complianceIssues: string[];
   reviewStatus: PostReviewStatus;
+  safetyReport?: VideoSafetyReport | null;
   updatedAt: number;
 }
 
@@ -693,6 +718,35 @@ export interface CloudVaultJobStatus {
   currentLabel: string;
   failures: Array<{ itemId: string; label: string; reason: string }>;
   savedAssetIds: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CloudAutopilotResultItem {
+  assetId: string;
+  owner: string;
+  city: string;
+  accountLabel: string;
+  scheduledFor: number;
+  status: 'scheduled' | 'failed' | 'quarantined';
+  intentMode?: 'discovery' | 'second_chance';
+  safetyNote?: string;
+  error?: string;
+}
+
+export interface CloudAutopilotJobStatus {
+  jobId: string;
+  status: 'queued' | 'processing' | 'done' | 'error';
+  channel: 'buffer' | 'tiktok_inbox';
+  order: 'oldest_source' | 'newest_source';
+  intentMode?: PropertyIntentMode;
+  totalItems: number;
+  processedItems: number;
+  scheduledCount: number;
+  skippedQuarantined?: number;
+  failedCount: number;
+  currentLabel: string;
+  results: CloudAutopilotResultItem[];
   createdAt: number;
   updatedAt: number;
 }

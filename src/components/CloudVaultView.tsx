@@ -1,4 +1,5 @@
 import {
+  ArrowUpDown,
   Calendar,
   Check,
   CheckCircle2,
@@ -13,9 +14,11 @@ import {
   Search,
   Send,
   Share2,
+  ShieldCheck,
   SlidersHorizontal,
   Trash2,
   X,
+  Zap,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { proxyMediaUrl } from '../lib/format';
@@ -24,9 +27,11 @@ import type {
   BufferStatus,
   CityMarketPreset,
   CloudAssetStatus,
+  CloudAutopilotJobStatus,
   CloudVaultAsset,
   CloudVaultJobStatus,
   CloudVaultStatus,
+  PropertyIntentMode,
   TikTokDraftsStatus,
 } from '../types/instagram';
 
@@ -61,8 +66,10 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
   const [statusInfo, setStatusInfo] = useState<CloudVaultStatus | null>(null);
   const [assets, setAssets] = useState<CloudVaultAsset[]>([]);
   const [jobs, setJobs] = useState<CloudVaultJobStatus[]>([]);
+  const [autopilotJobs, setAutopilotJobs] = useState<CloudAutopilotJobStatus[]>([]);
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState<'all' | CloudAssetStatus>('ready');
+  const [sortOrder, setSortOrder] = useState<'oldest_source' | 'newest_source' | 'newest_archived'>('oldest_source');
   const [search, setSearch] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [preparedFiles, setPreparedFiles] = useState<Record<string, File>>({});
@@ -77,12 +84,23 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
   const [sendingDraftId, setSendingDraftId] = useState<string | null>(null);
   const [checkingStatusId, setCheckingStatusId] = useState<string | null>(null);
 
+  // Batch Autopilot Scheduler controls
+  const [autoBatchSize, setAutoBatchSize] = useState<number>(15);
+  const [autoChannel, setAutoChannel] = useState<'buffer' | 'tiktok_inbox'>('buffer');
+  const [autoOrder, setAutoOrder] = useState<'oldest_source' | 'newest_source'>('oldest_source');
+  const [autoIntentMode, setAutoIntentMode] = useState<PropertyIntentMode>('auto_3_plus_2');
+  const [autoAudioMode, setAutoAudioMode] = useState<'unique_remix' | 'mute' | 'original'>('unique_remix');
+  const [autoMirror, setAutoMirror] = useState<boolean>(false);
+  const [autoOkcWeighted, setAutoOkcWeighted] = useState<boolean>(false);
+  const [startingAutopilot, setStartingAutopilot] = useState(false);
+
   const loadAll = useCallback(async () => {
     try {
-      const [sRes, aRes, jRes, ttRes, bufRes, mktRes] = await Promise.all([
+      const [sRes, aRes, jRes, apRes, ttRes, bufRes, mktRes] = await Promise.all([
         fetch('/api/v1/vault/status'),
-        fetch('/api/v1/vault/assets'),
+        fetch(`/api/v1/vault/assets?sort=${encodeURIComponent(sortOrder)}`),
         fetch('/api/v1/vault/jobs'),
+        fetch('/api/v1/vault/autopilot/jobs'),
         fetch('/api/v1/tiktok/oauth/status'),
         fetch('/api/v1/buffer/status'),
         fetch('/api/v1/studio/markets'),
@@ -97,11 +115,17 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
         setJobs(jData.jobs || []);
         onVaultJobUpdate?.(jData.jobs || []);
       }
+      if (apRes.ok) {
+        const apData = (await apRes.json()) as { jobs: CloudAutopilotJobStatus[] };
+        setAutilotJobsSafe(apData.jobs || []);
+      }
       if (ttRes.ok) {
         setTtStatus((await ttRes.json()) as TikTokDraftsStatus);
       }
       if (bufRes.ok) {
-        setBufferStatus((await bufRes.json()) as BufferStatus);
+        const b = (await bufRes.json()) as BufferStatus;
+        setBufferStatus(b);
+        if (b.channels.length === 0) setAutoChannel('tiktok_inbox');
       }
       if (mktRes.ok) {
         const mData = (await mktRes.json()) as { markets: CityMarketPreset[] };
@@ -112,21 +136,26 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
     } finally {
       setLoading(false);
     }
-  }, [onToast, onVaultJobUpdate]);
+  }, [onToast, onVaultJobUpdate, sortOrder]);
+
+  function setAutilotJobsSafe(next: CloudAutopilotJobStatus[]) {
+    setAutopilotJobs(next);
+  }
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
 
-  // Poll automatically while a Cloud Vault upload job is running
+  // Poll automatically while a Cloud Vault upload or Autopilot job is running
   useEffect(() => {
-    const hasActive = jobs.some((j) => j.status === 'processing' || j.status === 'queued');
-    if (!hasActive) return;
+    const hasActiveUpload = jobs.some((j) => j.status === 'processing' || j.status === 'queued');
+    const hasActiveAutopilot = autopilotJobs.some((j) => j.status === 'processing' || j.status === 'queued');
+    if (!hasActiveUpload && !hasActiveAutopilot) return;
     const id = window.setInterval(() => {
       void loadAll();
     }, 2000);
     return () => window.clearInterval(id);
-  }, [jobs, loadAll]);
+  }, [jobs, autopilotJobs, loadAll]);
 
   const filteredAssets = useMemo(() => {
     const needle = search.trim().toLowerCase();
@@ -374,6 +403,52 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
     }
   };
 
+  const readyUnscheduledVideos = useMemo(
+    () =>
+      assets.filter(
+        (a) => a.status === 'ready' && a.fileAvailable && !a.scheduledFor && a.mimeType.startsWith('video/')
+      ),
+    [assets]
+  );
+
+  const latestAutopilotJob = autopilotJobs[0] || null;
+  const activeAutopilotRunning = Boolean(
+    latestAutopilotJob && (latestAutopilotJob.status === 'processing' || latestAutopilotJob.status === 'queued')
+  );
+
+  const handleStartAutopilot = async () => {
+    setStartingAutopilot(true);
+    try {
+      const res = await fetch('/api/v1/vault/autopilot/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          batchSize: autoBatchSize,
+          channel: autoChannel,
+          order: autoOrder,
+          intentMode: autoIntentMode,
+          audioRemixMode: autoAudioMode,
+          mirrorVideo: autoMirror,
+          okcWeighted: autoOkcWeighted,
+          postType: 'standard',
+          style: 'reach_v2',
+        }),
+      });
+      const data = (await res.json()) as CloudAutopilotJobStatus & { error?: string };
+      if (!res.ok) throw new Error(data.error || 'Could not start Autopilot batch.');
+      setAutopilotJobs((prev) => [data, ...prev.filter((j) => j.jobId !== data.jobId)]);
+      onToast(
+        `Started ${data.totalItems}-clip ${autoOrder === 'oldest_source' ? 'oldest-first' : 'newest-first'} batch!`,
+        'success'
+      );
+      void loadAll();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Autopilot start failed.', 'error');
+    } finally {
+      setStartingAutopilot(false);
+    }
+  };
+
   const scheduledAssets = useMemo(
     () =>
       assets
@@ -432,9 +507,9 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
           <p className="text-[10px] text-[var(--text-muted)]">{statusInfo?.bucket || 'mba-cloud-vault'}</p>
         </div>
         <div className="surface-card rounded-xl p-3.5">
-          <p className="text-[11px] font-medium text-[var(--text-muted)]">Ready to Post</p>
+          <p className="text-[11px] font-medium text-[var(--text-muted)]">Ready Unscheduled</p>
           <p className="mt-1 font-mono text-lg font-bold text-[var(--text-primary)] tabular-nums">
-            {statusInfo?.counts.ready ?? 0}
+            {readyUnscheduledVideos.length}
           </p>
         </div>
         <div className="surface-card rounded-xl p-3.5">
@@ -451,6 +526,194 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
         </div>
       </div>
 
+      {/* Oldest-to-Newest Batch Autopilot Scheduler (5/day per account = 15/day) */}
+      <div className="surface-card rounded-xl p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="space-y-0.5">
+            <h2 className="font-display text-sm font-bold text-[var(--text-primary)] flex items-center gap-1.5">
+              <Zap className="h-4 w-4 accent-text" />
+              Oldest-to-Newest Batch Autopilot (5/Day per Account)
+            </h2>
+            <p className="text-[11px] text-[var(--text-secondary)] flex items-center gap-1.5">
+              <ShieldCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              Auto-strips realtor outro cards &amp; burned CA text, assigns per-account geo-pods with 3+2 intent, and staggers 9:30 AM – 9:30 PM US Central (+20m/acct).
+            </p>
+          </div>
+
+          <button
+            type="button"
+            disabled={startingAutopilot || activeAutopilotRunning || readyUnscheduledVideos.length === 0}
+            onClick={() => void handleStartAutopilot()}
+            className="accent-btn inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold shadow-sm disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            {startingAutopilot || activeAutopilotRunning ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <span>Running Batch…</span>
+              </>
+            ) : (
+              <>
+                <Zap className="h-3.5 w-3.5" />
+                <span>Run Batch Prep &amp; Schedule ({Math.min(autoBatchSize, readyUnscheduledVideos.length)})</span>
+              </>
+            )}
+          </button>
+        </div>
+
+        <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-5 text-xs">
+          <label className="space-y-1">
+            <span className="text-[10px] font-medium text-[var(--text-muted)]">Batch Size</span>
+            <select
+              value={autoBatchSize}
+              onChange={(e) => setAutoBatchSize(Number(e.target.value))}
+              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+            >
+              <option value={15}>15 videos (1 day · 5/acct)</option>
+              <option value={30}>30 videos (2 days · 10/acct)</option>
+              <option value={5}>5 videos (1 day · 1 acct)</option>
+            </select>
+          </label>
+
+          <label className="space-y-1">
+            <span className="text-[10px] font-medium text-[var(--text-muted)]">Upload Order</span>
+            <select
+              value={autoOrder}
+              onChange={(e) => setAutoOrder(e.target.value as 'oldest_source' | 'newest_source')}
+              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+            >
+              <option value="oldest_source">Oldest Source First</option>
+              <option value="newest_source">Newest Source First</option>
+            </select>
+          </label>
+
+          <label className="space-y-1">
+            <span className="text-[10px] font-medium text-[var(--text-muted)]">Intent Strategy</span>
+            <select
+              value={autoIntentMode}
+              onChange={(e) => setAutoIntentMode(e.target.value as PropertyIntentMode)}
+              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+            >
+              <option value="auto_3_plus_2">3+2 Discovery + Second-Chance (Recommended)</option>
+              <option value="discovery">Discovery Only (Broad Reach)</option>
+              <option value="second_chance">Second-Chance Focus (Flexible Screening)</option>
+            </select>
+          </label>
+
+          <label className="space-y-1">
+            <span className="text-[10px] font-medium text-[var(--text-muted)]">Publish Destination</span>
+            <select
+              value={autoChannel}
+              onChange={(e) => setAutoChannel(e.target.value as 'buffer' | 'tiktok_inbox')}
+              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+            >
+              <option value="buffer">Buffer Auto-Post ({bufferStatus?.channels.length ?? 0} channels)</option>
+              <option value="tiktok_inbox">TikTok Inbox ({ttStatus?.accounts.length ?? 0} accounts)</option>
+            </select>
+          </label>
+
+          <label className="space-y-1">
+            <span className="text-[10px] font-medium text-[var(--text-muted)]">Audio Originality Mode</span>
+            <select
+              value={autoAudioMode}
+              onChange={(e) => setAutoAudioMode(e.target.value as 'unique_remix' | 'mute' | 'original')}
+              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+            >
+              <option value="unique_remix">Unique Audio Remix (Recommended)</option>
+              <option value="mute">Mute Audio (Add Trending Sound)</option>
+              <option value="original">Keep Original Audio (Tempo-synced)</option>
+            </select>
+          </label>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-4 text-[11px] text-[var(--text-secondary)]">
+          <label className="inline-flex items-center gap-1.5 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={autoMirror}
+              onChange={(e) => setAutoMirror(e.target.checked)}
+              className="h-3.5 w-3.5 accent-[var(--accent)]"
+            />
+            <span>Mirror horizontal flip (off by default to keep signs/numbers readable)</span>
+          </label>
+          <label className="inline-flex items-center gap-1.5 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={autoOkcWeighted}
+              onChange={(e) => setAutoOkcWeighted(e.target.checked)}
+              className="h-3.5 w-3.5 accent-[var(--accent)]"
+            />
+            <span>Weight OKC 3×</span>
+          </label>
+        </div>
+
+        {latestAutopilotJob && (
+          <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3 space-y-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                {activeAutopilotRunning ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin accent-text" />
+                ) : (
+                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
+                )}
+                <span>{latestAutopilotJob.currentLabel}</span>
+              </span>
+              <span className="font-mono text-[11px] text-[var(--text-secondary)] tabular-nums">
+                {latestAutopilotJob.processedItems}/{latestAutopilotJob.totalItems} · {latestAutopilotJob.scheduledCount} scheduled
+                {latestAutopilotJob.skippedQuarantined ? ` · ${latestAutopilotJob.skippedQuarantined} quarantined` : ''}
+                {latestAutopilotJob.failedCount > 0 ? ` · ${latestAutopilotJob.failedCount} failed` : ''}
+              </span>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-surface)]">
+              <div
+                className="h-full bg-[var(--accent)] transition-all"
+                style={{
+                  width: `${
+                    latestAutopilotJob.totalItems > 0
+                      ? Math.round((latestAutopilotJob.processedItems / latestAutopilotJob.totalItems) * 100)
+                      : 0
+                  }%`,
+                }}
+              />
+            </div>
+            {latestAutopilotJob.results.length > 0 && (
+              <div className="max-h-36 overflow-y-auto grid gap-1 pt-1 sm:grid-cols-2 lg:grid-cols-3 text-[11px]">
+                {latestAutopilotJob.results.map((r) => (
+                  <div
+                    key={r.assetId}
+                    className={`flex items-center justify-between gap-2 rounded-md border px-2 py-1 ${
+                      r.status === 'scheduled'
+                        ? 'border-[var(--border-hairline)] bg-[var(--bg-surface)]'
+                        : r.status === 'quarantined'
+                          ? 'border-amber-500/40 bg-amber-500/10'
+                          : 'border-red-500/35 bg-red-500/10'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate font-medium text-[var(--text-primary)]">
+                        {r.city}
+                        {r.intentMode === 'second_chance' ? ' · 2nd Chance' : ''}
+                      </p>
+                      <p className="truncate text-[10px] text-[var(--text-muted)]">
+                        {r.status === 'scheduled'
+                          ? `${r.accountLabel}${r.safetyNote ? ` · ${r.safetyNote}` : ''}`
+                          : r.error || (r.status === 'quarantined' ? 'Quarantined' : 'Failed')}
+                      </p>
+                    </div>
+                    <span className="shrink-0 font-mono text-[10px] text-[var(--text-secondary)] tabular-nums">
+                      {r.status === 'scheduled'
+                        ? formatScheduleSlot(r.scheduledFor)
+                        : r.status === 'quarantined'
+                          ? 'Quarantined'
+                          : 'Error'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
       {/* Upcoming Schedule Queue */}
       {scheduledAssets.length > 0 && (
         <div className="surface-card rounded-xl p-3.5 space-y-2">
@@ -460,11 +723,11 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
               Scheduled Auto-Post &amp; Inbox Queue ({scheduledAssets.length})
             </span>
             <span className="text-[11px] text-[var(--text-muted)]">
-              Spaced 6–10 PM local · max 2 posts/day per account
+              Spaced 9:30 AM – 9:30 PM · max 5 posts/day per account
             </span>
           </div>
           <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-            {scheduledAssets.slice(0, 6).map((s) => (
+            {scheduledAssets.slice(0, 15).map((s) => (
               <button
                 key={s.id}
                 type="button"
@@ -534,6 +797,22 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
         </div>
 
         <div className="flex flex-wrap items-center gap-2 flex-1 justify-end">
+          <label className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)]">
+            <ArrowUpDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+            <select
+              value={sortOrder}
+              onChange={(e) =>
+                setSortOrder(e.target.value as 'oldest_source' | 'newest_source' | 'newest_archived')
+              }
+              aria-label="Sort vault assets"
+              className="bg-transparent text-xs font-medium text-[var(--text-primary)] focus:outline-none"
+            >
+              <option value="oldest_source" className="bg-[var(--bg-surface)]">Oldest Source First</option>
+              <option value="newest_source" className="bg-[var(--bg-surface)]">Newest Source First</option>
+              <option value="newest_archived" className="bg-[var(--bg-surface)]">Recently Archived</option>
+            </select>
+          </label>
+
           {ttStatus && ttStatus.accounts.length > 0 && (
             <select
               value={accountFilter}

@@ -101,10 +101,16 @@ import {
   getCloudVaultStatus,
   listCloudVaultAssets,
   listCloudVaultJobs,
+  markLegacyItemsUsed,
   startCloudVaultSaveJob,
   updateCloudVaultAssetFields,
   updateCloudVaultAssetStatus,
 } from './server/cloudVault';
+import {
+  getCloudAutopilotJob,
+  listCloudAutopilotJobs,
+  startCloudAutopilotJob,
+} from './server/autopilotService';
 import {
   clearBufferApiKey,
   getBufferStatus,
@@ -113,8 +119,11 @@ import {
 } from './server/bufferService';
 import {
   APPROVED_CITY_MARKETS,
+  DEFAULT_SCHEDULE_TIMEZONE,
+  MAX_DAILY_POSTS_PER_ACCOUNT,
   computeNextSpacedSlot,
   generatePropertyPostPlan,
+  getZonedDayKey,
   rebuildPlanText,
   validatePropertyPostPlan,
 } from './server/postComposer';
@@ -369,8 +378,13 @@ async function startServer() {
       const platform = typeof req.query.platform === 'string' ? req.query.platform : undefined;
       const owner = typeof req.query.owner === 'string' ? req.query.owner : undefined;
       const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+      const rawSort = typeof req.query.sort === 'string' ? req.query.sort : undefined;
+      const sort =
+        rawSort === 'oldest_source' || rawSort === 'newest_source' || rawSort === 'newest_archived'
+          ? rawSort
+          : undefined;
       const includeDeletedFiles = req.query.includeDeletedFiles !== '0';
-      const assets = await listCloudVaultAssets({ status, platform, owner, search, includeDeletedFiles });
+      const assets = await listCloudVaultAssets({ status, platform, owner, search, includeDeletedFiles, sort });
       return res.json({ assets });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to list Cloud Vault assets.' });
@@ -559,7 +573,28 @@ async function startServer() {
 
   // Choice Properties Reach v2 Composer, FFmpeg Prep & Multi-Account Scheduler API
   app.get('/api/v1/studio/markets', (_req, res) => {
-    return res.json({ markets: APPROVED_CITY_MARKETS });
+    return res.json({ markets: APPROVED_CITY_MARKETS, maxDailyPerAccount: MAX_DAILY_POSTS_PER_ACCOUNT });
+  });
+
+  app.get('/api/v1/studio/next-slot', async (req, res) => {
+    try {
+      const targetId = typeof req.query.targetId === 'string' ? req.query.targetId.trim() : '';
+      const staggerMinutes = Number(req.query.staggerMinutes || 0);
+      const allAssets = await listCloudVaultAssets({});
+      const existing = allAssets
+        .filter((a) => a.scheduledFor && (!targetId || a.targetAccountId === targetId) && a.status !== 'posted')
+        .map((a) => Number(a.scheduledFor));
+      return res.json({
+        dueAtMs: computeNextSpacedSlot(existing, Date.now(), {
+          timeZone: DEFAULT_SCHEDULE_TIMEZONE,
+          staggerMinutes: Number.isFinite(staggerMinutes) ? staggerMinutes : 0,
+        }),
+        timeZone: DEFAULT_SCHEDULE_TIMEZONE,
+        maxDailyPerAccount: MAX_DAILY_POSTS_PER_ACCOUNT,
+      });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to compute next slot.' });
+    }
   });
 
   app.post('/api/v1/vault/assets/:id/generate-plan', async (req, res) => {
@@ -570,8 +605,35 @@ async function startServer() {
 
       const body = (req.body || {}) as Record<string, any>;
       const accountKey = String(body.accountKey || asset.targetAccountId || 'default');
+      const accountLabel =
+        typeof body.accountLabel === 'string' && body.accountLabel.trim()
+          ? body.accountLabel.trim()
+          : asset.targetAccountLabel || undefined;
+
+      const allAssets = await listCloudVaultAssets({});
+      const existingScheduled = allAssets
+        .filter(
+          (a) =>
+            a.scheduledFor &&
+            a.status !== 'posted' &&
+            (!accountKey || accountKey === 'default' || a.targetAccountId === accountKey)
+        )
+        .map((a) => Number(a.scheduledFor));
+      const suggestedSlotMs = computeNextSpacedSlot(existingScheduled, Date.now(), {
+        timeZone: DEFAULT_SCHEDULE_TIMEZONE,
+      });
+      const targetDayKey = getZonedDayKey(suggestedSlotMs, DEFAULT_SCHEDULE_TIMEZONE);
+      const inferredSlotIndex = existingScheduled.filter(
+        (ts) => getZonedDayKey(ts, DEFAULT_SCHEDULE_TIMEZONE) === targetDayKey
+      ).length;
+      const slotIndexInDay =
+        typeof body.slotIndexInDay === 'number' && Number.isFinite(body.slotIndexInDay)
+          ? body.slotIndexInDay
+          : inferredSlotIndex;
+
       const plan = await generatePropertyPostPlan({
         accountKey,
+        accountLabel,
         city: body.city,
         state: body.state,
         neighborhood: body.neighborhood,
@@ -580,6 +642,8 @@ async function startServer() {
         priceMonthly: body.priceMonthly,
         postType: body.postType,
         style: body.style,
+        intentMode: body.intentMode,
+        slotIndexInDay,
         layout: body.layout,
         sourceCaption: asset.caption,
         okcWeighted: Boolean(body.okcWeighted),
@@ -589,21 +653,102 @@ async function startServer() {
         trimStartSec: body.trimStartSec,
         trimEndSec: body.trimEndSec,
         coverOffsetMs: body.coverOffsetMs,
+        speedFactor: body.speedFactor,
+        zoomCropFactor: body.zoomCropFactor,
+        mirrorVideo: Boolean(body.mirrorVideo),
+        audioRemixMode: body.audioRemixMode,
       });
-
-      const allAssets = await listCloudVaultAssets({});
-      const existingScheduled = allAssets
-        .filter((a) => a.scheduledFor && (!accountKey || accountKey === 'default' || a.targetAccountId === accountKey))
-        .map((a) => Number(a.scheduledFor));
-      const suggestedSlotMs = computeNextSpacedSlot(existingScheduled);
 
       const updated = await updateCloudVaultAssetFields(id, {
         post_plan_json: plan,
       });
 
-      return res.json({ ok: true, plan, suggestedSlotMs, asset: updated || asset });
+      return res.json({
+        ok: true,
+        plan,
+        suggestedSlotMs,
+        timeZone: DEFAULT_SCHEDULE_TIMEZONE,
+        asset: updated || asset,
+      });
     } catch (err) {
       return res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to generate property post plan.' });
+    }
+  });
+
+  // Cloud Autopilot Batch Remaster & Spaced Scheduler (Oldest -> Newest, 5/day/account)
+  app.post('/api/v1/vault/autopilot/start', async (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, any>;
+      const intentMode =
+        body.intentMode === 'discovery' || body.intentMode === 'second_chance'
+          ? body.intentMode
+          : 'auto_3_plus_2';
+      const job = await startCloudAutopilotJob({
+        batchSize: body.batchSize ? Number(body.batchSize) : 15,
+        channel: body.channel === 'tiktok_inbox' ? 'tiktok_inbox' : 'buffer',
+        order: body.order === 'newest_source' ? 'newest_source' : 'oldest_source',
+        intentMode,
+        timeZone:
+          typeof body.timeZone === 'string' && body.timeZone.trim()
+            ? body.timeZone.trim()
+            : DEFAULT_SCHEDULE_TIMEZONE,
+        owner: typeof body.owner === 'string' ? body.owner : undefined,
+        assetIds: Array.isArray(body.assetIds) ? body.assetIds : undefined,
+        targetIds: Array.isArray(body.targetIds) ? body.targetIds : undefined,
+        okcWeighted: Boolean(body.okcWeighted),
+        mirrorVideo: Boolean(body.mirrorVideo),
+        audioRemixMode:
+          body.audioRemixMode === 'mute' || body.audioRemixMode === 'original'
+            ? body.audioRemixMode
+            : 'unique_remix',
+        postType: body.postType,
+        style: body.style,
+      });
+      return res.status(202).json(job);
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to start Cloud Autopilot batch.',
+      });
+    }
+  });
+
+  app.get('/api/v1/vault/autopilot/jobs', (_req, res) => {
+    return res.json({ jobs: listCloudAutopilotJobs() });
+  });
+
+  app.get('/api/v1/vault/autopilot/:jobId', (req, res) => {
+    const job = getCloudAutopilotJob(req.params.jobId);
+    if (!job) return res.status(404).json({ error: 'Autopilot job not found.' });
+    return res.json(job);
+  });
+
+  app.post('/api/v1/vault/mark-legacy-used', async (req, res) => {
+    try {
+      const body = (req.body || {}) as { items?: InstagramMediaItem[]; assetIds?: string[] };
+      let markedCount = 0;
+
+      if (Array.isArray(body.items) && body.items.length > 0) {
+        const resItems = await markLegacyItemsUsed(body.items);
+        markedCount += resItems.markedCount;
+      }
+
+      if (Array.isArray(body.assetIds) && body.assetIds.length > 0) {
+        for (const id of body.assetIds) {
+          const updated = await updateCloudVaultAssetStatus(String(id), 'posted', { deleteFile: true }).catch(
+            () => null
+          );
+          if (updated) markedCount += 1;
+        }
+      }
+
+      if (markedCount === 0) {
+        return res.status(400).json({ error: 'Select at least one post or vault video to mark as legacy-used.' });
+      }
+      return res.json({ ok: true, markedCount });
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to mark legacy items as used.',
+      });
     }
   });
 
@@ -694,25 +839,25 @@ async function startServer() {
         }
       }
 
-      // Compute spaced slot if none provided
+      // Compute spaced slot in America/Chicago if none provided
       const allAssets = await listCloudVaultAssets({});
       const existingForAccount = allAssets
-        .filter((a) => a.id !== id && a.scheduledFor && a.targetAccountId === targetId)
+        .filter((a) => a.id !== id && a.scheduledFor && a.status !== 'posted' && a.targetAccountId === targetId)
         .map((a) => Number(a.scheduledFor));
 
       const dueAtMs =
         body.dueAtMs && Number.isFinite(Number(body.dueAtMs)) && Number(body.dueAtMs) > Date.now()
           ? Number(body.dueAtMs)
-          : computeNextSpacedSlot(existingForAccount);
+          : computeNextSpacedSlot(existingForAccount, Date.now(), { timeZone: DEFAULT_SCHEDULE_TIMEZONE });
 
-      // Guardrail: warn/block if >=2 posts already scheduled same calendar day on that account unless forced
-      const dueDate = new Date(dueAtMs);
-      const dayStart = new Date(dueDate.getFullYear(), dueDate.getMonth(), dueDate.getDate()).getTime();
-      const dayEnd = dayStart + 24 * 60 * 60 * 1000;
-      const sameDayCount = existingForAccount.filter((ts) => ts >= dayStart && ts < dayEnd).length;
-      if (sameDayCount >= 2 && !body.forceBypassCompliance) {
+      // Guardrail: enforce 5/day limit using US Central (America/Chicago) calendar dates
+      const targetDayKey = getZonedDayKey(dueAtMs, DEFAULT_SCHEDULE_TIMEZONE);
+      const sameDayCount = existingForAccount.filter(
+        (ts) => getZonedDayKey(ts, DEFAULT_SCHEDULE_TIMEZONE) === targetDayKey
+      ).length;
+      if (sameDayCount >= MAX_DAILY_POSTS_PER_ACCOUNT && !body.forceBypassCompliance) {
         return res.status(400).json({
-          error: 'Spacing guardrail: this account already has 2 scheduled posts on that day. Pick another day or click Auto-Slot.',
+          error: `Spacing guardrail: this account already has ${MAX_DAILY_POSTS_PER_ACCOUNT} scheduled posts on ${targetDayKey} (US Central). Pick another day or click Auto-Slot.`,
         });
       }
 

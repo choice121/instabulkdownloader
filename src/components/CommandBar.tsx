@@ -24,7 +24,7 @@ interface CommandBarProps {
   onClearRecentLinks: () => void;
 }
 
-const IG_LIMITS = [25, 50, 100, 250, 500, 1000];
+const IG_LIMITS = [25, 50, 100, 300, 500, 1000];
 const YT_TT_LIMITS = [15, 30, 50, 100, 250, 500];
 
 const PLATFORM_TAG: Record<PlatformType, string> = {

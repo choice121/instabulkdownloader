@@ -24,6 +24,7 @@ interface FilterToolbarProps {
   onDisplayModeChange: (mode: DisplayMode) => void;
   onSelectVisible: () => void;
   onSelectUndownloaded: () => void;
+  onSelectNextBatch: (count: number) => void;
   onClearSelection: () => void;
 }
 
@@ -42,6 +43,7 @@ export function FilterToolbar({
   onDisplayModeChange,
   onSelectVisible,
   onSelectUndownloaded,
+  onSelectNextBatch,
   onClearSelection,
 }: FilterToolbarProps) {
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -238,9 +240,18 @@ export function FilterToolbar({
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
+            onClick={() => onSelectNextBatch(15)}
+            disabled={totalVisible === 0}
+            className="whitespace-nowrap shrink-0 rounded-lg border border-[var(--accent)]/40 accent-soft-bg px-2.5 py-1.5 text-xs font-semibold accent-text transition hover:border-[var(--accent)] disabled:opacity-40"
+            title="Select next 15 unarchived videos from oldest to newest (1 full day across 3 accounts)"
+          >
+            Select 15 Oldest New
+          </button>
+          <button
+            type="button"
             onClick={onSelectUndownloaded}
             disabled={totalVisible === 0}
-            className="whitespace-nowrap rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-40"
+            className="whitespace-nowrap shrink-0 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-40"
           >
             Select New
           </button>
@@ -335,7 +346,7 @@ export function FilterToolbar({
                   onFiltersChange({
                     search: '',
                     typeFilter: 'all',
-                    sortBy: 'newest',
+                    sortBy: 'oldest',
                     dateRange: 'all',
                     customFrom: '',
                     customTo: '',

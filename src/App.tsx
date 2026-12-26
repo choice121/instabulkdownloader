@@ -116,7 +116,7 @@ interface TabCacheEntry {
 const DEFAULT_FILTERS: FilterState = {
   search: '',
   typeFilter: 'all',
-  sortBy: 'newest',
+  sortBy: 'oldest',
   dateRange: 'all',
   customFrom: '',
   customTo: '',
@@ -170,7 +170,7 @@ export default function App() {
     const params = new URLSearchParams(window.location.search);
     return params.get('u') || params.get('q') || DEFAULT_CHANNEL_QUERY;
   });
-  const [fetchLimit, setFetchLimit] = useState<number>(50);
+  const [fetchLimit, setFetchLimit] = useState<number>(300);
   const [activeTab, setActiveTab] = useState<InspectTab>(() => {
     const params = new URLSearchParams(window.location.search);
     const u = params.get('u') || params.get('q') || '';
@@ -2702,6 +2702,23 @@ export default function App() {
                     )
                   )
                 }
+                onSelectNextBatch={(count) => {
+                  const oldestNew = [...filteredItems]
+                    .filter(
+                      (it) =>
+                        (it.type === 'video' || it.type === 'short' || it.isReel) &&
+                        !downloadedMap.has(getDownloadedKey(it))
+                    )
+                    .sort((a, b) => (a.takenAt || 0) - (b.takenAt || 0))
+                    .slice(0, count);
+                  setSelectedIds(new Set(oldestNew.map((it) => it.id)));
+                  addToast(
+                    oldestNew.length > 0
+                      ? `Selected ${oldestNew.length} oldest unarchived videos.`
+                      : 'No unarchived video clips left in current view.',
+                    oldestNew.length > 0 ? 'success' : 'info'
+                  );
+                }}
                 onClearSelection={() => setSelectedIds(new Set())}
               />
 
@@ -3059,6 +3076,30 @@ export default function App() {
           busy={isStartingExport}
           onQuickExport={handleQuickExportFromDock}
           onSaveToCloud={() => void handleSaveToCloud(selectedItems, settings.skipDuplicates)}
+          onMarkLegacyUsed={() => {
+            const targetItems = [...selectedItems];
+            if (targetItems.length === 0) return;
+            void (async () => {
+              try {
+                const res = await fetch('/api/v1/vault/mark-legacy-used', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ items: targetItems }),
+                });
+                const data = (await res.json()) as { markedCount?: number; error?: string };
+                if (!res.ok) throw new Error(data.error || 'Could not mark selected posts as used.');
+                const nextRecs = await recordDownloadedAndSync(targetItems, 'cloud');
+                setDownloaded(nextRecs);
+                setSelectedIds(new Set());
+                addToast(
+                  `Marked ${data.markedCount || targetItems.length} legacy post(s) as used — future batches will skip them.`,
+                  'success'
+                );
+              } catch (err) {
+                addToast(err instanceof Error ? err.message : 'Mark used failed.', 'error');
+              }
+            })();
+          }}
           onOpenDrawer={() => setExportDrawerOpen(true)}
           onSkipArchived={() => {
             const keep = selectedItems

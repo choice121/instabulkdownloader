@@ -2,11 +2,15 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type {
   CityMarketPreset,
   OverlayLayoutCode,
+  PropertyIntentMode,
   PropertyPostPlan,
   PropertyPostStyle,
   PropertyPostType,
 } from '../src/types/instagram';
 import { isSupabaseConfigured } from './supabaseSync';
+
+export const MAX_DAILY_POSTS_PER_ACCOUNT = 5;
+export const DEFAULT_SCHEDULE_TIMEZONE = 'America/Chicago';
 
 export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
   {
@@ -14,6 +18,7 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     state: 'OK',
     stateFull: 'Oklahoma',
     executiveAllowed: true,
+    geoPod: 'ok_kc',
     defaultPrice2x2: 1195,
     defaultPrice3x2: 1495,
     defaultPrice3x3: 1750,
@@ -28,6 +33,7 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     city: 'Tulsa',
     state: 'OK',
     stateFull: 'Oklahoma',
+    geoPod: 'ok_kc',
     defaultPrice2x2: 1145,
     defaultPrice3x2: 1450,
     defaultPrice3x3: 1650,
@@ -42,6 +48,7 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     city: 'Norman',
     state: 'OK',
     stateFull: 'Oklahoma',
+    geoPod: 'ok_kc',
     defaultPrice2x2: 1125,
     defaultPrice3x2: 1395,
     defaultPrice3x3: 1595,
@@ -56,6 +63,7 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     city: 'Broken Arrow',
     state: 'OK',
     stateFull: 'Oklahoma',
+    geoPod: 'ok_kc',
     defaultPrice2x2: 1150,
     defaultPrice3x2: 1425,
     defaultPrice3x3: 1625,
@@ -70,6 +78,7 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     city: 'Edmond',
     state: 'OK',
     stateFull: 'Oklahoma',
+    geoPod: 'ok_kc',
     defaultPrice2x2: 1225,
     defaultPrice3x2: 1495,
     defaultPrice3x3: 1695,
@@ -84,6 +93,7 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     city: 'Yukon',
     state: 'OK',
     stateFull: 'Oklahoma',
+    geoPod: 'ok_kc',
     defaultPrice2x2: 1145,
     defaultPrice3x2: 1395,
     defaultPrice3x3: 1595,
@@ -98,6 +108,8 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     city: 'Cleveland',
     state: 'OH',
     stateFull: 'Ohio',
+    geoPod: 'midwest_north',
+    manualOnly: true,
     defaultPrice2x2: 1125,
     defaultPrice3x2: 1395,
     defaultPrice3x3: 1575,
@@ -112,6 +124,8 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     city: 'Columbus',
     state: 'OH',
     stateFull: 'Ohio',
+    geoPod: 'midwest_north',
+    manualOnly: true,
     defaultPrice2x2: 1295,
     defaultPrice3x2: 1650,
     defaultPrice3x3: 1850,
@@ -126,6 +140,8 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     city: 'Cincinnati',
     state: 'OH',
     stateFull: 'Ohio',
+    geoPod: 'midwest_north',
+    manualOnly: true,
     defaultPrice2x2: 1225,
     defaultPrice3x2: 1525,
     defaultPrice3x3: 1725,
@@ -141,6 +157,7 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     state: 'NC',
     stateFull: 'NorthCarolina',
     executiveAllowed: true,
+    geoPod: 'sunbelt_se',
     defaultPrice2x2: 1495,
     defaultPrice3x2: 1850,
     defaultPrice3x3: 2050,
@@ -155,6 +172,7 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     city: 'Raleigh',
     state: 'NC',
     stateFull: 'NorthCarolina',
+    geoPod: 'sunbelt_se',
     defaultPrice2x2: 1425,
     defaultPrice3x2: 1750,
     defaultPrice3x3: 1950,
@@ -169,6 +187,7 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     city: 'Wilmington',
     state: 'NC',
     stateFull: 'NorthCarolina',
+    geoPod: 'sunbelt_se',
     defaultPrice2x2: 1375,
     defaultPrice3x2: 1675,
     defaultPrice3x3: 1875,
@@ -183,6 +202,7 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     city: 'Houston',
     state: 'TX',
     stateFull: 'Texas',
+    geoPod: 'tx_okc',
     defaultPrice2x2: 1295,
     defaultPrice3x2: 1625,
     defaultPrice3x3: 1850,
@@ -197,6 +217,7 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     city: 'San Antonio',
     state: 'TX',
     stateFull: 'Texas',
+    geoPod: 'tx_okc',
     defaultPrice2x2: 1245,
     defaultPrice3x2: 1595,
     defaultPrice3x3: 1795,
@@ -211,6 +232,8 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     city: 'Dallas',
     state: 'TX',
     stateFull: 'Texas',
+    executiveAllowed: true,
+    geoPod: 'tx_okc',
     defaultPrice2x2: 1550,
     defaultPrice3x2: 1995,
     defaultPrice3x3: 2250,
@@ -225,6 +248,7 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     city: 'Fort Worth',
     state: 'TX',
     stateFull: 'Texas',
+    geoPod: 'tx_okc',
     defaultPrice2x2: 1350,
     defaultPrice3x2: 1695,
     defaultPrice3x3: 1895,
@@ -239,6 +263,7 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     city: 'Austin',
     state: 'TX',
     stateFull: 'Texas',
+    geoPod: 'tx_okc',
     defaultPrice2x2: 1495,
     defaultPrice3x2: 1895,
     defaultPrice3x3: 2125,
@@ -253,6 +278,7 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     city: 'Knoxville',
     state: 'TN',
     stateFull: 'Tennessee',
+    geoPod: 'sunbelt_se',
     defaultPrice2x2: 1275,
     defaultPrice3x2: 1595,
     defaultPrice3x3: 1795,
@@ -267,6 +293,7 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     city: 'Memphis',
     state: 'TN',
     stateFull: 'Tennessee',
+    geoPod: 'sunbelt_se',
     defaultPrice2x2: 1125,
     defaultPrice3x2: 1395,
     defaultPrice3x3: 1595,
@@ -281,6 +308,7 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     city: 'Kansas City',
     state: 'MO',
     stateFull: 'Missouri',
+    geoPod: 'ok_kc',
     defaultPrice2x2: 1225,
     defaultPrice3x2: 1525,
     defaultPrice3x3: 1725,
@@ -295,6 +323,8 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     city: 'St. Louis',
     state: 'MO',
     stateFull: 'Missouri',
+    geoPod: 'midwest_north',
+    manualOnly: true,
     defaultPrice2x2: 1175,
     defaultPrice3x2: 1475,
     defaultPrice3x3: 1675,
@@ -309,6 +339,8 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     city: 'Louisville',
     state: 'KY',
     stateFull: 'Kentucky',
+    geoPod: 'midwest_north',
+    manualOnly: true,
     defaultPrice2x2: 1175,
     defaultPrice3x2: 1475,
     defaultPrice3x3: 1675,
@@ -323,6 +355,8 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     city: 'Lexington',
     state: 'KY',
     stateFull: 'Kentucky',
+    geoPod: 'midwest_north',
+    manualOnly: true,
     defaultPrice2x2: 1195,
     defaultPrice3x2: 1495,
     defaultPrice3x3: 1695,
@@ -337,6 +371,7 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     city: 'Phoenix',
     state: 'AZ',
     stateFull: 'Arizona',
+    geoPod: 'sunbelt_se',
     defaultPrice2x2: 1450,
     defaultPrice3x2: 1825,
     defaultPrice3x3: 2025,
@@ -351,6 +386,8 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     city: 'Atlanta',
     state: 'GA',
     stateFull: 'Georgia',
+    executiveAllowed: true,
+    geoPod: 'sunbelt_se',
     defaultPrice2x2: 1495,
     defaultPrice3x2: 1850,
     defaultPrice3x3: 2050,
@@ -365,6 +402,8 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
     city: 'Minneapolis',
     state: 'MN',
     stateFull: 'Minnesota',
+    geoPod: 'midwest_north',
+    manualOnly: true,
     defaultPrice2x2: 1425,
     defaultPrice3x2: 1750,
     defaultPrice3x3: 1950,
@@ -403,6 +442,10 @@ const CTA_WORDING_POOL = [
   "Not seeing your area? Text the profile number with your preferred location and we'll share matching rentals.",
   "Looking in a different area? Send your preferred location to the number in our profile and we'll share what's open.",
   "Wherever you're looking, text the profile number with your area and we'll come back with available rentals.",
+  "Need a home in a different city? Send your target location to the number in our profile and we'll match what's open.",
+  "Checking another market? Text the number in our bio with the city you want and we'll send open rentals.",
+  "Want options in your city instead? Message the profile number with your area and we'll pull what's available.",
+  "Ready to look in your area? Drop your city to the number in our profile and we'll send current openings.",
 ];
 
 const PINNED_COMMENT_POOL = [
@@ -428,6 +471,20 @@ const EMOJI_CTA_POOL = [
   '📲 Text the number in our profile with your location and rental needs.',
 ];
 
+const SECOND_CHANCE_BRIDGE_POOL = [
+  'All rental backgrounds reviewed',
+  'Flexible screening available',
+  'Past lease hurdles considered',
+  'Credit or rental concerns? Text us',
+];
+
+const SECOND_CHANCE_CAPTION_POOL = [
+  'All rental histories and credit backgrounds are reviewed privately — evictions, broken leases, or past denials are welcome to inquire.',
+  'Dealing with past rental hurdles, broken leases, or credit challenges? Flexible screening is available across multiple cities.',
+  'Everyone has a different rental story. Past credit challenges, evictions, or limited rental history are considered privately.',
+  'Looking for second-chance rental screening? Reach out privately with your target location, budget, and timeline.',
+];
+
 const FB_TRUST_SIGNALS = [
   'Pet-friendly.',
   'Parking included.',
@@ -438,6 +495,12 @@ const FB_TRUST_SIGNALS = [
 const DISCOVERY_TAGS_SLOT2 = ['#ApartmentTour', '#HouseHunting', '#HomeTour', '#ApartmentHunting'];
 const INTENT_TAGS_SLOT3 = ['#HouseHunting', '#RentalHomes', '#ApartmentHunting', '#RentalLiving'];
 const BROAD_TAGS_SLOT5 = ['#RentalHomes', '#ApartmentsForRent', '#Rentals', '#HomeSearch'];
+const SECOND_CHANCE_SEARCH_TAGS = [
+  '#SecondChanceRentals',
+  '#FlexibleRentals',
+  '#SecondChanceApartments',
+  '#RentAgain',
+];
 
 const OVERLAY_LAYOUTS: OverlayLayoutCode[] = ['A', 'B', 'C', 'D'];
 
@@ -575,28 +638,77 @@ function pickNextFromPool<T extends string>(pool: T[], lastValue: string | null 
   return pool[0];
 }
 
+function resolveAccountGeoPod(accountKey: string, accountLabel?: string): {
+  podId: 'tx_okc' | 'ok_kc' | 'sunbelt_se' | 'all_sunbelt';
+  preferredOkc: boolean;
+} {
+  const hint = `${accountKey} ${accountLabel || ''}`.toLowerCase();
+  if (/choiceproperties|6b2f394001be4a856c00a007/.test(hint)) {
+    return { podId: 'tx_okc', preferredOkc: false };
+  }
+  if (/rentagainwithchoi|6b2fa1f901be4a856c0648e8/.test(hint)) {
+    return { podId: 'ok_kc', preferredOkc: true };
+  }
+  if (/choicerentalsolutions|6b2fa15401be4a856c063fdb/.test(hint)) {
+    return { podId: 'sunbelt_se', preferredOkc: false };
+  }
+  return { podId: 'all_sunbelt', preferredOkc: false };
+}
+
+function getActiveRotationMarkets(
+  accountKey: string,
+  accountLabel?: string,
+  postType: PropertyPostType = 'standard'
+): CityMarketPreset[] {
+  const sunbeltSafe = APPROVED_CITY_MARKETS.filter((m) => !m.manualOnly);
+  const { podId } = resolveAccountGeoPod(accountKey, accountLabel);
+
+  let pool: CityMarketPreset[];
+  if (podId === 'tx_okc') {
+    pool = sunbeltSafe.filter((m) => m.geoPod === 'tx_okc' || m.city === 'Oklahoma City');
+  } else if (podId === 'ok_kc') {
+    pool = sunbeltSafe.filter((m) => m.geoPod === 'ok_kc');
+  } else if (podId === 'sunbelt_se') {
+    pool = sunbeltSafe.filter((m) => m.geoPod === 'sunbelt_se');
+  } else {
+    pool = sunbeltSafe;
+  }
+
+  if (postType === 'executive') {
+    const execInPod = pool.filter((m) => m.executiveAllowed);
+    if (execInPod.length > 0) return execInPod;
+    return sunbeltSafe.filter((m) => m.executiveAllowed);
+  }
+
+  return pool.length > 0 ? pool : sunbeltSafe;
+}
+
 function pickNextCity(
   rot: RotationRow,
   postType: PropertyPostType,
-  okcWeighted = false
+  okcWeighted = false,
+  accountKey = 'default',
+  accountLabel?: string
 ): CityMarketPreset {
+  const pool = getActiveRotationMarkets(accountKey, accountLabel, postType);
+  const pod = resolveAccountGeoPod(accountKey, accountLabel);
   if (postType === 'executive') {
-    const execPool = APPROVED_CITY_MARKETS.filter((m) => m.executiveAllowed);
-    return execPool.find((m) => m.city !== rot.last_city) || execPool[0];
+    return pool.find((m) => m.city !== rot.last_city) || pool[0];
   }
-  if (okcWeighted && rot.okc_counter < 2 && rot.last_city !== 'Oklahoma City') {
-    const okc = findCityMarket('Oklahoma City', 'OK');
+  if ((okcWeighted || pod.preferredOkc) && rot.okc_counter < 2 && rot.last_city !== 'Oklahoma City') {
+    const okc = pool.find((m) => m.city === 'Oklahoma City') || findCityMarket('Oklahoma City', 'OK');
     if (okc && rot.recent_cities[0] !== 'Oklahoma City') return okc;
   }
-  const candidates = APPROVED_CITY_MARKETS.filter((m) => m.city !== rot.last_city);
-  const notRecentlyUsed = candidates.filter((m) => !rot.recent_cities.slice(0, 4).includes(m.city));
-  return notRecentlyUsed[0] || candidates[0] || APPROVED_CITY_MARKETS[0];
+  const candidates = pool.filter((m) => m.city !== rot.last_city);
+  const notRecentlyUsed = candidates.filter((m) => !rot.recent_cities.slice(0, 3).includes(m.city));
+  return notRecentlyUsed[0] || candidates[0] || pool[0] || APPROVED_CITY_MARKETS[0];
 }
 
 function buildOverlayLines(input: {
   layout: OverlayLayoutCode;
   style: PropertyPostStyle;
   postType: PropertyPostType;
+  intentMode?: 'discovery' | 'second_chance';
   beds: number;
   baths: number;
   priceMonthly: number;
@@ -654,7 +766,8 @@ function buildOverlayLines(input: {
 function selectRotatedHashtags(
   market: CityMarketPreset,
   neighborhood: string,
-  recentSets: string[][]
+  recentSets: string[][],
+  intentMode: 'discovery' | 'second_chance' = 'discovery'
 ): string[] {
   const prevKeys = new Set(recentSets.slice(0, 6).map((arr) => arr.join(' ').toLowerCase()));
   const slot1 = market.cityTag;
@@ -667,15 +780,22 @@ function selectRotatedHashtags(
     const slot3Pool = INTENT_TAGS_SLOT3.filter((t) => t !== slot2);
     const slot3 = slot3Pool[(recentSets.length + offset) % slot3Pool.length] || '#RentalHomes';
     const slot4 = neighTag && neighTag.length > 2 ? neighTag : offset % 3 === 1 ? market.altCityTag : market.stateTag;
-    const slot5Pool = BROAD_TAGS_SLOT5.filter((t) => t !== slot2 && t !== slot3 && t !== slot4);
-    const slot5 = slot5Pool[(recentSets.length + offset) % slot5Pool.length] || '#RentalHomes';
+    const slot5Source = intentMode === 'second_chance' ? SECOND_CHANCE_SEARCH_TAGS : BROAD_TAGS_SLOT5;
+    const slot5Pool = slot5Source.filter((t) => t !== slot2 && t !== slot3 && t !== slot4);
+    const slot5 = slot5Pool[(recentSets.length + offset) % slot5Pool.length] || slot5Source[0];
     const candidate = [slot1, slot2, slot3, slot4, slot5];
     if (!prevKeys.has(candidate.join(' ').toLowerCase())) {
       return candidate;
     }
   }
 
-  return [slot1, '#ApartmentTour', '#HouseHunting', neighTag || market.stateTag, '#RentalHomes'];
+  return [
+    slot1,
+    '#ApartmentTour',
+    '#HouseHunting',
+    neighTag || market.stateTag,
+    intentMode === 'second_chance' ? '#SecondChanceRentals' : '#RentalHomes',
+  ];
 }
 
 export function validatePropertyPostPlan(
@@ -686,6 +806,8 @@ export function validatePropertyPostPlan(
   const captionLower = plan.fullCaption.toLowerCase();
   const overlayLower = plan.overlayBlock.toLowerCase();
   const combinedMain = `${overlayLower}\n${captionLower}`;
+  const effectiveIntent: 'discovery' | 'second_chance' =
+    plan.intentMode === 'second_chance' ? 'second_chance' : 'discovery';
 
   const bannedAlways: Array<[RegExp, string]> = [
     [/\bguaranteed\b|\bguarantee\b/i, 'Remove "guaranteed" wording.'],
@@ -694,9 +816,11 @@ export function validatePropertyPostPlan(
     [/\bfor\s+rent\b/i, 'Never write "for rent" (use "rental", "apartment", or "available").'],
     [/\bmove[\s-]?in\s+ready\b/i, 'Remove banned phrase "move-in ready".'],
     [/\bno\s+application\s+fee\b/i, 'Remove "no application fee".'],
+    [/\bno\s+credit\s+check\b|\bbad\s+credit\s+ok\b/i, 'Avoid "no credit check" / "bad credit ok" spam triggers.'],
     [/\beveryone\s+qualifies\b|\bfast\s+approval\b/i, 'Remove approval guarantee claims.'],
     [/\b(?:below\s+market|cheap|discount(?:ed)?|affordable)\b/i, 'Avoid discount labels ("cheap", "below market", "affordable").'],
     [/#(?:fyp|foryou|viral|trending|pov)\b/i, 'Remove spam/viral-noise hashtags (#fyp, #viral, etc.).'],
+    [/\bno\s+public\s+comments?\b/i, 'Remove disallowed public-comment restriction phrase.'],
     [/\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}\b/, 'Never include literal phone digits (use "number in our profile").'],
   ];
 
@@ -711,8 +835,17 @@ export function validatePropertyPostPlan(
   }
 
   if (plan.style === 'reach_v2') {
-    if (/\b(?:eviction|evictions|broken\s+lease|credit\s+check|no\s+credit|bad\s+credit|denials?)\b/i.test(combinedMain)) {
-      issues.push('Reach v2 keeps eviction/credit messaging ONLY in the Pinned Comment, not in caption/overlay.');
+    if (
+      effectiveIntent === 'discovery' &&
+      /\b(?:eviction|evictions|broken\s+lease|credit\s+check|no\s+credit|bad\s+credit|denials?)\b/i.test(combinedMain)
+    ) {
+      issues.push('Reach v2 discovery posts keep eviction/credit messaging ONLY in the Pinned Comment (use Second-Chance intent mode to include safe inquiry copy).');
+    }
+    if (
+      effectiveIntent === 'second_chance' &&
+      /\b(?:eviction|evictions|broken\s+lease|bad\s+credit)\b/i.test(overlayLower)
+    ) {
+      issues.push('Keep "eviction / broken lease / bad credit" out of burned-in video overlays; put safe flexible-screening text in caption only.');
     }
     if (/any\s+state[\s,]+any\s+city/i.test(combinedMain) && plan.postType !== 'executive') {
       issues.push('"Any state, any city" is restricted to Executive posts only.');
@@ -742,8 +875,10 @@ export function validatePropertyPostPlan(
   if (!plan.pinnedComment.trim()) {
     issues.push('Pinned comment should be prepared for post-publish.');
   }
-  if ((options?.sameDayScheduledCount ?? 0) >= 2) {
-    issues.push('Spacing guardrail: this account already has 2 posts scheduled for this date.');
+  if ((options?.sameDayScheduledCount ?? 0) >= MAX_DAILY_POSTS_PER_ACCOUNT) {
+    issues.push(
+      `Spacing guardrail: this account already has ${MAX_DAILY_POSTS_PER_ACCOUNT} posts scheduled for this date.`
+    );
   }
 
   return { passed: issues.length === 0, issues };
@@ -751,6 +886,7 @@ export function validatePropertyPostPlan(
 
 export async function generatePropertyPostPlan(input: {
   accountKey?: string;
+  accountLabel?: string;
   city?: string;
   state?: string;
   neighborhood?: string;
@@ -759,6 +895,8 @@ export async function generatePropertyPostPlan(input: {
   priceMonthly?: number | null;
   postType?: PropertyPostType;
   style?: PropertyPostStyle;
+  intentMode?: PropertyIntentMode;
+  slotIndexInDay?: number;
   layout?: OverlayLayoutCode;
   sourceCaption?: string;
   okcWeighted?: boolean;
@@ -768,6 +906,10 @@ export async function generatePropertyPostPlan(input: {
   trimStartSec?: number;
   trimEndSec?: number | null;
   coverOffsetMs?: number;
+  speedFactor?: number;
+  zoomCropFactor?: number;
+  mirrorVideo?: boolean;
+  audioRemixMode?: 'original' | 'unique_remix' | 'mute';
 }): Promise<PropertyPostPlan> {
   const accountKey = input.accountKey || 'default';
   const postType: PropertyPostType =
@@ -777,10 +919,22 @@ export async function generatePropertyPostPlan(input: {
 
   const rot = await getRotationState(accountKey);
 
-  // Pick approved market
+  // Resolve 3+2 daily intent cadence (slots 0,1,2 = discovery; slots 3,4 = second_chance)
+  const resolvedIntent: 'discovery' | 'second_chance' =
+    input.intentMode === 'second_chance'
+      ? 'second_chance'
+      : input.intentMode === 'discovery'
+        ? 'discovery'
+        : (typeof input.slotIndexInDay === 'number' ? input.slotIndexInDay % 5 >= 3 : rot.recent_hashtag_sets.length % 5 >= 3)
+          ? 'second_chance'
+          : 'discovery';
+
+  const pod = resolveAccountGeoPod(accountKey, input.accountLabel);
+
+  // Pick approved market anchored to account geo-pod
   let market = findCityMarket(input.city, input.state);
   if (!market) {
-    market = pickNextCity(rot, postType, Boolean(input.okcWeighted));
+    market = pickNextCity(rot, postType, Boolean(input.okcWeighted), accountKey, input.accountLabel);
   }
 
   const captionText = String(input.sourceCaption || '');
@@ -813,7 +967,8 @@ export async function generatePropertyPostPlan(input: {
       ? input.layout
       : OVERLAY_LAYOUTS[(OVERLAY_LAYOUTS.indexOf((rot.last_layout as OverlayLayoutCode) || 'D') + 1) % OVERLAY_LAYOUTS.length];
 
-  const bridgeLine = pickNextFromPool(OVERLAY_BRIDGE_POOL, rot.last_bridge);
+  const bridgePool = resolvedIntent === 'second_chance' ? SECOND_CHANCE_BRIDGE_POOL : OVERLAY_BRIDGE_POOL;
+  const bridgeLine = pickNextFromPool(bridgePool, rot.last_bridge);
 
   const now = Date.now();
   const cutoff48h = now - 48 * 60 * 60 * 1000;
@@ -827,12 +982,13 @@ export async function generatePropertyPostPlan(input: {
 
   const pinnedComment = pickNextFromPool(PINNED_COMMENT_POOL, rot.last_pinned_comment);
   const neighborhood = String(input.neighborhood || '').trim();
-  const hashtags = selectRotatedHashtags(market, neighborhood, rot.recent_hashtag_sets);
+  const hashtags = selectRotatedHashtags(market, neighborhood, rot.recent_hashtag_sets, resolvedIntent);
 
   const overlay = buildOverlayLines({
     layout,
     style,
     postType,
+    intentMode: resolvedIntent,
     beds,
     baths,
     priceMonthly,
@@ -842,6 +998,7 @@ export async function generatePropertyPostPlan(input: {
   });
 
   const captionLine1 = `${beds} bed ${baths} bath rental in ${market.city}, ${market.state} — $${formatPrice(priceMonthly)}/month.`;
+  const secondChanceLine = pickNextFromPool(SECOND_CHANCE_CAPTION_POOL, rot.last_service_paragraph);
   let fullCaption = '';
   if (style === 'emoji_c') {
     const emojiService = pickNextFromPool(EMOJI_SERVICE_PARAGRAPH_POOL, rot.last_service_paragraph);
@@ -857,12 +1014,23 @@ export async function generatePropertyPostPlan(input: {
       hashtags.join(' '),
     ].join('\n');
   } else if (postType === 'executive') {
-    fullCaption = [
-      captionLine1,
-      'We have properties for every budget — and options in other locations too.',
-      ctaLine,
-      hashtags.join(' '),
-    ].join('\n');
+    fullCaption =
+      resolvedIntent === 'second_chance'
+        ? [
+            captionLine1,
+            'We have properties for every budget — and options in other locations too.',
+            secondChanceLine,
+            ctaLine,
+            hashtags.join(' '),
+          ].join('\n')
+        : [
+            captionLine1,
+            'We have properties for every budget — and options in other locations too.',
+            ctaLine,
+            hashtags.join(' '),
+          ].join('\n');
+  } else if (resolvedIntent === 'second_chance') {
+    fullCaption = [captionLine1, secondChanceLine, ctaLine, hashtags.join(' ')].join('\n');
   } else {
     fullCaption = [captionLine1, ctaLine, hashtags.join(' ')].join('\n');
   }
@@ -883,6 +1051,8 @@ export async function generatePropertyPostPlan(input: {
   const plan: PropertyPostPlan = {
     postType,
     style,
+    intentMode: resolvedIntent,
+    geoPod: pod.podId,
     city: market.city,
     state: market.state,
     neighborhood,
@@ -906,8 +1076,22 @@ export async function generatePropertyPostPlan(input: {
     trimEndSec: input.trimEndSec && Number(input.trimEndSec) > 0 ? Number(input.trimEndSec) : null,
     coverOffsetMs: Math.max(0, Math.round(Number(input.coverOffsetMs ?? 3000))),
     burnOverlay: input.burnOverlay !== false,
-    muteAudio: Boolean(input.muteAudio),
+    muteAudio: input.audioRemixMode ? input.audioRemixMode === 'mute' : Boolean(input.muteAudio),
     refreshFingerprint: input.refreshFingerprint !== false,
+    speedFactor:
+      input.speedFactor && Number.isFinite(Number(input.speedFactor))
+        ? Math.max(0.95, Math.min(1.12, Number(input.speedFactor)))
+        : input.refreshFingerprint !== false
+          ? 1.04
+          : 1,
+    zoomCropFactor:
+      input.zoomCropFactor && Number.isFinite(Number(input.zoomCropFactor))
+        ? Math.max(1, Math.min(1.15, Number(input.zoomCropFactor)))
+        : input.refreshFingerprint !== false
+          ? 1.05
+          : 1,
+    mirrorVideo: Boolean(input.mirrorVideo),
+    audioRemixMode: input.audioRemixMode || (input.muteAudio ? 'mute' : 'unique_remix'),
     compliancePassed: true,
     complianceIssues: [],
     reviewStatus: 'draft',
@@ -921,16 +1105,21 @@ export async function generatePropertyPostPlan(input: {
 }
 
 export function rebuildPlanText(plan: PropertyPostPlan): PropertyPostPlan {
+  const intentMode: 'discovery' | 'second_chance' =
+    plan.intentMode === 'second_chance' ? 'second_chance' : 'discovery';
   const overlay = buildOverlayLines({
     layout: plan.layout,
     style: plan.style,
     postType: plan.postType,
+    intentMode,
     beds: plan.beds,
     baths: plan.baths,
     priceMonthly: plan.priceMonthly,
     city: plan.city,
     state: plan.state,
-    bridgeLine: plan.bridgeLine || OVERLAY_BRIDGE_POOL[0],
+    bridgeLine:
+      plan.bridgeLine ||
+      (intentMode === 'second_chance' ? SECOND_CHANCE_BRIDGE_POOL[0] : OVERLAY_BRIDGE_POOL[0]),
   });
   const market = findCityMarket(plan.city, plan.state);
   const captionLine1 = `${plan.beds} bed ${plan.baths} bath rental in ${plan.city}, ${plan.state} — $${formatPrice(plan.priceMonthly)}/month.`;
@@ -965,18 +1154,30 @@ export function rebuildPlanText(plan: PropertyPostPlan): PropertyPostPlan {
       cleanTags.join(' '),
     ].join('\n');
   } else if (plan.postType === 'executive') {
-    fullCaption = [
-      captionLine1,
-      'We have properties for every budget — and options in other locations too.',
-      plan.ctaLine,
-      cleanTags.join(' '),
-    ].join('\n');
+    fullCaption =
+      intentMode === 'second_chance'
+        ? [
+            captionLine1,
+            'We have properties for every budget — and options in other locations too.',
+            SECOND_CHANCE_CAPTION_POOL[0],
+            plan.ctaLine,
+            cleanTags.join(' '),
+          ].join('\n')
+        : [
+            captionLine1,
+            'We have properties for every budget — and options in other locations too.',
+            plan.ctaLine,
+            cleanTags.join(' '),
+          ].join('\n');
+  } else if (intentMode === 'second_chance') {
+    fullCaption = [captionLine1, SECOND_CHANCE_CAPTION_POOL[0], plan.ctaLine, cleanTags.join(' ')].join('\n');
   } else {
     fullCaption = [captionLine1, plan.ctaLine, cleanTags.join(' ')].join('\n');
   }
 
   const next: PropertyPostPlan = {
     ...plan,
+    intentMode,
     overlayTopLines: overlay.top,
     overlayBottomLines: overlay.bottom,
     overlayBlock: overlay.block,
@@ -992,35 +1193,98 @@ export function rebuildPlanText(plan: PropertyPostPlan): PropertyPostPlan {
   return next;
 }
 
+interface ZonedWallParts {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+}
+
+function getZonedParts(ms: number, timeZone: string): ZonedWallParts {
+  const fmt = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+  const parts = fmt.formatToParts(new Date(ms));
+  const val = (type: string): number => Number(parts.find((p) => p.type === type)?.value || 0);
+  const rawHour = val('hour');
+  return {
+    year: val('year'),
+    month: val('month'),
+    day: val('day'),
+    hour: rawHour === 24 ? 0 : rawHour,
+    minute: val('minute'),
+    second: val('second'),
+  };
+}
+
+export function getZonedDayKey(ms: number, timeZone = DEFAULT_SCHEDULE_TIMEZONE): string {
+  const p = getZonedParts(ms, timeZone);
+  return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`;
+}
+
+function zonedWallTimeToUtcMs(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  timeZone = DEFAULT_SCHEDULE_TIMEZONE
+): number {
+  let guess = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  for (let pass = 0; pass < 2; pass += 1) {
+    const actual = getZonedParts(guess, timeZone);
+    const actualUtc = Date.UTC(actual.year, actual.month - 1, actual.day, actual.hour, actual.minute, 0, 0);
+    const desiredUtc = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+    const diff = desiredUtc - actualUtc;
+    if (diff === 0) break;
+    guess += diff;
+  }
+  return guess;
+}
+
 /**
- * Computes the next spaced schedule slot between 6:00 PM and 10:00 PM local,
- * capping at 2 posts per day per account (spaced ~3.5h apart, e.g. 6:15 PM & 9:35 PM).
+ * Computes the next spaced schedule slot between 9:30 AM and 9:30 PM in US Central (America/Chicago),
+ * capping at 5 posts per local day per account with optional stagger offset across sibling accounts.
  */
-export function computeNextSpacedSlot(existingScheduledMs: number[], nowMs = Date.now()): number {
+export function computeNextSpacedSlot(
+  existingScheduledMs: number[],
+  nowMs = Date.now(),
+  options?: { timeZone?: string; staggerMinutes?: number }
+): number {
+  const timeZone = options?.timeZone || DEFAULT_SCHEDULE_TIMEZONE;
+  const staggerMinutes = Math.max(0, Math.min(55, Math.round(Number(options?.staggerMinutes) || 0)));
   const WINDOW_HOURS: Array<[number, number]> = [
-    [18, 15], // 6:15 PM
-    [21, 35], // 9:35 PM
+    [9, 30],  // 9:30 AM US Central
+    [12, 30], // 12:30 PM US Central
+    [15, 30], // 3:30 PM US Central
+    [18, 30], // 6:30 PM US Central
+    [21, 30], // 9:30 PM US Central
   ];
   const minLeadMs = 15 * 60 * 1000;
-  const minGapMs = 3 * 60 * 60 * 1000;
+  const minGapMs = 2.0 * 60 * 60 * 1000;
 
-  const base = new Date(nowMs);
+  const baseParts = getZonedParts(nowMs, timeZone);
   for (let dayOffset = 0; dayOffset < 30; dayOffset += 1) {
-    const dayStart = new Date(base.getFullYear(), base.getMonth(), base.getDate() + dayOffset, 0, 0, 0, 0);
-    const dayEnd = dayStart.getTime() + 24 * 60 * 60 * 1000;
-    const onThisDay = existingScheduledMs.filter((ts) => ts >= dayStart.getTime() && ts < dayEnd);
-    if (onThisDay.length >= 2) continue;
+    const utcDayProbe = new Date(Date.UTC(baseParts.year, baseParts.month - 1, baseParts.day + dayOffset, 12, 0, 0));
+    const y = utcDayProbe.getUTCFullYear();
+    const m = utcDayProbe.getUTCMonth() + 1;
+    const d = utcDayProbe.getUTCDate();
+    const targetDayKey = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+
+    const onThisDay = existingScheduledMs.filter((ts) => getZonedDayKey(ts, timeZone) === targetDayKey);
+    if (onThisDay.length >= MAX_DAILY_POSTS_PER_ACCOUNT) continue;
 
     for (const [hr, min] of WINDOW_HOURS) {
-      const candidate = new Date(
-        dayStart.getFullYear(),
-        dayStart.getMonth(),
-        dayStart.getDate(),
-        hr,
-        min,
-        0,
-        0
-      ).getTime();
+      const candidate = zonedWallTimeToUtcMs(y, m, d, hr, min, timeZone) + staggerMinutes * 60 * 1000;
       if (candidate < nowMs + minLeadMs) continue;
       const tooClose = onThisDay.some((ts) => Math.abs(ts - candidate) < minGapMs);
       if (!tooClose) return candidate;

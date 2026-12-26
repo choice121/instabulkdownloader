@@ -124,22 +124,26 @@ For Instagram/TikTok/YouTube profile scraping:
 
 Inside **Cloud Vault**, click **Open Post Studio** on any saved video to prepare and schedule it:
 
-### Reach v2 Caption & Anti-Spam Strategy (`server/postComposer.ts`)
-- **26 Curated City Markets:** Includes state/metro neighborhood variations and `#region` SEO tags.
+### Reach v2 Caption, Geo-Pods & 3+2 Safe Second-Chance Engine (`server/postComposer.ts`)
+- **Per-Account Geo-Pods (Non-Overlapping Regions):**
+  - `choiceproperties0` → **`tx_okc`** (Dallas, Houston, San Antonio, Fort Worth, OKC)
+  - `rentagainwithchoi` → **`ok_kc`** (Oklahoma City weighted 3×, Edmond, Norman, Tulsa, Yukon, Broken Arrow, Kansas City)
+  - `choicerentalsolutions1` → **`sunbelt_se`** (Charlotte, Raleigh, Wilmington, Atlanta, Savannah, Phoenix)
+  - Northern winter cities (`Cleveland`, `Columbus`, `Cincinnati`, etc.) are excluded from automatic rotation (`manualOnly: true`) so exterior Central Valley greenery always matches target climate.
+- **3+2 Daily Intent Mix (`auto_3_plus_2`):** Keeps 0–3s visual hooks pure for high FYP retention; allocates 3 daily **Discovery** posts (`9:30 AM`, `12:30 PM`, `3:30 PM` US Central) + 2 evening/night **Second-Chance** posts (`6:30 PM`, `9:30 PM` US Central) using safe, search-indexed flexible-screening language and hashtags (`#SecondChanceRentals`, `#FlexibleRentals`).
 - **Layout Rotation (`A`, `B`, `C`, `D`):** Varies opening hook, bridge phrase, service paragraph, and trust signal across consecutive uploads.
-- **Cooldown & Spacing Guardrails (`mba.post_rotation_state`):**
+- **Cooldown & US Central Spacing (`mba.post_rotation_state`):**
   - **48-Hour CTA Cooldown:** Avoids repeating the same call-to-action on an account within 48 hours.
   - **6-Post Hashtag Gap:** Prevents repeating hashtag sets back-to-back.
   - **Pinned Comment Isolation:** Moves eviction/credit/second-chance acceptance language out of the main caption into an isolated **Pinned Comment** field with 1-tap copy (`Copy Pinned Comment`), keeping main captions compliant and clean.
-  - **Daily Account Cap Guardrail:** Enforces spacing (1–2 posts/day/account, prime evening windows 6–10 PM) when auto-slotting via `computeNextSpacedSlot()`.
+  - **US Central (`America/Chicago`) Staggered Daily Guardrail:** Caps each account at **5 posts/day** across `[9:30 AM, 12:30 PM, 3:30 PM, 6:30 PM, 9:30 PM]` US Central, automatically staggered by `+0m`, `+20m`, and `+40m` across the 3 channels so accounts never collide.
 
-### FFmpeg Video Prep (`server/videoPrep.ts`)
-Clicking **Render Clean Video (FFmpeg)** creates a freshly fingerprinted, vertical TikTok-ready MP4 in the Cloud Vault (`prepared/` prefix):
-- **Metadata Strip (`-map_metadata -1`)** and fast-start web optimization (`-movflags +faststart`).
-- **1080×1920 H.264/AAC** normalization (`yuv420p`, BT.709 color tags, clean scaling/padding).
-- **Audio Options:** Strip audio (`mute`) or normalize original audio (`loudnorm -14 LUFS`).
-- **Head Trim & Fingerprint Refresh:** Optional micro-trim / subtle visual reset to ensure crisp opening frames.
-- **2-Block Centered Safe-Zone Overlay:** Burns top-safe headline & subtitle lines using UTF-8 `textfile=` filter scripts (compatible with FFmpeg 4.x/5.x/6.x/7.x).
+### Hands-Off Video Safety Shield & Originality Prep (`server/videoGuard.ts` + `server/videoPrep.ts`)
+Before rendering any video (and again after rendering before upload), every source clip is inspected automatically:
+- **Realtor Outro Auto-Trim:** Detects frozen solid-black business card outros in the tail window (such as Erik's DRE/phone end card) using FFmpeg `blackdetect` + `freezedetect` + optional Gemini Vision frame check (`gemini-helium`) and hard-cuts before the outro starts.
+- **Opening Burned-Text Shield:** Detects stamped location/phone text (e.g., `FRESNO CA 93728`) in the opening exterior frames and either trims past the intro card or covers the lower-third zone cleanly with an opaque plate.
+- **Speech & Duration Guardrail:** Automatically mutes narration if realtor intro/outro voiceovers are flagged and quarantines clips that shrink below `11.5s` clean walkthrough footage instead of publishing a realtor's contact info.
+- **Spatial, Temporal & Audio Originality Shield:** Applies seeded `1.05×` zoom-crop into `1080×1920`, `1.04×` pacing shift, subtle color micro-grade, EBU R128 `-14 LUFS` audio remix/mute, metadata strip (`-map_metadata -1`), and 2-block high-contrast safe overlays (`textfile=`).
 
 ---
 
@@ -175,12 +179,13 @@ Clicking **Render Clean Video (FFmpeg)** creates a freshly fingerprinted, vertic
 
 ---
 
-## 5. Recommended Daily Workflow (3 Accounts)
+## 5. Recommended Daily Workflow (Oldest → Newest, 3 Accounts × 5 Posts/Day = 15/Day)
 
-1. **Discover & Archive:** Paste an Instagram, TikTok, or YouTube URL in the top search bar, select clips, and click **Save to Cloud** (zero phone storage used).
-2. **Open Cloud Vault → Post Studio:** Click **Auto-Generate Reach v2 Plan**, pick the target City Market & account, adjust/edit headline or caption if desired, check the **Compliance** badge, and click **Render Clean Video (FFmpeg)**.
-3. **Choose Publishing Path:**
-   - **Buffer (Hands-Free Auto-Post):** Pick one of your 3 Buffer TikTok channels + click **Schedule via Buffer** → automatically posts at your prime 6–10 PM slot with localized caption & SEO hashtags.
-   - **TikTok Inbox (GPS Pin / Trending Sound):** Pick your TikTok Inbox account + schedule or click **Send Direct to Drafts** → opens on your phone notification to attach TikTok's GPS Location Pin & trending sound before hitting Post.
-   - Copy **Pinned Comment** with 1 tap right after posting if your clip uses second-chance/eviction messaging.
-4. **Clean Up Space:** Click **Posted + Free Space** (or run 7-day cleanup in Settings) — deletes the MP4 blob while keeping the SHA-256 duplicate tombstone forever.
+1. **Discover & Mark Any Known Old Posts (`@erikvazquezrealestate` Default):** Load up to `300` items sorted **Oldest First** (the default). If you spot clips you already uploaded manually before using this app, select them and click **Mark Used** in the bottom dock (`POST /api/v1/vault/mark-legacy-used`) to tombstone them without downloading files.
+2. **Grab 15 Oldest New Clips:** Click **Select 15 Oldest New** → **Save to Cloud** (stores directly in Cloud Vault with 0 MB on your phone).
+3. **Run One-Click Batch Autopilot (Cloud Vault):**
+   - Pick **Batch Size** (`15` for 1 full day across 3 accounts, or `30` for 2 days), **Order = Oldest Source First**, **Intent Strategy = 3+2 Discovery + Second-Chance**, **Destination = Buffer Auto-Post** (or **TikTok Inbox**), and **Audio = Unique Audio Remix** (or **Mute** for native trending sounds).
+   - Click **Run Batch Prep & Schedule** → automatically runs the **Safety Shield** (auto-cuts realtor outro cards & covers burned CA text), generates geo-pod localized plans (`PostComposer`), renders each clip cleanly through **FFmpeg Originality Shield**, verifies post-render safety, and queues them across your 3 accounts at staggered **US Central (`America/Chicago`)** times (`9:30 AM` – `9:30 PM`, `+20m` offset per account).
+   - *Note:* Buffer Free caps each channel at 10 queued posts (2 full days ahead at 5/day/account).
+4. **Clean Up Space (Every 2–3 Days):** Click **Posted + Free Space** (or **Clean Posted (7d+)** in Cloud Vault) to delete posted MP4 blobs while preserving deduplication tombstones forever.
+

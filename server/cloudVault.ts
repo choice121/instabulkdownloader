@@ -536,6 +536,7 @@ export async function listCloudVaultAssets(filters?: {
   owner?: string;
   search?: string;
   includeDeletedFiles?: boolean;
+  sort?: 'oldest_source' | 'newest_source' | 'newest_archived';
 }): Promise<CloudVaultAsset[]> {
   const clients = getSupabaseClients();
   if (!clients) return [];
@@ -568,6 +569,21 @@ export async function listCloudVaultAssets(filters?: {
         a.shortcode.toLowerCase().includes(needle)
     );
   }
+
+  if (filters?.sort === 'oldest_source') {
+    assets.sort((a, b) => {
+      const ta = a.originalPostedAt || a.archivedAt || 0;
+      const tb = b.originalPostedAt || b.archivedAt || 0;
+      return ta !== tb ? ta - tb : a.archivedAt - b.archivedAt;
+    });
+  } else if (filters?.sort === 'newest_source') {
+    assets.sort((a, b) => {
+      const ta = a.originalPostedAt || a.archivedAt || 0;
+      const tb = b.originalPostedAt || b.archivedAt || 0;
+      return tb !== ta ? tb - ta : b.archivedAt - a.archivedAt;
+    });
+  }
+
   return assets;
 }
 
@@ -748,6 +764,79 @@ export async function cleanupPostedCloudVaultFiles(olderThanDays = 7): Promise<{
     }
   }
   return { deletedFiles, freedBytes };
+}
+
+export async function markLegacyItemsUsed(items: InstagramMediaItem[]): Promise<{ markedCount: number }> {
+  if (!Array.isArray(items) || items.length === 0) return { markedCount: 0 };
+  const clients = getSupabaseClients();
+  const statusInfo = await getCloudVaultStatus(false);
+  const provider: 'r2' | 'supabase' = statusInfo.activeProvider === 'r2' ? 'r2' : 'supabase';
+  const bucket = statusInfo.bucket || DEFAULT_BUCKET;
+  const now = Date.now();
+
+  let markedCount = 0;
+  const downloadedBatch = [];
+
+  for (const item of items) {
+    if (!item?.id) continue;
+    const platform = normalizePlatform(item.platform || 'instagram');
+    const assetId = `${platform}:${item.id}`;
+    const owner = sanitizeSegment(item.ownerUsername || item.channelName || platform, platform);
+    const title = String(item.title || item.caption || item.shortcode || item.id).slice(0, 200);
+
+    downloadedBatch.push({
+      key: assetId,
+      platform,
+      itemId: item.id,
+      shortcode: item.shortcode || item.id,
+      owner,
+      title,
+      type: item.type || 'video',
+      url: item.url || '',
+      downloadedAt: now,
+      destination: 'cloud' as const,
+    });
+
+    if (clients) {
+      const existing = await getCloudVaultAssetById(assetId).catch(() => null);
+      if (existing) {
+        await updateCloudVaultAssetStatus(assetId, 'posted', { deleteFile: true }).catch(() => {});
+      } else {
+        const legacyKey = assertSafeObjectKey(`legacy/${sanitizeSegment(owner)}/${sanitizeSegment(item.id)}.mp4`);
+        const row: CloudAssetRow = {
+          id: assetId,
+          platform,
+          item_id: item.id,
+          shortcode: item.shortcode || item.id,
+          owner,
+          title,
+          caption: String(item.caption || '').slice(0, 2200),
+          source_url: item.url || '',
+          thumbnail_url: item.displayUrl || '',
+          storage_provider: provider,
+          storage_bucket: bucket,
+          object_key: legacyKey,
+          mime_type: 'video/mp4',
+          file_size_bytes: 0,
+          sha256_hash: null,
+          status: 'posted',
+          original_posted_at: item.takenAt ? item.takenAt * 1000 : null,
+          archived_at: now,
+          shared_at: now,
+          posted_at: now,
+          file_deleted_at: now,
+        };
+        await clients.db.from('cloud_assets').upsert(row, { onConflict: 'id' });
+      }
+    }
+    markedCount += 1;
+  }
+
+  if (downloadedBatch.length > 0 && isSupabaseConfigured()) {
+    await upsertDownloadedInCloud(downloadedBatch).catch(() => {});
+  }
+
+  return { markedCount };
 }
 
 // ---------------------------------------------------------------------------

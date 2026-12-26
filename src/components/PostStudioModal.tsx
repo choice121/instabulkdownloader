@@ -9,6 +9,7 @@ import {
   Loader2,
   RefreshCw,
   Send,
+  ShieldCheck,
   Sparkles,
   Wand2,
   X,
@@ -64,6 +65,9 @@ export function PostStudioModal({
   const [plan, setPlan] = useState<PropertyPostPlan | null>(asset.postPlan || null);
   const [postType, setPostType] = useState<PropertyPostType>(asset.postPlan?.postType || 'standard');
   const [style, setStyle] = useState<PropertyPostStyle>(asset.postPlan?.style || 'reach_v2');
+  const [intentMode, setIntentMode] = useState<'discovery' | 'second_chance'>(
+    asset.postPlan?.intentMode === 'second_chance' ? 'second_chance' : 'discovery'
+  );
   const [cityInput, setCityInput] = useState<string>(asset.postPlan?.city || '');
   const [neighborhood, setNeighborhood] = useState<string>(asset.postPlan?.neighborhood || '');
   const [beds, setBeds] = useState<number>(asset.postPlan?.beds || 2);
@@ -146,11 +150,19 @@ export function PostStudioModal({
     setGenerating(true);
     try {
       const selectedMarket = markets.find((m) => m.city === cityInput);
+      const matchedBuffer = bufferChannels.find((c) => c.id === selectedTargetId);
+      const matchedTt = ttAccounts.find((a) => a.openId === selectedTargetId);
+      const resolvedAccountLabel =
+        (deliveryChannel === 'buffer' ? matchedBuffer?.displayName : matchedTt?.displayName) ||
+        asset.targetAccountLabel ||
+        undefined;
+
       const res = await fetch(`/api/v1/vault/assets/${encodeURIComponent(asset.id)}/generate-plan`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           accountKey: selectedTargetId || 'default',
+          accountLabel: resolvedAccountLabel,
           city: autoFillBlankFields ? undefined : selectedMarket?.city || undefined,
           state: autoFillBlankFields ? undefined : selectedMarket?.state || undefined,
           neighborhood: neighborhood.trim(),
@@ -159,6 +171,7 @@ export function PostStudioModal({
           priceMonthly: !autoFillBlankFields && priceInput.trim() ? Number(priceInput) : undefined,
           postType,
           style,
+          intentMode,
           layout: autoFillBlankFields ? undefined : layout,
           okcWeighted,
           burnOverlay: plan?.burnOverlay ?? true,
@@ -167,6 +180,10 @@ export function PostStudioModal({
           trimStartSec: plan?.trimStartSec ?? 0,
           trimEndSec: plan?.trimEndSec ?? null,
           coverOffsetMs: plan?.coverOffsetMs ?? 3000,
+          speedFactor: plan?.speedFactor ?? 1.04,
+          zoomCropFactor: plan?.zoomCropFactor ?? 1.05,
+          mirrorVideo: plan?.mirrorVideo ?? false,
+          audioRemixMode: plan?.audioRemixMode || (plan?.muteAudio ? 'mute' : 'unique_remix'),
         }),
       });
       const data = (await res.json()) as {
@@ -177,6 +194,7 @@ export function PostStudioModal({
       };
       if (!res.ok || !data.plan) throw new Error(data.error || 'Could not generate post plan.');
       setPlan(data.plan);
+      if (data.plan.intentMode) setIntentMode(data.plan.intentMode);
       setCityInput(data.plan.city);
       setBeds(data.plan.beds);
       setBaths(data.plan.baths);
@@ -203,6 +221,7 @@ export function PostStudioModal({
         ...plan,
         postType,
         style,
+        intentMode,
         city: selectedMarket?.city || cityInput || plan.city,
         state: selectedMarket?.state || plan.state,
         neighborhood: neighborhood.trim(),
@@ -444,7 +463,7 @@ export function PostStudioModal({
                   </label>
                 </div>
 
-                <div className="space-y-1.5 pt-1 text-[11px]">
+                <div className="space-y-2 pt-1 text-[11px]">
                   <label className="flex items-center justify-between gap-2 cursor-pointer">
                     <span className="text-[var(--text-secondary)]">Burn 2-block safe overlay</span>
                     <input
@@ -455,22 +474,48 @@ export function PostStudioModal({
                     />
                   </label>
                   <label className="flex items-center justify-between gap-2 cursor-pointer">
-                    <span className="text-[var(--text-secondary)]">Refresh hash &amp; strip metadata</span>
+                    <span className="text-[var(--text-secondary)]">Originality Shield (1.05× crop · 1.04× pace)</span>
                     <input
                       type="checkbox"
                       checked={plan.refreshFingerprint}
-                      onChange={(e) => setPlan({ ...plan, refreshFingerprint: e.target.checked })}
+                      onChange={(e) =>
+                        setPlan({
+                          ...plan,
+                          refreshFingerprint: e.target.checked,
+                          speedFactor: e.target.checked ? plan.speedFactor || 1.04 : 1,
+                          zoomCropFactor: e.target.checked ? plan.zoomCropFactor || 1.05 : 1,
+                        })
+                      }
                       className="h-3.5 w-3.5 accent-[var(--accent)]"
                     />
                   </label>
                   <label className="flex items-center justify-between gap-2 cursor-pointer">
-                    <span className="text-[var(--text-secondary)]">Mute audio (for trending sound)</span>
+                    <span className="text-[var(--text-secondary)]">Mirror horizontal flip</span>
                     <input
                       type="checkbox"
-                      checked={plan.muteAudio}
-                      onChange={(e) => setPlan({ ...plan, muteAudio: e.target.checked })}
+                      checked={Boolean(plan.mirrorVideo)}
+                      onChange={(e) => setPlan({ ...plan, mirrorVideo: e.target.checked })}
                       className="h-3.5 w-3.5 accent-[var(--accent)]"
                     />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[10px] font-medium text-[var(--text-muted)]">Audio Originality</span>
+                    <select
+                      value={plan.audioRemixMode || (plan.muteAudio ? 'mute' : 'unique_remix')}
+                      onChange={(e) => {
+                        const mode = e.target.value as 'original' | 'unique_remix' | 'mute';
+                        setPlan({
+                          ...plan,
+                          audioRemixMode: mode,
+                          muteAudio: mode === 'mute',
+                        });
+                      }}
+                      className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1.5 text-[11px] text-[var(--text-primary)]"
+                    >
+                      <option value="unique_remix">Unique Audio Remix (+1.8% pitch/tempo)</option>
+                      <option value="mute">Mute Audio (Add Trending Sound)</option>
+                      <option value="original">Original Audio (Tempo-synced)</option>
+                    </select>
                   </label>
                 </div>
 
@@ -526,7 +571,7 @@ export function PostStudioModal({
                 </div>
               </div>
 
-              <div className="grid gap-2 sm:grid-cols-3">
+              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
                 <label className="space-y-1">
                   <span className="text-[10px] font-medium text-[var(--text-muted)]">Post Type</span>
                   <select
@@ -537,6 +582,18 @@ export function PostStudioModal({
                     <option value="standard">Standard</option>
                     <option value="reach">Reach</option>
                     <option value="executive">Executive (OKC / Charlotte)</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[10px] font-medium text-[var(--text-muted)]">Intent Strategy</span>
+                  <select
+                    value={intentMode}
+                    onChange={(e) => setIntentMode(e.target.value as 'discovery' | 'second_chance')}
+                    className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                  >
+                    <option value="discovery">Discovery (Broad FYP)</option>
+                    <option value="second_chance">Second-Chance (Flexible Screening)</option>
                   </select>
                 </label>
 
@@ -751,7 +808,39 @@ export function PostStudioModal({
                   />
                 </div>
 
-                {/* Compliance Check + Save Edits */}
+                {/* Safety Gate & Compliance Check + Save Edits */}
+                {plan.safetyReport && (
+                  <div
+                    className={`flex items-start gap-2 rounded-xl border px-3 py-2 text-[11px] ${
+                      plan.safetyReport.quarantined
+                        ? 'border-red-500/40 bg-red-500/10 text-red-800 dark:text-red-300'
+                        : 'border-sky-500/35 bg-sky-500/10 text-sky-900 dark:text-sky-200'
+                    }`}
+                  >
+                    <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" />
+                    <div className="space-y-0.5">
+                      <p className="font-semibold">
+                        {plan.safetyReport.quarantined
+                          ? `Safety Gate Quarantined: ${
+                              plan.safetyReport.visionBlockedReason ||
+                              plan.safetyReport.notes[0] ||
+                              'Realtor card or short duration'
+                            }`
+                          : `Safety Shield Verified${
+                              plan.safetyReport.outroDetected && plan.safetyReport.outroCutSec
+                                ? ` · Outro trimmed @ ${plan.safetyReport.outroCutSec.toFixed(1)}s`
+                                : ''
+                            }${plan.safetyReport.audioAction === 'muted_speech_guard' ? ' · Speech muted' : ''}${
+                              plan.safetyReport.coverOpeningLowerThird ? ' · Intro card shielded' : ''
+                            }`}
+                      </p>
+                      {plan.safetyReport.notes.length > 0 && (
+                        <p className="text-[10px] opacity-85">{plan.safetyReport.notes.join(' · ')}</p>
+                      )}
+                    </div>
+                  </div>
+                )}
+
                 <div
                   className={`flex flex-wrap items-start justify-between gap-2 rounded-xl border px-3 py-2.5 ${
                     plan.compliancePassed
@@ -768,7 +857,7 @@ export function PostStudioModal({
                     <div className="space-y-0.5 text-[11px]">
                       <p className="font-semibold">
                         {plan.compliancePassed
-                          ? `Compliance Passed · Location Signal: ${plan.locationTag}`
+                          ? `Compliance Passed · Location Signal: ${plan.locationTag}${plan.geoPod ? ` (${plan.geoPod})` : ''}`
                           : `${plan.complianceIssues.length} Rule Check(s) Need Attention`}
                       </p>
                       {!plan.compliancePassed && (
@@ -853,9 +942,26 @@ export function PostStudioModal({
                     </label>
 
                     <label className="space-y-1">
-                      <span className="text-[10px] font-medium text-[var(--text-muted)]">
-                        Publish Time (6–10 PM Local Peak, Max 2/Day)
-                      </span>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-medium text-[var(--text-muted)]">
+                          Publish Time (US Central 9:30 AM – 9:30 PM, Max 5/Day)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!selectedTargetId) return;
+                            void fetch(`/api/v1/studio/next-slot?targetId=${encodeURIComponent(selectedTargetId)}`)
+                              .then((r) => (r.ok ? r.json() : null))
+                              .then((d: { dueAtMs?: number } | null) => {
+                                if (d?.dueAtMs) setScheduledDatetime(toDatetimeLocalValue(d.dueAtMs));
+                              })
+                              .catch(() => {});
+                          }}
+                          className="text-[10px] font-semibold accent-text hover:underline"
+                        >
+                          Auto-Slot
+                        </button>
+                      </div>
                       <input
                         type="datetime-local"
                         value={scheduledDatetime}

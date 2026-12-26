@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import path from 'node:path';
 import { promisify } from 'node:util';
 import type {
   MediaAnalysisReport,
@@ -60,15 +61,27 @@ export const FFPROBE_BIN =
     getBundledFfprobePath(),
   ]) || 'ffprobe';
 
-export const OVERLAY_FONT_FILE =
+export const OVERLAY_FONT_PRIMARY_FILE =
   findFirstExisting([
     process.env.OVERLAY_FONT_PATH,
+    path.resolve(process.cwd(), 'assets', 'fonts', 'Poppins-ExtraBold.ttf'),
+    path.resolve(process.cwd(), 'assets', 'fonts', 'Poppins-Bold.ttf'),
     '/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf',
     '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
     '/usr/share/fonts/truetype/freefont/FreeSansBold.ttf',
     '/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf',
     '/System/Library/Fonts/Supplemental/Arial Bold.ttf',
   ]) || '';
+
+export const OVERLAY_FONT_SECONDARY_FILE =
+  findFirstExisting([
+    process.env.OVERLAY_FONT_SECONDARY_PATH,
+    path.resolve(process.cwd(), 'assets', 'fonts', 'Poppins-Bold.ttf'),
+    path.resolve(process.cwd(), 'assets', 'fonts', 'Poppins-ExtraBold.ttf'),
+    OVERLAY_FONT_PRIMARY_FILE,
+  ]) || OVERLAY_FONT_PRIMARY_FILE;
+
+export const OVERLAY_FONT_FILE = OVERLAY_FONT_PRIMARY_FILE;
 
 function createAbortError(msg = 'Media analysis cancelled'): Error {
   const err = new Error(msg);

@@ -1046,7 +1046,7 @@ export async function generatePropertyPostPlan(input: {
   speedFactor?: number;
   zoomCropFactor?: number;
   mirrorVideo?: boolean;
-  audioRemixMode?: 'original' | 'unique_remix' | 'mute';
+  audioRemixMode?: 'library_music' | 'original' | 'unique_remix' | 'mute';
 }): Promise<PropertyPostPlan> {
   const accountKey = input.accountKey || 'default';
   const postType: PropertyPostType =
@@ -1215,7 +1215,7 @@ export async function generatePropertyPostPlan(input: {
           ? 1.05
           : 1,
     mirrorVideo: Boolean(input.mirrorVideo),
-    audioRemixMode: input.audioRemixMode || (input.muteAudio ? 'mute' : 'unique_remix'),
+    audioRemixMode: input.audioRemixMode || (input.muteAudio ? 'mute' : 'library_music'),
     compliancePassed: true,
     complianceIssues: [],
     reviewStatus: 'draft',

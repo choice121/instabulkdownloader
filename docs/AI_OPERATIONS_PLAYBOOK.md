@@ -9,7 +9,7 @@ This manual trains **any AI coding agent or operator** to run, maintain, edit, p
 ### Tech Stack
 - **Frontend:** React 19 + Vite + Tailwind CSS v4 (`src/components/CloudVaultView.tsx`, `PostStudioModal.tsx`, `SettingsView.tsx`, `MasteringControls.tsx`, `ExportDrawer.tsx`, `QueueView.tsx`)
 - **Backend:** Express (`server.ts`, port `3000`, `"dev": "tsx server.ts"`, `"start": "tsx server.ts"`)
-- **Media Engine:** System `/usr/bin/ffmpeg` + `/usr/bin/ffprobe` (preferred!) with `ffmpeg-static`/`ffprobe-static` fallback; fonts in `/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf` (fallback: `DejaVuSans-Bold.ttf`)
+- **Media Engine:** System `/usr/bin/ffmpeg` + `/usr/bin/ffprobe` (preferred!) with `ffmpeg-static`/`ffprobe-static` fallback; bundled `assets/fonts/Poppins-ExtraBold.ttf` & `Poppins-Bold.ttf` (OFL 1.1) + 12 CC0-1.0 instrumental tracks in `assets/music/`
 - **Database & Private Media Vault:** Supabase isolated **`mba`** PostgreSQL schema + private bucket **`mba-cloud-vault`** (`public: false`; optional Cloudflare R2)
 - **AI Safety Scan (optional):** `@google/genai` (`gemini-helium` via `ai.interactions.create`) when `GEMINI_API_KEY` is present; safely skips to deterministic FFmpeg checks when absent.
 
@@ -41,8 +41,9 @@ This manual trains **any AI coding agent or operator** to run, maintain, edit, p
 | `server.ts` | Express API routes, boot-time `autoBootstrapCloudEnv()`, `startVaultScheduleDispatcher()` |
 | `server/postComposer.ts` | Approved markets & geo-pods, `parsePropertySpecsFromCaption()`, `defaultPriceForMarket()`, `roundToMeaningfulRent()`, `selectRotatedHashtags()`, `validatePropertyPostPlan()`, `generatePropertyPostPlan()`, `rebuildPlanText()`, `computeNextSpacedSlot()` |
 | `server/videoGuard.ts` | Hands-off safety shield: outro card `blackdetect`/`freezedetect`, opening burned-text/realtor regex, Gemini Vision 4-frame audit, speech cadence mute guard, post-render tail check |
-| `server/videoPrep.ts` | Adaptive high-quality `1080×1920` FFmpeg renderer (`useRaw: true`), Lanczos scaling, old-vs-new restoration, `textfile=` safe overlays, BT.709 color tags, `48 kHz 192k` AAC remix/mute, 45 MB Supabase fallback |
-| `server/mediaAnalyzer.ts` | Resolves `FFMPEG_BIN`, `FFPROBE_BIN`, `OVERLAY_FONT_FILE`, detailed ffprobe & signalstats |
+| `server/videoPrep.ts` | Adaptive high-quality `1080×1920` FFmpeg renderer (`useRaw: true`), Lanczos scaling, old-vs-new restoration, boxless pure white outlined Poppins overlays, BT.709 tags, `library_music` CC0-1.0 mixer (`48 kHz 192k` AAC), 45 MB Supabase fallback |
+| `server/musicLibrary.ts` | Rotates 12 bundled CC0-1.0 instrumental tracks (`assets/music/manifest.json`) by post intent (`daytime` / `evening`) with deterministic start offsets |
+| `server/mediaAnalyzer.ts` | Resolves `FFMPEG_BIN`, `FFPROBE_BIN`, `OVERLAY_FONT_PRIMARY_FILE`/`OVERLAY_FONT_SECONDARY_FILE`, detailed ffprobe & signalstats |
 | `server/mediaMaster.ts` | General download remastering engine (`PROFESSIONAL_REMASTER_DEFAULTS`: `crf: 18`, `preset: 'medium'`) |
 | `server/bufferService.ts` | Buffer GraphQL + `tus` upload, `scheduleBufferVideoPost()`, `editBufferScheduledPost()`, `deleteBufferScheduledPost()`, `reconcilePublishedBufferPosts()` |
 | `server/autopilotService.ts` | End-to-end batch orchestrator: slot picking → plan generation → safety scan & render → Buffer/TikTok Inbox scheduling → rotation recording |
@@ -189,8 +190,8 @@ Every clip goes through `preparePropertyVideoAsset()` (`server/videoPrep.ts`) **
 | Frame Rate & GOP | Preserve `60 fps` if source `>= 48 fps`, else `30 fps`; GOP = `2s` (`-g fps*2`) | Smooth motion + fast scrubbing & TikTok re-encode |
 | Pixel Format & Color | `yuv420p` + `-colorspace bt709 -color_primaries bt709 -color_trc bt709` (SDR only) | Prevents washed-out or darkened color shifts on phones |
 | Metadata & Web Start | `-map_metadata -1`, `-movflags +faststart` | Clean originality fingerprint + instant streaming |
-| Overlays | `textfile=` + `expansion=none`, top `y=190+i*72`, bottom `y=1410+i*58` | Safe from TikTok UI chrome & zero shell-escaping bugs |
-| Audio | `48000 Hz`, stereo, `AAC 192k`, `loudnorm=I=-14:TP=-1.5:LRA=11` (or `-an` if muted) | Broadcast loudness & crisp highs |
+| Overlays | `textfile=` + `expansion=none`, **pure white (`white@0.99`) with NO background box**, `borderw=3–4` dark outline + soft drop shadow, `Poppins-ExtraBold` (headline `52px`/`38px`) + `Poppins-Bold` (supporting `44px`/`33px`), top `y=185+`, bottom `y=1420+` | Clean TikTok-native look; `drawbox` only for first `6.5s` when hiding old burned-in realtor text |
+| Audio | Default `library_music` (12 CC0-1.0 instrumental tracks rotated by `daytime`/`evening` mood, `0.45s` fade-in, `1.2s` fade-out, `48000 Hz` stereo `AAC 192k`, `loudnorm=I=-14:TP=-1.5:LRA=10`); replaces flagged speech reels too; `mute` opt-in for Draft trending sounds | Zero silent posts, zero pitch distortion, zero voice leaks |
 | Supabase Free Tier Guard | If `> 45 MB` on Supabase Storage, re-encode `medium`, High L4.1/4.2, target up to `8000k` video + `192k` audio copy | Never hits the 50 MB object limit |
 
 ---
@@ -202,7 +203,7 @@ Every clip goes through `preparePropertyVideoAsset()` (`server/videoPrep.ts`) **
 2. **Mark legacy already-used clips** (`POST /api/v1/vault/mark-legacy-used`) so they become tombstones with 0 bytes stored.
 3. **Save 15 oldest unused clips** to Cloud Vault (`POST /api/v1/vault/save`).
 4. **Launch Autopilot** (`POST /api/v1/vault/autopilot/start`):
-   - `batchSize: 15`, `channel: "buffer"`, `order: "oldest_source"`, `intentMode: "auto_3_plus_2"`, `timeZone: "America/Chicago"`, `audioRemixMode: "unique_remix"` (or `"mute"` for trending sounds).
+   - `batchSize: 15`, `channel: "buffer"`, `order: "oldest_source"`, `intentMode: "auto_3_plus_2"`, `timeZone: "America/Chicago"`, `audioRemixMode: "library_music"` (or `"mute"` for manual TikTok trending sounds).
 5. **Poll job** (`GET /api/v1/vault/autopilot/:jobId`) until `status === 'done'`.
 6. **Verify live Buffer queue** using the GraphQL snippet in Section 9!
 

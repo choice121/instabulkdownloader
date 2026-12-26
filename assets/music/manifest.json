@@ -1,0 +1,126 @@
+{
+  "license": "CC0-1.0 Universal (Public Domain)",
+  "source": "https://github.com/btahir/open-lofi",
+  "tracks": [
+    {
+      "id": "porchlight-golden-hour",
+      "title": "Porchlight Golden Hour",
+      "filename": "porchlight-golden-hour.mp3",
+      "mood": "daytime",
+      "category": "chillhop",
+      "durationSec": 60.0,
+      "license": "CC0-1.0",
+      "source": "btahir/open-lofi"
+    },
+    {
+      "id": "window-seat-daydream",
+      "title": "Window Seat Daydream",
+      "filename": "window-seat-daydream.mp3",
+      "mood": "daytime",
+      "category": "chillhop",
+      "durationSec": 60.0,
+      "license": "CC0-1.0",
+      "source": "btahir/open-lofi"
+    },
+    {
+      "id": "breezy-afternoon-terrace",
+      "title": "Breezy Afternoon Terrace",
+      "filename": "breezy-afternoon-terrace.mp3",
+      "mood": "daytime",
+      "category": "jazzhop",
+      "durationSec": 60.0,
+      "license": "CC0-1.0",
+      "source": "btahir/open-lofi"
+    },
+    {
+      "id": "golden-afternoon-groove",
+      "title": "Golden Afternoon Groove",
+      "filename": "golden-afternoon-groove.mp3",
+      "mood": "daytime",
+      "category": "soul-rnb",
+      "durationSec": 60.0,
+      "license": "CC0-1.0",
+      "source": "btahir/open-lofi"
+    },
+    {
+      "id": "summer-curbside-glow",
+      "title": "Summer Curbside Glow",
+      "filename": "summer-curbside-glow.mp3",
+      "mood": "daytime",
+      "category": "funk-soul",
+      "durationSec": 60.0,
+      "license": "CC0-1.0",
+      "source": "btahir/open-lofi"
+    },
+    {
+      "id": "soft-gold-sky",
+      "title": "Soft Gold Sky",
+      "filename": "soft-gold-sky.mp3",
+      "mood": "daytime",
+      "category": "chillhop",
+      "durationSec": 60.0,
+      "license": "CC0-1.0",
+      "source": "btahir/open-lofi"
+    },
+    {
+      "id": "linen-and-limoncello",
+      "title": "Linen and Limoncello",
+      "filename": "linen-and-limoncello.mp3",
+      "mood": "evening",
+      "category": "jazzhop",
+      "durationSec": 60.0,
+      "license": "CC0-1.0",
+      "source": "btahir/open-lofi"
+    },
+    {
+      "id": "barefoot-in-the-kitchen",
+      "title": "Barefoot in the Kitchen",
+      "filename": "barefoot-in-the-kitchen.mp3",
+      "mood": "evening",
+      "category": "soul-rnb",
+      "durationSec": 60.0,
+      "license": "CC0-1.0",
+      "source": "btahir/open-lofi"
+    },
+    {
+      "id": "honey-on-the-speakers",
+      "title": "Honey on the Speakers",
+      "filename": "honey-on-the-speakers.mp3",
+      "mood": "evening",
+      "category": "soul-rnb",
+      "durationSec": 60.0,
+      "license": "CC0-1.0",
+      "source": "btahir/open-lofi"
+    },
+    {
+      "id": "dust-on-the-morning-keys",
+      "title": "Dust on the Morning Keys",
+      "filename": "dust-on-the-morning-keys.mp3",
+      "mood": "evening",
+      "category": "chillhop",
+      "durationSec": 60.0,
+      "license": "CC0-1.0",
+      "source": "btahir/open-lofi"
+    },
+    {
+      "id": "slow-dance-in-the-living-room",
+      "title": "Slow Dance in the Living Room",
+      "filename": "slow-dance-in-the-living-room.mp3",
+      "mood": "evening",
+      "category": "soul-rnb",
+      "durationSec": 60.0,
+      "license": "CC0-1.0",
+      "source": "btahir/open-lofi"
+    },
+    {
+      "id": "warm-constellations",
+      "title": "Warm Constellations",
+      "filename": "warm-constellations.mp3",
+      "mood": "evening",
+      "category": "ambient-lofi",
+      "durationSec": 60.0,
+      "license": "CC0-1.0",
+      "source": "btahir/open-lofi"
+    }
+  ]
+}

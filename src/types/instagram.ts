@@ -650,7 +650,9 @@ export interface PropertyPostPlan {
   speedFactor?: number;
   zoomCropFactor?: number;
   mirrorVideo?: boolean;
-  audioRemixMode?: 'original' | 'unique_remix' | 'mute';
+  audioRemixMode?: 'library_music' | 'original' | 'unique_remix' | 'mute';
+  selectedMusicTrackId?: string;
+  selectedMusicTitle?: string;
   // Compliance & review state
   compliancePassed: boolean;
   complianceIssues: string[];

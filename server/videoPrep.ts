@@ -13,7 +13,14 @@ import {
   updateCloudVaultAssetFields,
   uploadFileToCloudVaultStorage,
 } from './cloudVault';
-import { FFMPEG_BIN, OVERLAY_FONT_FILE, probeMediaDetailed, sanitizeProcessingError } from './mediaAnalyzer';
+import {
+  FFMPEG_BIN,
+  OVERLAY_FONT_PRIMARY_FILE,
+  OVERLAY_FONT_SECONDARY_FILE,
+  probeMediaDetailed,
+  sanitizeProcessingError,
+} from './mediaAnalyzer';
+import { pickMusicTrack } from './musicLibrary';
 import { inspectSourceVideoForSafety, verifyPreparedVideoSafety } from './videoGuard';
 
 const execFileAsync = promisify(execFile);
@@ -213,27 +220,42 @@ export async function preparePropertyVideoAsset(input: {
       toneFilters.push(`drawbox=x=70:y=1385:w=940:h=345:color=black@0.88:t=fill:enable='lt(t,6.5)'`);
     }
 
-    if (input.plan.burnOverlay && fs.existsSync(OVERLAY_FONT_FILE)) {
+    if (input.plan.burnOverlay && fs.existsSync(OVERLAY_FONT_PRIMARY_FILE)) {
       const topLines = (input.plan.overlayTopLines || []).map((l) => l.trim()).filter(Boolean).slice(0, 4);
       const bottomLines = (input.plan.overlayBottomLines || []).map((l) => l.trim()).filter(Boolean).slice(0, 4);
-      const fontEsc = escapeDrawtextPath(OVERLAY_FONT_FILE);
+      const primaryFontEsc = escapeDrawtextPath(OVERLAY_FONT_PRIMARY_FILE);
+      const secondaryFontEsc = escapeDrawtextPath(
+        fs.existsSync(OVERLAY_FONT_SECONDARY_FILE) ? OVERLAY_FONT_SECONDARY_FILE : OVERLAY_FONT_PRIMARY_FILE
+      );
 
+      // Pure white, no background box — crisp dark outline + soft drop shadow (TikTok-native clean look)
+      let topY = 185;
       for (let i = 0; i < topLines.length; i += 1) {
+        const line = topLines[i];
         const lineFile = path.join(workDir, `overlay_top_${i}.txt`);
-        await fs.promises.writeFile(lineFile, topLines[i], { encoding: 'utf8', mode: 0o600 });
-        const yPos = 190 + i * 72;
+        await fs.promises.writeFile(lineFile, line, { encoding: 'utf8', mode: 0o600 });
+        const baseSize = i === 0 ? 52 : 44;
+        const fontSize = line.length > 34 ? baseSize - 10 : line.length > 26 ? baseSize - 5 : baseSize;
+        const fontEsc = i === 0 ? primaryFontEsc : secondaryFontEsc;
+        const borderW = i === 0 ? 4 : 3;
         toneFilters.push(
-          `drawtext=fontfile='${fontEsc}':textfile='${escapeDrawtextPath(lineFile)}':expansion=none:fontcolor=white@0.98:fontsize=46:box=1:boxcolor=black@0.72:boxborderw=14:x=(w-text_w)/2:y=${yPos}`
+          `drawtext=fontfile='${fontEsc}':textfile='${escapeDrawtextPath(lineFile)}':expansion=none:fontcolor=white@0.99:fontsize=${fontSize}:borderw=${borderW}:bordercolor=black@0.88:shadowx=2:shadowy=3:shadowcolor=black@0.55:x=(w-text_w)/2:y=${topY}`
         );
+        topY += fontSize + (i === 0 ? 18 : 14);
       }
 
+      let bottomY = 1420;
       for (let i = 0; i < bottomLines.length; i += 1) {
+        const line = bottomLines[i];
         const lineFile = path.join(workDir, `overlay_bot_${i}.txt`);
-        await fs.promises.writeFile(lineFile, bottomLines[i], { encoding: 'utf8', mode: 0o600 });
-        const yPos = 1410 + i * 58;
+        await fs.promises.writeFile(lineFile, line, { encoding: 'utf8', mode: 0o600 });
+        const baseSize = i === 0 ? 38 : 33;
+        const fontSize = line.length > 38 ? baseSize - 5 : line.length > 30 ? baseSize - 2 : baseSize;
+        const fontEsc = i === 0 ? primaryFontEsc : secondaryFontEsc;
         toneFilters.push(
-          `drawtext=fontfile='${fontEsc}':textfile='${escapeDrawtextPath(lineFile)}':expansion=none:fontcolor=white@0.96:fontsize=34:box=1:boxcolor=black@0.76:boxborderw=14:x=(w-text_w)/2:y=${yPos}`
+          `drawtext=fontfile='${fontEsc}':textfile='${escapeDrawtextPath(lineFile)}':expansion=none:fontcolor=white@0.98:fontsize=${fontSize}:borderw=3:bordercolor=black@0.86:shadowx=2:shadowy=2:shadowcolor=black@0.52:x=(w-text_w)/2:y=${bottomY}`
         );
+        bottomY += fontSize + (i === 0 ? 16 : 14);
       }
     }
 
@@ -243,15 +265,47 @@ export async function preparePropertyVideoAsset(input: {
       currentLabel = '[vout]';
     }
 
+    const requestedAudioMode =
+      input.plan.muteAudio || input.plan.audioRemixMode === 'mute'
+        ? 'mute'
+        : input.plan.audioRemixMode || 'library_music';
+
+    // Select curated CC0-1.0 instrumental track when using library_music (also replaces flagged speech reels cleanly!)
+    let selectedMusic = null as ReturnType<typeof pickMusicTrack>;
+    let effectiveAudioMode: 'library_music' | 'original' | 'unique_remix' | 'mute' = requestedAudioMode;
+
+    if (effectiveAudioMode === 'library_music') {
+      selectedMusic = pickMusicTrack({
+        intent: input.plan.intentMode,
+        seedHash,
+        preferredTrackId: input.plan.selectedMusicTrackId,
+      });
+      if (!selectedMusic) {
+        effectiveAudioMode = guard.forceMuteAudio || !probe.hasAudio ? 'mute' : 'unique_remix';
+      }
+    } else if (guard.forceMuteAudio && effectiveAudioMode !== 'mute') {
+      // Never leak realtor narration — upgrade flagged speech reels to clean CC0 music when available
+      selectedMusic = pickMusicTrack({
+        intent: input.plan.intentMode,
+        seedHash,
+      });
+      effectiveAudioMode = selectedMusic ? 'library_music' : 'mute';
+    }
+
     const args: string[] = ['-y', '-hide_banner', '-threads', '2'];
     if (startSec > 0) {
       args.push('-ss', startSec.toFixed(2));
     }
-    args.push('-i', rawPath);
     if (clipDuration !== null) {
       args.push('-t', clipDuration.toFixed(2));
     }
+    args.push('-i', rawPath);
+    if (effectiveAudioMode === 'library_music' && selectedMusic) {
+      args.push('-stream_loop', '-1', '-i', selectedMusic.filePath);
+    }
 
+    const rawSelectedDur = clipDuration !== null ? clipDuration : Math.max(1.5, duration - startSec);
+    const estOutputDur = Math.max(1.5, rawSelectedDur / speedFactor);
     const maxRateK = targetFps >= 60 ? 12000 : 10000;
     args.push(
       '-filter_complex',
@@ -287,12 +341,25 @@ export async function preparePropertyVideoAsset(input: {
       args.push('-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709');
     }
 
-    const effectiveAudioMode =
-      input.plan.muteAudio || input.plan.audioRemixMode === 'mute' || guard.forceMuteAudio
-        ? 'mute'
-        : input.plan.audioRemixMode || (refresh ? 'unique_remix' : 'original');
-
-    if (effectiveAudioMode === 'mute' || !probe.hasAudio) {
+    if (effectiveAudioMode === 'library_music' && selectedMusic) {
+      const fadeOutDur = Math.min(1.2, Math.max(0.4, estOutputDur * 0.12));
+      const fadeOutStart = Math.max(0.2, estOutputDur - fadeOutDur);
+      args.push(
+        '-map',
+        '1:a:0',
+        '-af',
+        `atrim=start=${selectedMusic.startOffsetSec.toFixed(2)}:duration=${estOutputDur.toFixed(2)},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.45,afade=t=out:st=${fadeOutStart.toFixed(2)}:d=${fadeOutDur.toFixed(2)},loudnorm=I=-14:TP=-1.5:LRA=10`,
+        '-c:a',
+        'aac',
+        '-b:a',
+        '192k',
+        '-ar',
+        '48000',
+        '-ac',
+        '2',
+        '-shortest'
+      );
+    } else if (effectiveAudioMode === 'mute' || !probe.hasAudio) {
       args.push('-an');
     } else if (effectiveAudioMode === 'unique_remix') {
       const pitchShift = 1.018 + ((seedHash % 7) * 0.002);
@@ -415,6 +482,8 @@ export async function preparePropertyVideoAsset(input: {
         ...input.plan,
         muteAudio: effectiveAudioMode === 'mute',
         audioRemixMode: effectiveAudioMode,
+        selectedMusicTrackId: selectedMusic?.id || undefined,
+        selectedMusicTitle: selectedMusic?.title || undefined,
         safetyReport: guard.safetyReport,
         reviewStatus: input.plan.reviewStatus === 'draft' ? 'approved' : input.plan.reviewStatus,
         updatedAt: now,

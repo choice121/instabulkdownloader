@@ -183,7 +183,7 @@ export function PostStudioModal({
           speedFactor: plan?.speedFactor ?? 1.04,
           zoomCropFactor: plan?.zoomCropFactor ?? 1.05,
           mirrorVideo: plan?.mirrorVideo ?? false,
-          audioRemixMode: plan?.audioRemixMode || (plan?.muteAudio ? 'mute' : 'unique_remix'),
+          audioRemixMode: plan?.audioRemixMode || (plan?.muteAudio ? 'mute' : 'library_music'),
         }),
       });
       const data = (await res.json()) as {
@@ -501,9 +501,9 @@ export function PostStudioModal({
                   <label className="block space-y-1">
                     <span className="text-[10px] font-medium text-[var(--text-muted)]">Audio Originality</span>
                     <select
-                      value={plan.audioRemixMode || (plan.muteAudio ? 'mute' : 'unique_remix')}
+                      value={plan.audioRemixMode || (plan.muteAudio ? 'mute' : 'library_music')}
                       onChange={(e) => {
-                        const mode = e.target.value as 'original' | 'unique_remix' | 'mute';
+                        const mode = e.target.value as 'library_music' | 'original' | 'unique_remix' | 'mute';
                         setPlan({
                           ...plan,
                           audioRemixMode: mode,
@@ -512,6 +512,7 @@ export function PostStudioModal({
                       }}
                       className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1.5 text-[11px] text-[var(--text-primary)]"
                     >
+                      <option value="library_music">Curated Royalty-Free Music (Recommended)</option>
                       <option value="unique_remix">Unique Audio Remix (+1.8% pitch/tempo)</option>
                       <option value="mute">Mute Audio (Add Trending Sound)</option>
                       <option value="original">Original Audio (Tempo-synced)</option>

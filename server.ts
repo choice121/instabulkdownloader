@@ -698,9 +698,11 @@ async function startServer() {
         okcWeighted: Boolean(body.okcWeighted),
         mirrorVideo: Boolean(body.mirrorVideo),
         audioRemixMode:
-          body.audioRemixMode === 'mute' || body.audioRemixMode === 'original'
+          body.audioRemixMode === 'mute' ||
+          body.audioRemixMode === 'original' ||
+          body.audioRemixMode === 'unique_remix'
             ? body.audioRemixMode
-            : 'unique_remix',
+            : 'library_music',
         postType: body.postType,
         style: body.style,
       });

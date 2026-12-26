@@ -89,7 +89,7 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
   const [autoChannel, setAutoChannel] = useState<'buffer' | 'tiktok_inbox'>('buffer');
   const [autoOrder, setAutoOrder] = useState<'oldest_source' | 'newest_source'>('oldest_source');
   const [autoIntentMode, setAutoIntentMode] = useState<PropertyIntentMode>('auto_3_plus_2');
-  const [autoAudioMode, setAutoAudioMode] = useState<'unique_remix' | 'mute' | 'original'>('unique_remix');
+  const [autoAudioMode, setAutoAudioMode] = useState<'library_music' | 'unique_remix' | 'mute' | 'original'>('library_music');
   const [autoMirror, setAutoMirror] = useState<boolean>(false);
   const [autoOkcWeighted, setAutoOkcWeighted] = useState<boolean>(false);
   const [startingAutopilot, setStartingAutopilot] = useState(false);
@@ -615,10 +615,11 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
             <span className="text-[10px] font-medium text-[var(--text-muted)]">Audio Originality Mode</span>
             <select
               value={autoAudioMode}
-              onChange={(e) => setAutoAudioMode(e.target.value as 'unique_remix' | 'mute' | 'original')}
+              onChange={(e) => setAutoAudioMode(e.target.value as 'library_music' | 'unique_remix' | 'mute' | 'original')}
               className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
             >
-              <option value="unique_remix">Unique Audio Remix (Recommended)</option>
+              <option value="library_music">Curated Royalty-Free Music (Recommended)</option>
+              <option value="unique_remix">Unique Audio Remix (Source Audio)</option>
               <option value="mute">Mute Audio (Add Trending Sound)</option>
               <option value="original">Keep Original Audio (Tempo-synced)</option>
             </select>

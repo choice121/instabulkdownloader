@@ -50,7 +50,7 @@ export interface StartAutopilotInput {
   targetIds?: string[];
   okcWeighted?: boolean;
   mirrorVideo?: boolean;
-  audioRemixMode?: 'original' | 'unique_remix' | 'mute';
+  audioRemixMode?: 'library_music' | 'original' | 'unique_remix' | 'mute';
   postType?: PropertyPostType;
   style?: PropertyPostStyle;
 }
@@ -72,10 +72,12 @@ export async function startCloudAutopilotJob(input: StartAutopilotInput): Promis
       : 'auto_3_plus_2';
   const timeZone = input.timeZone || DEFAULT_SCHEDULE_TIMEZONE;
   const batchSize = Math.max(1, Math.min(30, Math.round(Number(input.batchSize) || 15)));
-  const audioRemixMode: 'original' | 'unique_remix' | 'mute' =
-    input.audioRemixMode === 'mute' || input.audioRemixMode === 'original'
+  const audioRemixMode: 'library_music' | 'original' | 'unique_remix' | 'mute' =
+    input.audioRemixMode === 'mute' ||
+    input.audioRemixMode === 'original' ||
+    input.audioRemixMode === 'unique_remix'
       ? input.audioRemixMode
-      : 'unique_remix';
+      : 'library_music';
   const mirrorVideo = Boolean(input.mirrorVideo);
   const okcWeighted = Boolean(input.okcWeighted);
   const postType: PropertyPostType =

@@ -25,10 +25,13 @@ Read **[`docs/AI_OPERATIONS_PLAYBOOK.md`](./docs/AI_OPERATIONS_PLAYBOOK.md)** BE
 1. **Always use system FFmpeg (`/usr/bin/ffmpeg`) when available** — `ffmpeg-static` 7.0.2 in this project does **NOT** include `drawtext`! `server/mediaAnalyzer.ts` resolves `/usr/bin/ffmpeg` first automatically; never override `FFMPEG_PATH` with `ffmpeg-static`.
 2. **Always run `preparePropertyVideoAsset()` (`server/videoPrep.ts`) on raw source video (`useRaw: true`)**, never double-encode an already-prepared MP4.
 3. **Never bypass `server/videoGuard.ts`** (`inspectSourceVideoForSafety` + `verifyPreparedVideoSafety`):
-   - **Newest clips:** auto-trims trailing black-canvas realtor business cards/freezes, skips or masks opening burned-in CA location/phone text (`drawbox`), mutes detected realtor speech narration, quarantines `< 11.5s` clean footage or persistent mid-video branding.
-   - **Oldest clips:** leaves clean footage unmasked (no unnecessary black box when there is no burned text or outro), applies gentle `hqdn3d=1.2:0.9:3.0:2.2` + `cas=strength=0.30` restoration when `< 900p` or low bitrate (`bpp < 0.06`).
-4. **Always preserve highest safe TikTok quality:**
-   - `1080×1920`, Lanczos scaling (`flags=lanczos`), `libx264`, `-preset fast`, `-threads 2`, `-crf 18`, `-profile:v high`, `-level:v 4.1` (`4.2` for 60fps), `-maxrate 10000k` (`12000k` for 60fps), `-pix_fmt yuv420p`, 2-second GOP, BT.709 tags on SDR sources, `-movflags +faststart`, `48 kHz` stereo AAC at `192k` (`loudnorm=I=-14:TP=-1.5:LRA=11`), `-map_metadata -1`.
+   - **Newest clips:** auto-trims trailing black-canvas realtor business cards/freezes, masks opening burned-in CA location/phone text (`drawbox` first `6.5s` ONLY when detected), strips/replaces flagged realtor speech narration with clean CC0 music, quarantines `< 11.5s` clean footage or persistent mid-video branding.
+   - **Oldest clips:** leaves clean footage unmasked (no black boxes at all), applies gentle `hqdn3d=1.2:0.9:3.0:2.2` + `cas=strength=0.30` restoration when `< 900p` or low bitrate (`bpp < 0.06`).
+4. **Always use clean TikTok-native overlays & curated CC0-1.0 music (`server/musicLibrary.ts`):**
+   - **Text style:** pure white (`white@0.99`), **NO background box** (except `guard.coverOpeningLowerThird` first `6.5s` safety cover), crisp dark outline (`borderw=3–4`) + soft drop shadow using bundled `assets/fonts/Poppins-ExtraBold.ttf` (headline) and `Poppins-Bold.ttf` (supporting lines).
+   - **Audio default:** `library_music` replaces original reel audio with 12 bundled CC0-1.0 instrumental tracks (`assets/music/`, `daytime` for `discovery`, `evening` for `second_chance`), smooth fade-in/fade-out, `-14 LUFS`, `48 kHz` stereo `AAC 192k`. Use `mute` only when intentionally sending Drafts for manual trending sounds.
+5. **Always preserve highest safe TikTok quality:**
+   - `1080×1920`, Lanczos scaling (`flags=lanczos`), `libx264`, `-preset fast`, `-threads 2`, `-crf 18`, `-profile:v high`, `-level:v 4.1` (`4.2` for 60fps), `-maxrate 10000k` (`12000k` for 60fps), `-pix_fmt yuv420p`, 2-second GOP, BT.709 tags on SDR sources, `-movflags +faststart`, `48 kHz` stereo AAC at `192k` (`loudnorm=I=-14:TP=-1.5:LRA=10`), `-map_metadata -1`.
    - Keep the Supabase `45 MB` compact fallback intact (caps video up to `8000k` while preserving `192k` audio).
 
 ## 4. Schedule, Pricing & Hashtag Guardrails

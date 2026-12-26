@@ -70,11 +70,47 @@ CREATE TABLE IF NOT EXISTS mba.credentials (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS mba.cloud_assets (
+  id text PRIMARY KEY,
+  platform text NOT NULL,
+  item_id text NOT NULL,
+  shortcode text NOT NULL,
+  owner text NOT NULL,
+  title text NOT NULL DEFAULT '',
+  caption text NOT NULL DEFAULT '',
+  source_url text NOT NULL DEFAULT '',
+  thumbnail_url text NOT NULL DEFAULT '',
+  storage_provider text NOT NULL DEFAULT 'supabase',
+  storage_bucket text NOT NULL,
+  object_key text NOT NULL,
+  mime_type text NOT NULL DEFAULT 'video/mp4',
+  file_size_bytes bigint NOT NULL DEFAULT 0,
+  sha256_hash text,
+  status text NOT NULL DEFAULT 'ready',
+  original_posted_at bigint,
+  archived_at bigint NOT NULL,
+  shared_at bigint,
+  posted_at bigint,
+  file_deleted_at bigint,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS mba_cloud_assets_status_idx
+  ON mba.cloud_assets (status, archived_at DESC);
+
+CREATE INDEX IF NOT EXISTS mba_cloud_assets_sha256_idx
+  ON mba.cloud_assets (sha256_hash)
+  WHERE sha256_hash IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS mba_cloud_assets_owner_idx
+  ON mba.cloud_assets (owner, archived_at DESC);
+
 ALTER TABLE mba.fetched_profiles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mba.bookmarks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mba.downloaded ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mba.studio_state ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mba.credentials ENABLE ROW LEVEL SECURITY;
+ALTER TABLE mba.cloud_assets ENABLE ROW LEVEL SECURITY;
 
 GRANT USAGE ON SCHEMA mba TO service_role;
 GRANT ALL ON ALL TABLES IN SCHEMA mba TO service_role;

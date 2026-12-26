@@ -8,6 +8,7 @@ import { pipeline } from 'node:stream/promises';
 import { ZipArchive } from 'archiver';
 import { createServer as createViteServer } from 'vite';
 import { apifyPool } from './server/apifyPool';
+import { renderPrivacyPolicyHtml, renderTermsOfServiceHtml } from './server/legalPages';
 import {
   abortInspectJob,
   fetchMediaByTab,
@@ -87,7 +88,21 @@ import {
   upsertFetchedProfileSnapshot,
   type CloudWorkspaceMeta,
 } from './server/supabaseSync';
+import {
+  cleanupPostedCloudVaultFiles,
+  connectCloudflareR2,
+  deleteCloudVaultAssetFile,
+  fetchCloudVaultObjectStream,
+  getCloudVaultAssetById,
+  getCloudVaultJob,
+  getCloudVaultStatus,
+  listCloudVaultAssets,
+  listCloudVaultJobs,
+  startCloudVaultSaveJob,
+  updateCloudVaultAssetStatus,
+} from './server/cloudVault';
 import type {
+  CloudAssetStatus,
   DownloadOptions,
   InspectTab,
   InstagramMediaItem,
@@ -278,6 +293,180 @@ async function startServer() {
       return res.json({ ok: true, configured: true });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save studio state.' });
+    }
+  });
+
+  // Cloud Video Vault endpoints (Cloudflare R2 primary + isolated private Supabase Storage fallback)
+  app.get('/api/v1/vault/status', async (_req, res) => {
+    try {
+      const status = await getCloudVaultStatus(false);
+      return res.json(status);
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to check Cloud Vault status.' });
+    }
+  });
+
+  app.post('/api/v1/vault/connect-cloudflare', async (req, res) => {
+    try {
+      const { apiToken, accountId, bucket } = (req.body || {}) as {
+        apiToken?: string;
+        accountId?: string;
+        bucket?: string;
+      };
+      if (!apiToken || !apiToken.trim()) {
+        return res.status(400).json({ error: 'Provide a valid Cloudflare API token.' });
+      }
+      const status = await connectCloudflareR2({
+        apiToken: apiToken.trim(),
+        accountId: accountId?.trim(),
+        bucket: bucket?.trim(),
+      });
+      return res.json({ ok: true, vault: status });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to connect Cloudflare R2.' });
+    }
+  });
+
+  app.get('/api/v1/vault/assets', async (req, res) => {
+    try {
+      const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+      const platform = typeof req.query.platform === 'string' ? req.query.platform : undefined;
+      const owner = typeof req.query.owner === 'string' ? req.query.owner : undefined;
+      const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+      const includeDeletedFiles = req.query.includeDeletedFiles !== '0';
+      const assets = await listCloudVaultAssets({ status, platform, owner, search, includeDeletedFiles });
+      return res.json({ assets });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to list Cloud Vault assets.' });
+    }
+  });
+
+  app.post('/api/v1/vault/save', async (req, res) => {
+    try {
+      const { items = [], skipDuplicates = true, ytQuality, ytFormat, mastering } = (req.body || {}) as {
+        items?: InstagramMediaItem[];
+        skipDuplicates?: boolean;
+        ytQuality?: YouTubeQuality;
+        ytFormat?: YouTubeFormat;
+        mastering?: Partial<MasteringOptions>;
+      };
+      if (!Array.isArray(items) || items.length === 0) {
+        return res.status(400).json({ error: 'Select at least one media item to save to Cloud Vault.' });
+      }
+      const job = await startCloudVaultSaveJob(items, {
+        skipDuplicates: Boolean(skipDuplicates),
+        ytQuality,
+        ytFormat,
+        mastering,
+      });
+      return res.status(202).json(job);
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to start Cloud Vault save.' });
+    }
+  });
+
+  app.get('/api/v1/vault/jobs', (_req, res) => {
+    return res.json({ jobs: listCloudVaultJobs() });
+  });
+
+  app.get('/api/v1/vault/jobs/:jobId', (req, res) => {
+    const job = getCloudVaultJob(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: 'Cloud Vault job not found.' });
+    }
+    return res.json(job);
+  });
+
+  app.get('/api/v1/vault/assets/:id/stream', async (req, res) => {
+    try {
+      const id = decodeURIComponent(req.params.id);
+      const asset = await getCloudVaultAssetById(id);
+      if (!asset) {
+        return res.status(404).json({ error: 'Cloud Vault asset not found.' });
+      }
+      if (!asset.fileAvailable) {
+        return res.status(410).json({ error: 'Video file was removed to save cloud space (duplicate protection remains active).' });
+      }
+      const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+      const upstream = await fetchCloudVaultObjectStream(asset, rangeHeader);
+      if (!upstream.ok && upstream.status !== 206) {
+        return res.status(upstream.status || 502).json({ error: `Cloud storage returned HTTP ${upstream.status}` });
+      }
+
+      const ext = path.extname(asset.objectKey).replace(/^\./, '') || 'mp4';
+      const safeName = `${asset.owner}_${asset.shortcode}.${ext}`
+        .replace(/[^a-zA-Z0-9._-]+/g, '_')
+        .slice(0, 96);
+
+      res.status(upstream.status);
+      res.setHeader('Content-Type', asset.mimeType || upstream.headers.get('content-type') || 'video/mp4');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      if (req.query.download === '1') {
+        res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+      } else {
+        res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
+      }
+      const len = upstream.headers.get('content-length');
+      if (len) res.setHeader('Content-Length', len);
+      const cr = upstream.headers.get('content-range');
+      if (cr) res.setHeader('Content-Range', cr);
+
+      if (!upstream.body) {
+        return res.end();
+      }
+      const nodeStream = Readable.fromWeb(upstream.body as never);
+      nodeStream.on('error', () => {
+        if (!res.writableEnded) res.end();
+      });
+      return nodeStream.pipe(res);
+    } catch (err) {
+      if (res.headersSent) return;
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to stream Cloud Vault asset.' });
+    }
+  });
+
+  app.patch('/api/v1/vault/assets/:id/status', async (req, res) => {
+    try {
+      const id = decodeURIComponent(req.params.id);
+      const { status, deleteFile = false } = (req.body || {}) as {
+        status?: CloudAssetStatus;
+        deleteFile?: boolean;
+      };
+      if (!status || !['ready', 'shared', 'posted'].includes(status)) {
+        return res.status(400).json({ error: 'Invalid status. Use ready, shared, or posted.' });
+      }
+      const updated = await updateCloudVaultAssetStatus(id, status, { deleteFile: Boolean(deleteFile) });
+      if (!updated) {
+        return res.status(404).json({ error: 'Cloud Vault asset not found.' });
+      }
+      return res.json({ ok: true, asset: updated });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update asset status.' });
+    }
+  });
+
+  app.delete('/api/v1/vault/assets/:id/file', async (req, res) => {
+    try {
+      const id = decodeURIComponent(req.params.id);
+      const updated = await deleteCloudVaultAssetFile(id);
+      if (!updated) {
+        return res.status(404).json({ error: 'Cloud Vault asset not found.' });
+      }
+      return res.json({ ok: true, asset: updated });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to remove cloud file.' });
+    }
+  });
+
+  app.post('/api/v1/vault/cleanup', async (req, res) => {
+    try {
+      const { olderThanDays = 7 } = (req.body || {}) as { olderThanDays?: number };
+      const result = await cleanupPostedCloudVaultFiles(Number(olderThanDays));
+      return res.json({ ok: true, ...result });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to run cloud cleanup.' });
     }
   });
 
@@ -1927,6 +2116,19 @@ async function startServer() {
       lastModified: stat.mtime.toUTCString(),
       extraHeaders,
     });
+  });
+
+  // Public legal pages (server-rendered for OAuth providers like TikTok)
+  app.get('/terms', (_req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.send(renderTermsOfServiceHtml());
+  });
+
+  app.get('/privacy', (_req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.send(renderPrivacyPolicyHtml());
   });
 
   // Vite dev middleware vs production static dist

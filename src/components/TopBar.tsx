@@ -22,6 +22,7 @@ export function TopBar({
 }: TopBarProps) {
   const navItems: Array<{ id: StudioView; label: string }> = [
     { id: 'studio', label: 'Studio' },
+    { id: 'vault', label: 'Cloud Vault' },
     { id: 'queue', label: activeJobCount > 0 ? `Queue (${activeJobCount})` : 'Queue' },
     { id: 'history', label: 'History' },
     { id: 'settings', label: 'Settings' },

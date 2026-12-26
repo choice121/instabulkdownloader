@@ -1,6 +1,7 @@
 import { Bookmark, Check, Download, ExternalLink, Loader2, RefreshCw, ShieldCheck } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BatchDock } from './components/BatchDock';
+import { CloudVaultView } from './components/CloudVaultView';
 import { CommandBar } from './components/CommandBar';
 import { ExportDrawer } from './components/ExportDrawer';
 import { FilterToolbar } from './components/FilterToolbar';
@@ -1885,9 +1886,60 @@ export default function App() {
     }
   }, [downloadJobs, watchDownloadJob]);
 
-  // Unified Export Dispatcher (Direct Folder vs Streaming ZIP vs Metadata)
+  const handleSaveToCloud = useCallback(
+    async (
+      rawItems: InstagramMediaItem[],
+      skipDuplicates = true,
+      overrides?: Partial<Pick<DownloadOptions, 'ytQuality' | 'ytFormat' | 'mastering'>>
+    ) => {
+      if (rawItems.length === 0) {
+        addToast('Select at least one video to save to Cloud Vault.', 'info');
+        return;
+      }
+      setExportDrawerOpen(false);
+      setIsStartingExport(true);
+      try {
+        const res = await fetch('/api/v1/vault/save', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            items: rawItems,
+            skipDuplicates,
+            ytQuality: overrides?.ytQuality ?? settings.ytQuality,
+            ytFormat: overrides?.ytFormat ?? settings.ytFormat,
+            mastering: overrides?.mastering ?? settings.mastering,
+          }),
+        });
+        const data = (await res.json()) as { jobId?: string; totalItems?: number; error?: string };
+        if (!res.ok) {
+          throw new Error(data.error || 'Failed to start Cloud Vault upload');
+        }
+        setActiveView('vault');
+        addToast(
+          `Saving ${data.totalItems ?? rawItems.length} item${(data.totalItems ?? rawItems.length) === 1 ? '' : 's'} to Cloud Vault…`,
+          'success'
+        );
+      } catch (err) {
+        addToast(err instanceof Error ? err.message : 'Failed to save to Cloud Vault', 'error');
+      } finally {
+        setIsStartingExport(false);
+      }
+    },
+    [addToast, settings.mastering, settings.ytFormat, settings.ytQuality]
+  );
+
+  // Unified Export Dispatcher (Direct Folder vs Streaming ZIP vs Cloud Vault vs Metadata)
   const startExport = useCallback(
     async (rawItems: InstagramMediaItem[], options: DownloadOptions, skipDuplicates: boolean) => {
+      if (options.destination === 'cloud') {
+        await handleSaveToCloud(rawItems, skipDuplicates, {
+          ytQuality: options.ytQuality,
+          ytFormat: options.ytFormat,
+          mastering: options.mastering,
+        });
+        return;
+      }
+
       const targetItems = skipDuplicates
         ? rawItems.filter((it) => !downloadedMap.has(getDownloadedKey(it)))
         : rawItems;
@@ -2040,7 +2092,7 @@ export default function App() {
         setIsStartingExport(false);
       }
     },
-    [addToast, applyResolvedStreamUrl, dirHandle, downloadedMap, runChunkedSave, watchDownloadJob]
+    [addToast, applyResolvedStreamUrl, dirHandle, downloadedMap, handleSaveToCloud, runChunkedSave, watchDownloadJob]
   );
 
   const handleQuickExportFromDock = useCallback(() => {
@@ -2687,6 +2739,8 @@ export default function App() {
             </div>
           )}
 
+          {activeView === 'vault' && <CloudVaultView onToast={addToast} />}
+
           {activeView === 'queue' && (
             <QueueView
               downloadJobs={downloadJobs}
@@ -2976,6 +3030,7 @@ export default function App() {
           destination={settings.defaultDestination}
           busy={isStartingExport}
           onQuickExport={handleQuickExportFromDock}
+          onSaveToCloud={() => void handleSaveToCloud(selectedItems, settings.skipDuplicates)}
           onOpenDrawer={() => setExportDrawerOpen(true)}
           onSkipArchived={() => {
             const keep = selectedItems

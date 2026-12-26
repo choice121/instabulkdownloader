@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Cloud,
   Download,
   FileSpreadsheet,
   FolderOpen,
@@ -282,7 +283,22 @@ export function ExportDrawer({
                 )}
               </div>
 
-              <div className="grid grid-cols-2 gap-2 pt-0.5">
+              <div className="grid grid-cols-1 gap-2 pt-0.5 sm:grid-cols-3">
+                <button
+                  type="button"
+                  onClick={() => setDestination('cloud')}
+                  className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition ${
+                    destination === 'cloud'
+                      ? 'border-[var(--accent)] accent-soft-bg'
+                      : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)]'
+                  }`}
+                >
+                  <Cloud className="h-3.5 w-3.5 shrink-0 accent-text" />
+                  <div>
+                    <p className="font-semibold text-[var(--text-primary)]">Cloud Vault</p>
+                    <p className="text-[10px] text-[var(--text-muted)]">Zero phone storage</p>
+                  </div>
+                </button>
                 <button
                   type="button"
                   onClick={() => setDestination('folder')}
@@ -334,26 +350,30 @@ export function ExportDrawer({
             </div>
 
             <p className="text-[11px] text-[var(--text-muted)]">
-              {destination === 'folder'
-                ? folderName
-                  ? `Linked subfolder: ${folderName}/${zipName || 'archive'} · Media files only · Skip duplicates`
-                  : 'Saves individual files directly as each finishes · Zero ZIP packaging wait'
-                : destination === 'metadata'
-                  ? 'Metadata CSV + JSON export only'
-                  : 'Builds a verified .zip archive (with ≤20 MB phone-safe parts & early clip saves as files finish)'}
+              {destination === 'cloud'
+                ? 'Uploads videos directly to your Cloud Video Vault with SHA-256 duplicate protection so you can share 1 video at a time to TikTok without filling phone storage.'
+                : destination === 'folder'
+                  ? folderName
+                    ? `Linked subfolder: ${folderName}/${zipName || 'archive'} · Media files only · Skip duplicates`
+                    : 'Saves individual files directly as each finishes · Zero ZIP packaging wait'
+                  : destination === 'metadata'
+                    ? 'Metadata CSV + JSON export only'
+                    : 'Builds a verified .zip archive (with ≤20 MB phone-safe parts & early clip saves as files finish)'}
             </p>
 
-            <label className="block space-y-1 pt-1">
-              <span className="text-[11px] font-medium text-[var(--text-secondary)]">
-                {destination === 'folder' ? 'Subfolder Name' : 'Archive Filename'}
-              </span>
-              <input
-                type="text"
-                value={zipName}
-                onChange={(e) => setZipName(e.target.value)}
-                className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-              />
-            </label>
+            {destination !== 'cloud' && (
+              <label className="block space-y-1 pt-1">
+                <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                  {destination === 'folder' ? 'Subfolder Name' : 'Archive Filename'}
+                </span>
+                <input
+                  type="text"
+                  value={zipName}
+                  onChange={(e) => setZipName(e.target.value)}
+                  className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                />
+              </label>
+            )}
           </div>
 
           {/* Optional Collapsed Output Overrides */}
@@ -371,7 +391,21 @@ export function ExportDrawer({
               <div className="mt-3 space-y-4">
                 <div className="space-y-2">
                   <label className="font-semibold text-[var(--text-primary)]">Destination</label>
-                  <div className="grid grid-cols-3 gap-2">
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    <button
+                      type="button"
+                      onClick={() => setDestination('cloud')}
+                      className={`flex flex-col items-start gap-1 rounded-xl border p-3 text-left transition ${
+                        destination === 'cloud'
+                          ? 'border-[var(--accent)] accent-soft-bg'
+                          : 'border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)]'
+                      }`}
+                    >
+                      <Cloud className="h-4 w-4 accent-text" />
+                      <span className="font-semibold text-[var(--text-primary)]">Cloud Vault</span>
+                      <span className="text-[10px] text-[var(--text-muted)]">Save in cloud</span>
+                    </button>
+
                     <button
                       type="button"
                       onClick={() => setDestination('folder')}
@@ -622,19 +656,25 @@ export function ExportDrawer({
 
           <button
             type="button"
-            disabled={effectiveCount === 0}
+            disabled={destination === 'cloud' ? selectedItems.length === 0 : effectiveCount === 0}
             onClick={() => onStartExport(buildOptions(), skipDuplicates)}
             className="accent-btn inline-flex items-center gap-2 rounded-lg px-5 py-2 text-xs font-semibold disabled:opacity-50"
           >
-            <Download className="h-3.5 w-3.5" />
+            {destination === 'cloud' ? (
+              <Cloud className="h-3.5 w-3.5" />
+            ) : (
+              <Download className="h-3.5 w-3.5" />
+            )}
             <span>
-              {destination === 'folder'
-                ? `Auto-Save (${effectiveCount})`
-                : destination === 'metadata'
-                  ? `Export ${effectiveCount} Rows`
-                  : isProcessingActive
-                    ? `Process & ZIP (${effectiveCount})`
-                    : `Original ZIP (${effectiveCount})`}
+              {destination === 'cloud'
+                ? `Save to Cloud (${selectedItems.length})`
+                : destination === 'folder'
+                  ? `Auto-Save (${effectiveCount})`
+                  : destination === 'metadata'
+                    ? `Export ${effectiveCount} Rows`
+                    : isProcessingActive
+                      ? `Process & ZIP (${effectiveCount})`
+                      : `Original ZIP (${effectiveCount})`}
             </span>
           </button>
         </div>

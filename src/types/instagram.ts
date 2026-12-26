@@ -87,7 +87,7 @@ export interface FetchResult {
   totalFetched: number;
 }
 
-export type ExportDestination = 'zip' | 'folder' | 'metadata';
+export type ExportDestination = 'zip' | 'folder' | 'cloud' | 'metadata';
 
 export type MasteringProfile =
   | 'passthrough'
@@ -389,7 +389,7 @@ export interface InspectJobStatus {
   createdAt: number;
 }
 
-export type StudioView = 'studio' | 'queue' | 'history' | 'settings';
+export type StudioView = 'studio' | 'vault' | 'queue' | 'history' | 'settings';
 export type DisplayMode = 'grid' | 'table';
 export type SortField = 'newest' | 'oldest' | 'views' | 'likes' | 'comments';
 export type DateRangePreset = 'all' | '7d' | '30d' | '90d' | 'custom';
@@ -530,4 +530,78 @@ export interface SystemStatusResponse {
     exhaustedTokens: number;
     tokens: PoolTokenSummary[];
   };
+}
+
+export type CloudVaultProvider = 'r2' | 'supabase' | 'none';
+export type CloudAssetStatus = 'ready' | 'shared' | 'posted';
+
+export interface CloudVaultAsset {
+  id: string;
+  platform: PlatformType;
+  itemId: string;
+  shortcode: string;
+  owner: string;
+  title: string;
+  caption: string;
+  sourceUrl: string;
+  thumbnailUrl: string;
+  storageProvider: 'r2' | 'supabase';
+  storageBucket: string;
+  objectKey: string;
+  mimeType: string;
+  fileSizeBytes: number;
+  sha256Hash: string | null;
+  status: CloudAssetStatus;
+  originalPostedAt: number | null;
+  archivedAt: number;
+  sharedAt: number | null;
+  postedAt: number | null;
+  fileDeletedAt: number | null;
+  fileAvailable: boolean;
+  streamUrl: string;
+  downloadUrl: string;
+}
+
+export interface CloudVaultStatus {
+  activeProvider: CloudVaultProvider;
+  bucket: string;
+  r2: {
+    configured: boolean;
+    enabled: boolean;
+    needsActivation: boolean;
+    accountIdMasked: string | null;
+    bucket: string;
+    error: string | null;
+  };
+  supabase: {
+    configured: boolean;
+    bucket: string;
+    ready: boolean;
+    error: string | null;
+  };
+  counts: {
+    total: number;
+    ready: number;
+    shared: number;
+    posted: number;
+    withFile: number;
+    totalBytes: number;
+  };
+}
+
+export interface CloudVaultJobStatus {
+  jobId: string;
+  status: 'queued' | 'processing' | 'done' | 'error';
+  totalItems: number;
+  processedItems: number;
+  savedCount: number;
+  skippedDuplicates: number;
+  failedCount: number;
+  totalBytesSaved: number;
+  provider: CloudVaultProvider;
+  currentLabel: string;
+  failures: Array<{ itemId: string; label: string; reason: string }>;
+  savedAssetIds: string[];
+  createdAt: number;
+  updatedAt: number;
 }

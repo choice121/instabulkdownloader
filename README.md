@@ -9,6 +9,7 @@ Full-stack **Instagram, YouTube & TikTok** bulk downloader and adaptive post-dow
   - **Pro Remaster (`remaster`):** Adaptive exposure/noise/loudness analysis, lossless H.264 video stream-copy when source is already clean, two-pass EBU R128 (`-14 LUFS`, `-1.5 dBTP`) loudness normalization with peak limiting, Contrast Adaptive Sharpening (`cas`), and exact fractional FPS preservation.
   - **Creative Edit (`creative`):** Genuine scene boundary detection (preserving original chronology by default), optional `xfade`/`acrossfade` transitions, color looks (`vivid`, `warm`, `cool`, `noir`), SRT subtitle burning, and injection-safe `textfile=` brand watermarks/CTAs.
   - **Social Ready (`social`):** `9:16`, `16:9`, `1:1`, and `4:5` ambient blur-pad or center-crop reframing, **H.264 / H.265 (`hvc1`) / VP9** encoding, BT.709 color tags, and automated QA validation (`SSIM`, `PSNR`, black/freeze detection, A/V sync drift, loudness & clipping checks).
+- **Cloud Video Vault (Zero Phone Storage):** Server-side upload to **Cloudflare R2** (primary) or private **Supabase Storage** (`mba-cloud-vault` fallback) with permanent ID + SHA-256 deduplication, Range-capable video streaming, status workflow (`ready` / `shared` / `posted`), 7-day posted-file cleanup, and two-step mobile **Prepare & Share to TikTok** handoff.
 
 ---
 
@@ -47,6 +48,7 @@ When this repository is imported into a new Google AI Studio project or Node.js 
 
 ## Documentation
 
+- **[`docs/CLOUD_VAULT.md`](./docs/CLOUD_VAULT.md)** — Zero-phone-storage Cloud Video Vault setup (Cloudflare R2 + private Supabase Storage fallback), SHA-256 deduplication, mobile Share Sheet flow, API reference, and security model.
 - **[`docs/DOWNLOAD_SYSTEM.md`](./docs/DOWNLOAD_SYSTEM.md)** — Full end-to-end download pipeline engineering guide (extraction, mute-by-default policy, hardlink caching, ZIP integrity, mobile saving, automated setup, and tests).
 - **[`docs/SUPABASE_SYNC.md`](./docs/SUPABASE_SYNC.md)** — Isolated `mba` PostgreSQL schema, RLS guarantees, and cross-device cloud sync setup.
 
@@ -85,4 +87,10 @@ When this repository is imported into a new Google AI Studio project or Node.js 
 | `/api/v1/tiktok/resolve` | `POST` | Resolves a watermark-free TikTok MP4 stream |
 | `/api/v1/youtube/resolve` | `POST` | Resolves a YouTube video/Short MP4/WebM/MP3/M4A stream |
 | `/api/v1/instagram/download` | `POST` | Starts background ZIP / JSON / CSV archive job |
+| `/api/v1/vault/status` | `GET` | Cloud Video Vault provider status, R2 activation flag & storage stats |
+| `/api/v1/vault/save` | `POST` | Uploads selected items to Cloud Vault with ID + SHA-256 deduplication |
+| `/api/v1/vault/assets` | `GET` | Lists Cloud Vault items filtered by status, platform, owner, or search |
+| `/api/v1/vault/assets/:id/stream` | `GET` | Streams a stored video with HTTP `Range` (`206`) & `nosniff` headers |
+| `/api/v1/vault/assets/:id/status` | `PATCH` | Updates status (`ready`/`shared`/`posted`) and optionally frees cloud space |
+| `/api/v1/vault/cleanup` | `POST` | Deletes cloud files for `posted` items older than N days (keeps dedup history) |
 | `/api/v1/image_proxy` | `GET` | Allowlisted CDN media proxy |

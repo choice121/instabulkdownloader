@@ -1,4 +1,4 @@
-import { Bookmark, Clock, Cpu, Database, Download, FolderOpen, HardDrive, Pin, Puzzle, Trash2 } from 'lucide-react';
+import { Bookmark, Clock, Cloud, Cpu, Database, Download, FolderOpen, HardDrive, Pin, Puzzle, Trash2 } from 'lucide-react';
 import { formatRelativeTime, proxyMediaUrl } from '../lib/format';
 import type {
   ExportDestination,
@@ -194,6 +194,18 @@ export function StudioSidebar({
 
         {/* Bottom Workspace Registry & Engine Summary */}
         <div className="space-y-1.5 border-t border-[var(--border-hairline)] pt-4 text-xs">
+          <button
+            type="button"
+            onClick={() => onOpenView('vault')}
+            className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left transition hover:bg-[var(--bg-subtle)]"
+          >
+            <span className="flex items-center gap-1.5 text-[var(--text-secondary)]">
+              <Cloud className="h-3.5 w-3.5 accent-text" />
+              Cloud Vault
+            </span>
+            <span className="font-mono font-semibold accent-text">Open</span>
+          </button>
+
           <button
             type="button"
             onClick={() => onOpenView('history')}

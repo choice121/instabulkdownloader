@@ -1,0 +1,615 @@
+import {
+  Check,
+  CheckCircle2,
+  Cloud,
+  Copy,
+  Download,
+  ExternalLink,
+  Loader2,
+  Play,
+  RefreshCw,
+  Search,
+  Share2,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { proxyMediaUrl } from '../lib/format';
+import type {
+  CloudAssetStatus,
+  CloudVaultAsset,
+  CloudVaultJobStatus,
+  CloudVaultStatus,
+} from '../types/instagram';
+
+interface CloudVaultViewProps {
+  onToast: (text: string, tone?: 'info' | 'success' | 'error') => void;
+  onVaultJobUpdate?: (jobs: CloudVaultJobStatus[]) => void;
+}
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 MB';
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatShortDate(ms: number | null): string {
+  if (!ms) return '';
+  return new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProps) {
+  const [statusInfo, setStatusInfo] = useState<CloudVaultStatus | null>(null);
+  const [assets, setAssets] = useState<CloudVaultAsset[]>([]);
+  const [jobs, setJobs] = useState<CloudVaultJobStatus[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [statusFilter, setStatusFilter] = useState<'all' | CloudAssetStatus>('ready');
+  const [search, setSearch] = useState('');
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [preparedFiles, setPreparedFiles] = useState<Record<string, File>>({});
+  const [preparingId, setPreparingId] = useState<string | null>(null);
+  const [previewAsset, setPreviewAsset] = useState<CloudVaultAsset | null>(null);
+  const [cleaningUp, setCleaningUp] = useState(false);
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [sRes, aRes, jRes] = await Promise.all([
+        fetch('/api/v1/vault/status'),
+        fetch('/api/v1/vault/assets'),
+        fetch('/api/v1/vault/jobs'),
+      ]);
+      if (sRes.ok) setStatusInfo((await sRes.json()) as CloudVaultStatus);
+      if (aRes.ok) {
+        const data = (await aRes.json()) as { assets: CloudVaultAsset[] };
+        setAssets(data.assets || []);
+      }
+      if (jRes.ok) {
+        const jData = (await jRes.json()) as { jobs: CloudVaultJobStatus[] };
+        setJobs(jData.jobs || []);
+        onVaultJobUpdate?.(jData.jobs || []);
+      }
+    } catch {
+      onToast('Could not load Cloud Vault.', 'error');
+    } finally {
+      setLoading(false);
+    }
+  }, [onToast, onVaultJobUpdate]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  // Poll automatically while a Cloud Vault upload job is running
+  useEffect(() => {
+    const hasActive = jobs.some((j) => j.status === 'processing' || j.status === 'queued');
+    if (!hasActive) return;
+    const id = window.setInterval(() => {
+      void loadAll();
+    }, 2000);
+    return () => window.clearInterval(id);
+  }, [jobs, loadAll]);
+
+  const filteredAssets = useMemo(() => {
+    const needle = search.trim().toLowerCase();
+    return assets.filter((a) => {
+      if (statusFilter !== 'all' && a.status !== statusFilter) return false;
+      if (!needle) return true;
+      return (
+        a.owner.toLowerCase().includes(needle) ||
+        a.title.toLowerCase().includes(needle) ||
+        a.caption.toLowerCase().includes(needle) ||
+        a.shortcode.toLowerCase().includes(needle)
+      );
+    });
+  }, [assets, statusFilter, search]);
+
+  const canNativeShareFiles = useMemo(() => {
+    if (typeof navigator === 'undefined' || typeof navigator.share !== 'function') return false;
+    return typeof navigator.canShare === 'function';
+  }, []);
+
+  const handlePrepareVideo = async (asset: CloudVaultAsset) => {
+    if (!asset.fileAvailable) {
+      onToast('Video file was already removed from cloud storage.', 'info');
+      return;
+    }
+    setPreparingId(asset.id);
+    try {
+      const res = await fetch(asset.streamUrl);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const ext = asset.objectKey.split('.').pop() || 'mp4';
+      const safeName = `${asset.owner}_${asset.shortcode}.${ext}`.replace(/[^a-zA-Z0-9._-]+/g, '_');
+      const file = new File([blob], safeName, { type: asset.mimeType || 'video/mp4' });
+      setPreparedFiles((prev) => ({ ...prev, [asset.id]: file }));
+      onToast('Ready — tap Share to TikTok to open your share sheet.', 'success');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Failed to prepare video.', 'error');
+    } finally {
+      setPreparingId(null);
+    }
+  };
+
+  const handleSharePrepared = async (asset: CloudVaultAsset) => {
+    const file = preparedFiles[asset.id];
+    if (!file) {
+      await handlePrepareVideo(asset);
+      return;
+    }
+    try {
+      if (canNativeShareFiles && navigator.canShare?.({ files: [file] })) {
+        await navigator.share({
+          files: [file],
+          title: asset.title,
+          text: asset.caption || undefined,
+        });
+        await handleUpdateStatus(asset.id, 'shared', false);
+        setPreparedFiles((prev) => {
+          const next = { ...prev };
+          delete next[asset.id];
+          return next;
+        });
+      } else {
+        // Desktop fallback: trigger single-file save
+        const url = URL.createObjectURL(file);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = file.name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+        onToast('Downloaded single clip (native file share is available on mobile Safari/Chrome).', 'info');
+      }
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
+      onToast(err instanceof Error ? err.message : 'Share cancelled or unsupported on this browser.', 'error');
+    }
+  };
+
+  const handleUpdateStatus = async (id: string, status: CloudAssetStatus, deleteFile = false) => {
+    setBusyId(id);
+    try {
+      const res = await fetch(`/api/v1/vault/assets/${encodeURIComponent(id)}/status`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status, deleteFile }),
+      });
+      if (!res.ok) {
+        const d = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(d.error || 'Could not update status.');
+      }
+      const { asset } = (await res.json()) as { asset: CloudVaultAsset };
+      setAssets((prev) => prev.map((a) => (a.id === asset.id ? asset : a)));
+      if (deleteFile) {
+        setPreparedFiles((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        onToast('Marked Posted and freed cloud file (duplicate protection kept).', 'success');
+      } else {
+        onToast(`Marked as ${status}.`, 'success');
+      }
+      void loadAll();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Status update failed.', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDeleteFileOnly = async (asset: CloudVaultAsset) => {
+    setBusyId(asset.id);
+    try {
+      const res = await fetch(`/api/v1/vault/assets/${encodeURIComponent(asset.id)}/file`, { method: 'DELETE' });
+      if (!res.ok) throw new Error('Could not remove cloud file.');
+      const { asset: updated } = (await res.json()) as { asset: CloudVaultAsset };
+      setAssets((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+      onToast('Removed video from cloud storage (duplicate record kept).', 'info');
+      void loadAll();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Delete failed.', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleCleanupOldPosted = async () => {
+    setCleaningUp(true);
+    try {
+      const res = await fetch('/api/v1/vault/cleanup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ olderThanDays: 7 }),
+      });
+      const data = (await res.json()) as { deletedFiles?: number; freedBytes?: number; error?: string };
+      if (!res.ok) throw new Error(data.error || 'Cleanup failed.');
+      onToast(
+        data.deletedFiles
+          ? `Cleaned ${data.deletedFiles} posted files (freed ${formatBytes(data.freedBytes || 0)}).`
+          : 'No posted files older than 7 days to clean.',
+        'success'
+      );
+      void loadAll();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Cleanup failed.', 'error');
+    } finally {
+      setCleaningUp(false);
+    }
+  };
+
+  const handleCopyCaption = async (caption: string) => {
+    try {
+      await navigator.clipboard.writeText(caption);
+      onToast('Caption copied to clipboard.', 'success');
+    } catch {
+      onToast('Could not copy caption.', 'error');
+    }
+  };
+
+  const activeProviderLabel =
+    statusInfo?.activeProvider === 'r2'
+      ? 'Cloudflare R2'
+      : statusInfo?.activeProvider === 'supabase'
+        ? 'Supabase Storage'
+        : 'Not Connected';
+
+  return (
+    <div className="mx-auto max-w-[1400px] space-y-5 p-4 sm:p-6">
+      {/* Header */}
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="font-display text-xl font-bold text-[var(--text-primary)] flex items-center gap-2">
+            <Cloud className="h-5 w-5 accent-text" />
+            Cloud Video Vault
+          </h1>
+          <p className="mt-1 text-xs text-[var(--text-secondary)]">
+            0 MB stored on your phone. Tap Prepare → Share to TikTok to send a single clip straight to your editor without filling your camera roll.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={cleaningUp}
+            onClick={() => void handleCleanupOldPosted()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-subtle)]"
+          >
+            {cleaningUp ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+            Clean Posted (7d+)
+          </button>
+          <button
+            type="button"
+            onClick={() => void loadAll()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)]"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Refresh
+          </button>
+        </div>
+      </div>
+
+      {/* Provider & Storage Stats */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <div className="surface-card rounded-xl p-3.5">
+          <p className="text-[11px] font-medium text-[var(--text-muted)]">Active Storage</p>
+          <p className="mt-1 font-display text-sm font-bold text-[var(--text-primary)]">{activeProviderLabel}</p>
+          <p className="text-[10px] text-[var(--text-muted)]">{statusInfo?.bucket || 'mba-cloud-vault'}</p>
+        </div>
+        <div className="surface-card rounded-xl p-3.5">
+          <p className="text-[11px] font-medium text-[var(--text-muted)]">Ready to Post</p>
+          <p className="mt-1 font-mono text-lg font-bold text-[var(--text-primary)] tabular-nums">
+            {statusInfo?.counts.ready ?? 0}
+          </p>
+        </div>
+        <div className="surface-card rounded-xl p-3.5">
+          <p className="text-[11px] font-medium text-[var(--text-muted)]">Posted (Dedup Kept)</p>
+          <p className="mt-1 font-mono text-lg font-bold text-emerald-600 dark:text-emerald-400 tabular-nums">
+            {statusInfo?.counts.posted ?? 0}
+          </p>
+        </div>
+        <div className="surface-card rounded-xl p-3.5">
+          <p className="text-[11px] font-medium text-[var(--text-muted)]">Cloud Space Used</p>
+          <p className="mt-1 font-mono text-lg font-bold text-[var(--text-primary)] tabular-nums">
+            {formatBytes(statusInfo?.counts.totalBytes ?? 0)}
+          </p>
+        </div>
+      </div>
+
+      {/* Cloudflare R2 One-Click Activation Notice */}
+      {statusInfo?.r2.needsActivation && (
+        <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-200">
+          <strong>Cloudflare R2 token verified — one step left to unlock 10 GB free with $0 egress:</strong>{' '}
+          Open the Cloudflare Dashboard → <strong>R2 Object Storage</strong> → click <strong>Get Started / Enable R2</strong> once.
+          Until then, Cloud Vault stores videos safely inside your private <code>mba-cloud-vault</code> Supabase Storage bucket so everything works right away.
+        </div>
+      )}
+
+      {/* Active Upload Jobs */}
+      {jobs.filter((j) => j.status === 'processing' || j.status === 'queued').map((job) => (
+        <div key={job.jobId} className="surface-card rounded-xl p-4 space-y-2 border-[var(--accent)]/40">
+          <div className="flex items-center justify-between text-xs">
+            <span className="inline-flex items-center gap-2 font-semibold text-[var(--text-primary)]">
+              <Loader2 className="h-3.5 w-3.5 animate-spin accent-text" />
+              {job.currentLabel}
+            </span>
+            <span className="font-mono text-[11px] text-[var(--text-secondary)] tabular-nums">
+              {job.processedItems}/{job.totalItems} · {job.savedCount} saved · {job.skippedDuplicates} skipped
+            </span>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
+            <div
+              className="h-full bg-[var(--accent)] transition-all"
+              style={{ width: `${job.totalItems > 0 ? Math.round((job.processedItems / job.totalItems) * 100) : 0}%` }}
+            />
+          </div>
+        </div>
+      ))}
+
+      {/* Filter Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-1">
+          {([
+            ['ready', `Ready (${statusInfo?.counts.ready ?? 0})`],
+            ['shared', `Shared (${statusInfo?.counts.shared ?? 0})`],
+            ['posted', `Posted (${statusInfo?.counts.posted ?? 0})`],
+            ['all', `All (${statusInfo?.counts.total ?? 0})`],
+          ] as const).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setStatusFilter(key)}
+              className={`rounded-md px-3 py-1.5 text-xs font-medium transition ${
+                statusFilter === key
+                  ? 'accent-btn'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <label className="relative min-w-[220px] flex-1 max-w-xs">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search creator, title, caption…"
+            className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-1.5 pl-9 pr-3 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+          />
+        </label>
+      </div>
+
+      {/* Grid */}
+      {loading ? (
+        <div className="flex items-center justify-center py-20 text-xs text-[var(--text-muted)]">
+          <Loader2 className="mr-2 h-4 w-4 animate-spin" /> Loading Cloud Vault…
+        </div>
+      ) : filteredAssets.length === 0 ? (
+        <div className="surface-card rounded-xl py-16 text-center px-6">
+          <Cloud className="mx-auto h-8 w-8 text-[var(--text-muted)] opacity-60" />
+          <p className="mt-3 font-display text-sm font-semibold text-[var(--text-primary)]">
+            No videos in this view yet
+          </p>
+          <p className="mt-1 text-xs text-[var(--text-muted)] max-w-md mx-auto">
+            Select videos in Studio and choose <strong>Save to Cloud Vault</strong>. The server uploads them straight to cloud storage with zero phone space used and blocks all duplicates automatically.
+          </p>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+          {filteredAssets.map((asset) => {
+            const prepared = preparedFiles[asset.id];
+            const isPreparing = preparingId === asset.id;
+            const isBusy = busyId === asset.id;
+
+            return (
+              <div key={asset.id} className="surface-card flex flex-col overflow-hidden rounded-xl">
+                <div className="relative aspect-[9/12] bg-[var(--bg-subtle)]">
+                  {asset.thumbnailUrl ? (
+                    <img
+                      src={proxyMediaUrl(asset.thumbnailUrl)}
+                      alt={asset.title}
+                      loading="lazy"
+                      referrerPolicy="no-referrer"
+                      className="h-full w-full object-cover"
+                    />
+                  ) : (
+                    <div className="flex h-full w-full items-center justify-center text-[var(--text-muted)]">
+                      <Cloud className="h-8 w-8 opacity-40" />
+                    </div>
+                  )}
+
+                  {asset.fileAvailable && (
+                    <button
+                      type="button"
+                      onClick={() => setPreviewAsset(asset)}
+                      aria-label="Preview video"
+                      className="absolute inset-0 flex items-center justify-center bg-black/20 opacity-0 transition hover:opacity-100"
+                    >
+                      <span className="flex h-11 w-11 items-center justify-center rounded-full bg-black/70 text-white">
+                        <Play className="h-5 w-5 fill-current" />
+                      </span>
+                    </button>
+                  )}
+
+                  <span className="absolute left-2 top-2 rounded-md bg-black/70 px-2 py-0.5 font-mono text-[10px] font-semibold uppercase text-white">
+                    {asset.platform} · {asset.storageProvider === 'r2' ? 'R2' : 'SB'}
+                  </span>
+                  <span
+                    className={`absolute right-2 top-2 rounded-md px-2 py-0.5 text-[10px] font-semibold capitalize text-white ${
+                      asset.status === 'posted'
+                        ? 'bg-emerald-600'
+                        : asset.status === 'shared'
+                          ? 'bg-sky-600'
+                          : 'bg-indigo-600'
+                    }`}
+                  >
+                    {asset.status}
+                  </span>
+                  {!asset.fileAvailable && (
+                    <div className="absolute inset-x-0 bottom-0 bg-black/75 px-2.5 py-1.5 text-[10px] font-medium text-amber-200">
+                      File cleared · Dedup record kept
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex flex-1 flex-col justify-between gap-3 p-3.5 text-xs">
+                  <div className="space-y-1">
+                    <p className="truncate font-semibold text-[var(--text-primary)]">@{asset.owner}</p>
+                    <p className="line-clamp-2 text-[11px] leading-snug text-[var(--text-secondary)]">
+                      {asset.caption || asset.title}
+                    </p>
+                    <p className="font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
+                      {formatBytes(asset.fileSizeBytes)} · {formatShortDate(asset.originalPostedAt || asset.archivedAt)}
+                    </p>
+                  </div>
+
+                  <div className="space-y-2">
+                    {asset.fileAvailable && (
+                      <button
+                        type="button"
+                        disabled={isPreparing}
+                        onClick={() =>
+                          prepared ? void handleSharePrepared(asset) : void handlePrepareVideo(asset)
+                        }
+                        className="accent-btn flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold disabled:opacity-60"
+                      >
+                        {isPreparing ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            <span>Preparing clip…</span>
+                          </>
+                        ) : prepared ? (
+                          <>
+                            <Share2 className="h-3.5 w-3.5" />
+                            <span>Share to TikTok</span>
+                          </>
+                        ) : (
+                          <>
+                            <Share2 className="h-3.5 w-3.5" />
+                            <span>Prepare &amp; Share</span>
+                          </>
+                        )}
+                      </button>
+                    )}
+
+                    <div className="flex items-center gap-1.5">
+                      {asset.status !== 'posted' ? (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleUpdateStatus(asset.id, 'posted', true)}
+                          className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-700 transition hover:bg-emerald-500/20 dark:text-emerald-300"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          Posted + Free Space
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleUpdateStatus(asset.id, 'ready', false)}
+                          className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                        >
+                          <Check className="h-3 w-3" />
+                          Re-queue
+                        </button>
+                      )}
+
+                      {asset.caption && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyCaption(asset.caption)}
+                          title="Copy caption"
+                          aria-label="Copy caption"
+                          className="rounded-lg border border-[var(--border-hairline)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                        >
+                          <Copy className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+
+                      {asset.fileAvailable && (
+                        <a
+                          href={asset.downloadUrl}
+                          title="Download single video"
+                          aria-label="Download single video"
+                          className="rounded-lg border border-[var(--border-hairline)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                        </a>
+                      )}
+
+                      {asset.fileAvailable && asset.status !== 'posted' && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleDeleteFileOnly(asset)}
+                          title="Delete cloud file (keep dedup record)"
+                          aria-label="Delete cloud file"
+                          className="rounded-lg border border-[var(--border-hairline)] p-1.5 text-[var(--text-muted)] hover:border-red-500/40 hover:text-red-500"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+
+                      {asset.sourceUrl && (
+                        <a
+                          href={asset.sourceUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          title="Open original post"
+                          aria-label="Open original post"
+                          className="rounded-lg border border-[var(--border-hairline)] p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Inline Stream Preview Modal */}
+      {previewAsset && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+          onClick={() => setPreviewAsset(null)}
+        >
+          <div
+            className="surface-card flex max-h-[90vh] w-full max-w-md flex-col overflow-hidden rounded-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-3">
+              <p className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                @{previewAsset.owner} · {previewAsset.shortcode}
+              </p>
+              <button
+                type="button"
+                onClick={() => setPreviewAsset(null)}
+                aria-label="Close preview"
+                className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <video
+              src={previewAsset.streamUrl}
+              controls
+              playsInline
+              autoPlay
+              className="max-h-[70vh] w-full bg-black object-contain"
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

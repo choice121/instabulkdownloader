@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Privacy Policy — Property Video Vault</title>
+  <meta name="description" content="Privacy Policy for Property Video Vault." />
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f7f8fa;
+      --card: #ffffff;
+      --border: rgba(15, 23, 42, 0.1);
+      --text: #0f172a;
+      --muted: #475569;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b0f17;
+        --card: #121826;
+        --border: rgba(248, 250, 252, 0.12);
+        --text: #f8fafc;
+        --muted: #94a3b8;
+      }
+    }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.65;
+      background: var(--bg);
+      color: var(--text);
+    }
+    main {
+      max-width: 740px;
+      margin: 0 auto;
+      padding: 48px 20px 68px;
+    }
+    .box {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 32px 28px;
+    }
+    h1 { font-size: 1.8rem; margin: 0 0 6px; letter-spacing: -0.02em; }
+    h2 { font-size: 1.08rem; margin: 26px 0 8px; }
+    p, li { font-size: 0.96rem; color: var(--muted); }
+    strong { color: var(--text); }
+    code { font-size: 0.88em; background: rgba(128,128,128,0.12); padding: 1px 5px; border-radius: 5px; }
+    ul { padding-left: 20px; }
+    .meta { font-size: 0.85rem; color: var(--muted); margin: 0 0 24px; }
+    nav {
+      margin-top: 32px;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
+      font-size: 0.9rem;
+      display: flex;
+      gap: 18px;
+      flex-wrap: wrap;
+    }
+    a { color: inherit; text-underline-offset: 3px; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="box">
+      <h1>Privacy Policy</h1>
+      <p class="meta">Property Video Vault &middot; Last updated December 25, 2026</p>
+
+      <p><strong>Property Video Vault</strong> respects your privacy. This policy explains what data is processed when you use the application and connect a TikTok account.</p>
+
+      <h2>1. Information We Access</h2>
+      <ul>
+        <li><strong>Basic account details (<code>user.info.basic</code>):</strong> Your connected account&rsquo;s display name, handle, avatar URL, and unique platform identifier so you can distinguish multiple connected accounts.</li>
+        <li><strong>Draft/Inbox upload permission (<code>video.upload</code>):</strong> Used solely to send videos that you explicitly select from your private cloud vault into your connected TikTok account&rsquo;s Inbox/Drafts.</li>
+        <li><strong>Vault metadata:</strong> File titles, captions, thumbnails, storage keys, duplicate-prevention hashes (SHA-256), and posting workflow status.</li>
+      </ul>
+      <p>We <strong>never</strong> receive or store your TikTok password, and we do not sell, rent, or share your data with advertisers or data brokers.</p>
+
+      <h2>2. How Data Is Stored &amp; Protected</h2>
+      <ul>
+        <li>Connected account tokens and API credentials are stored strictly server-side in a private, access-controlled database and environment configuration.</li>
+        <li>Uploaded video files are stored in private cloud object storage and streamed only through authenticated server routes.</li>
+      </ul>
+
+      <h2>3. Data Retention &amp; Deletion</h2>
+      <ul>
+        <li>You can delete stored video files from the cloud vault at any time while optionally keeping a lightweight hash record to prevent duplicate downloads.</li>
+        <li>To disconnect TikTok and stop all API access immediately, remove the app from your TikTok account under <em>Settings &amp; privacy &rarr; Security &rarr; Manage app permissions</em>, or disconnect it inside the app&rsquo;s Settings page.</li>
+      </ul>
+
+      <h2>4. Third-Party Infrastructure</h2>
+      <p>Depending on deployment configuration, Property Video Vault uses Supabase (database and private fallback storage), Cloudflare Pages (static legal documentation), and Cloudflare R2 (private object storage) to persist vault metadata and video files.</p>
+
+      <h2>5. Changes &amp; Contact</h2>
+      <p>This policy may be updated as features evolve. For questions or deletion requests, contact the administrator of your Property Video Vault workspace.</p>
+
+      <nav>
+        <a href="/">Home</a>
+        <a href="/terms">Terms of Service</a>
+        <a href="/privacy">Privacy Policy</a>
+      </nav>
+    </div>
+  </main>
+</body>
+</html>

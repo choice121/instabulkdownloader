@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Property Video Vault — Cloud Media &amp; Draft Manager</title>
+  <meta name="description" content="Organize property video assets in private cloud storage and send drafts to authorized social accounts." />
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f7f8fa;
+      --card: #ffffff;
+      --border: rgba(15, 23, 42, 0.1);
+      --text: #0f172a;
+      --muted: #475569;
+      --accent: #4f46e5;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b0f17;
+        --card: #121826;
+        --border: rgba(248, 250, 252, 0.12);
+        --text: #f8fafc;
+        --muted: #94a3b8;
+        --accent: #818cf8;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    .wrap {
+      max-width: 760px;
+      margin: 0 auto;
+      padding: 56px 20px 72px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      margin-bottom: 24px;
+    }
+    .brand img {
+      width: 56px;
+      height: 56px;
+      border-radius: 14px;
+      border: 1px solid var(--border);
+    }
+    h1 { font-size: 2rem; margin: 0; letter-spacing: -0.025em; line-height: 1.15; }
+    .sub { color: var(--muted); font-size: 1.02rem; margin: 8px 0 28px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px;
+      margin-bottom: 18px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 14px;
+      margin-bottom: 24px;
+    }
+    .card h2 { font-size: 1rem; margin: 0 0 6px; }
+    .card p { font-size: 0.92rem; color: var(--muted); margin: 0; }
+    .links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-top: 20px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      padding: 10px 16px;
+      border-radius: 10px;
+      font-size: 0.92rem;
+      font-weight: 600;
+      text-decoration: none;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+    }
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    footer {
+      margin-top: 40px;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
+      font-size: 0.85rem;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+      justify-content: space-between;
+    }
+    footer a { color: inherit; text-underline-offset: 3px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="brand">
+      <img src="/app-icon.png" alt="Property Video Vault icon" />
+      <div>
+        <h1>Property Video Vault</h1>
+      </div>
+    </div>
+    <p class="sub">
+      A private cloud workspace for organizing property video assets, preventing duplicate archives, and sending authorized drafts straight to connected TikTok accounts without filling device storage.
+    </p>
+
+    <div class="grid">
+      <div class="card">
+        <h2>Private Cloud Storage</h2>
+        <p>Videos live in encrypted, access-controlled cloud object storage with SHA-256 deduplication instead of phone local storage.</p>
+      </div>
+      <div class="card">
+        <h2>Authorized Draft Uploads</h2>
+        <p>Connect accounts through official OAuth (<code>user.info.basic</code> &amp; <code>video.upload</code>) to transfer selected clips straight to TikTok Inbox/Drafts.</p>
+      </div>
+      <div class="card">
+        <h2>User-Controlled Publishing</h2>
+        <p>Every draft stays under your control — review captions and sounds inside TikTok before publishing, and revoke access anytime.</p>
+      </div>
+    </div>
+
+    <div class="links">
+      <a class="btn primary" href="/privacy">Privacy Policy</a>
+      <a class="btn" href="/terms">Terms of Service</a>
+      <a class="btn" href="/app-icon.png" download="property-video-vault-icon.png">Download App Icon (1024&times;1024)</a>
+    </div>
+
+    <footer>
+      <span>&copy; 2026 Property Video Vault</span>
+      <span>
+        <a href="/terms">Terms of Service</a> &middot;
+        <a href="/privacy">Privacy Policy</a>
+      </span>
+    </footer>
+  </div>
+</body>
+</html>

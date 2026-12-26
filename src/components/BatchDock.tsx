@@ -1,4 +1,4 @@
-import { Download, Loader2, Type, X } from 'lucide-react';
+import { Cloud, Download, Loader2, Type, X } from 'lucide-react';
 import type { ExportDestination } from '../types/instagram';
 
 interface BatchDockProps {
@@ -8,6 +8,7 @@ interface BatchDockProps {
   destination: ExportDestination;
   busy?: boolean;
   onQuickExport: () => void;
+  onSaveToCloud?: () => void;
   onOpenDrawer: () => void;
   onSkipArchived: () => void;
   onClear: () => void;
@@ -20,6 +21,7 @@ export function BatchDock({
   destination,
   busy = false,
   onQuickExport,
+  onSaveToCloud,
   onOpenDrawer,
   onSkipArchived,
   onClear,
@@ -68,6 +70,19 @@ export function BatchDock({
             <Type className="h-3.5 w-3.5" />
             <span>Edit Text</span>
           </button>
+
+          {onSaveToCloud && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onSaveToCloud}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--accent)]/50 bg-[var(--accent-light)] px-3 py-1.5 text-xs font-semibold accent-text hover:opacity-90 disabled:opacity-60"
+            >
+              <Cloud className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Save to Cloud</span>
+              <span className="sm:hidden">Cloud</span>
+            </button>
+          )}
 
           <button
             type="button"

@@ -125,6 +125,10 @@ const DEFAULT_FILTERS: FilterState = {
   hideDownloaded: false,
 };
 
+const DEFAULT_CHANNEL_PLATFORM: PlatformType = 'instagram';
+const DEFAULT_CHANNEL_QUERY = 'https://www.instagram.com/erikvazquezrealestate';
+const DEFAULT_CHANNEL_CACHE_KEY = 'instagram:erikvazquezrealestate:posts';
+
 function defaultTabForPlatform(p: PlatformType): InspectTab {
   if (p === 'youtube') return 'videos';
   if (p === 'tiktok') return 'tiktoks';
@@ -160,17 +164,17 @@ export default function App() {
   const [platform, setPlatform] = useState<PlatformType>(() => {
     const params = new URLSearchParams(window.location.search);
     const u = params.get('u') || params.get('q') || '';
-    return detectPlatformFromInput(u) || 'instagram';
+    return detectPlatformFromInput(u) || DEFAULT_CHANNEL_PLATFORM;
   });
   const [query, setQuery] = useState<string>(() => {
     const params = new URLSearchParams(window.location.search);
-    return params.get('u') || params.get('q') || '';
+    return params.get('u') || params.get('q') || DEFAULT_CHANNEL_QUERY;
   });
   const [fetchLimit, setFetchLimit] = useState<number>(50);
   const [activeTab, setActiveTab] = useState<InspectTab>(() => {
     const params = new URLSearchParams(window.location.search);
     const u = params.get('u') || params.get('q') || '';
-    return defaultTabForPlatform(detectPlatformFromInput(u) || 'instagram');
+    return defaultTabForPlatform(detectPlatformFromInput(u) || DEFAULT_CHANNEL_PLATFORM);
   });
 
   const [cacheQueryKey, setCacheQueryKey] = useState<string>('');
@@ -380,6 +384,30 @@ export default function App() {
             if (cloud.workspaceMeta.filters) {
               setFilters({ ...DEFAULT_FILTERS, ...cloud.workspaceMeta.filters });
             }
+          }
+        } else if (!hasDeepLink && !hadLocalWorkspace) {
+          const defaultSnap = await fetchCloudProfileSnapshot({
+            cacheKey: DEFAULT_CHANNEL_CACHE_KEY,
+            platform: DEFAULT_CHANNEL_PLATFORM,
+            query: DEFAULT_CHANNEL_QUERY,
+            tab: 'posts',
+          });
+          if (defaultSnap) {
+            setPlatform(defaultSnap.platform);
+            setQuery(defaultSnap.query);
+            setActiveTab(defaultSnap.tab);
+            setProfile(defaultSnap.profile);
+            setItems(defaultSnap.items);
+            setHasMore(defaultSnap.hasMore);
+            setLoadedFromSnapshotAt(defaultSnap.fetchedAt || Date.now());
+            setCacheQueryKey(buildQueryKey(defaultSnap.query, defaultSnap.platform));
+            setTabCache({
+              [defaultSnap.tab]: {
+                profile: defaultSnap.profile,
+                items: defaultSnap.items,
+                hasMore: defaultSnap.hasMore,
+              },
+            });
           }
         }
       }

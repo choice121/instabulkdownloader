@@ -783,12 +783,26 @@ export async function generatePropertyPostPlan(input: {
     market = pickNextCity(rot, postType, Boolean(input.okcWeighted));
   }
 
+  const captionText = String(input.sourceCaption || '');
+  const parsedBedMatch = captionText.match(/\b([1-6])\s*(?:\+\s*)?(?:beds?|bedrooms?|br)\b/i);
+  const parsedBathMatch = captionText.match(/\b([1-4](?:\.\d+)?)\s*(?:baths?|bathrooms?|ba)\b/i);
+  const inferredBedRaw = parsedBedMatch ? Number(parsedBedMatch[1]) : NaN;
+  const inferredBeds = Number.isFinite(inferredBedRaw)
+    ? inferredBedRaw <= 2
+      ? 2
+      : inferredBedRaw === 3
+        ? 3
+        : 4
+    : undefined;
+  const inferredBathRaw = parsedBathMatch ? Math.round(Number(parsedBathMatch[1])) : NaN;
+  const inferredBaths = Number.isFinite(inferredBathRaw)
+    ? Math.max(1, Math.min(3, inferredBathRaw))
+    : undefined;
+
   const beds = [2, 3, 4].includes(Number(input.beds))
     ? Number(input.beds)
-    : postType === 'executive'
-      ? 3
-      : 2;
-  const baths = [1, 2, 3].includes(Number(input.baths)) ? Number(input.baths) : 2;
+    : inferredBeds ?? (postType === 'executive' ? 3 : 2);
+  const baths = [1, 2, 3].includes(Number(input.baths)) ? Number(input.baths) : inferredBaths ?? 2;
   const hasExplicitPrice = Number.isFinite(Number(input.priceMonthly)) && Number(input.priceMonthly) > 0;
   const priceMonthly = hasExplicitPrice
     ? Math.round(Number(input.priceMonthly))

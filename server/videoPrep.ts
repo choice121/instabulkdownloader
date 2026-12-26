@@ -243,7 +243,7 @@ export async function preparePropertyVideoAsset(input: {
       currentLabel = '[vout]';
     }
 
-    const args: string[] = ['-y', '-hide_banner', '-threads', '2'];
+    const args: string[] = ['-y', '-hide_banner', '-threads', '0'];
     if (startSec > 0) {
       args.push('-ss', startSec.toFixed(2));
     }
@@ -263,7 +263,7 @@ export async function preparePropertyVideoAsset(input: {
       '-c:v',
       'libx264',
       '-preset',
-      'medium',
+      'fast',
       '-crf',
       '18',
       '-profile:v',
@@ -354,7 +354,7 @@ export async function preparePropertyVideoAsset(input: {
         '-y',
         '-hide_banner',
         '-threads',
-        '2',
+        '0',
         '-i',
         outPath,
         '-map_metadata',
@@ -362,7 +362,7 @@ export async function preparePropertyVideoAsset(input: {
         '-c:v',
         'libx264',
         '-preset',
-        'medium',
+        'fast',
         '-profile:v',
         'high',
         '-level:v',

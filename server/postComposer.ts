@@ -809,7 +809,7 @@ function pickNextCity(
     return pool.find((m) => m.city !== rot.last_city) || pool[0];
   }
   if ((okcWeighted || pod.preferredOkc) && rot.okc_counter < 2 && rot.last_city !== 'Oklahoma City') {
-    const okc = pool.find((m) => m.city === 'Oklahoma City') || findCityMarket('Oklahoma City', 'OK');
+    const okc = pool.find((m) => m.city === 'Oklahoma City');
     if (okc && rot.recent_cities[0] !== 'Oklahoma City') return okc;
   }
   const candidates = pool.filter((m) => m.city !== rot.last_city);

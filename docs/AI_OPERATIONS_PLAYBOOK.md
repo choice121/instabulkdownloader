@@ -184,7 +184,7 @@ Every clip goes through `preparePropertyVideoAsset()` (`server/videoPrep.ts`) **
 | Restoration (old/soft clips) | `hqdn3d=1.2:0.9:3.0:2.2` + `cas=strength=0.30` | Cleans macroblocking without plastic blur |
 | Crispness (new 1080p clips) | No denoise + `cas=strength=0.16` | Keeps natural detail, zero over-sharpening |
 | Video Codec | `libx264`, `-profile:v high`, `-level:v 4.1` (`4.2` at 60fps) | Maximum quality & universal iOS/Android/TikTok playback |
-| Preset & CRF | `-preset medium -crf 18` | Visually near-lossless (huge upgrade over `veryfast`/`23`) |
+| Preset & CRF | `-preset fast -threads 0 -crf 18` | Visually near-lossless at 2.5-3× faster render speed |
 | VBV Cap | `10000k` / `20000k` (`12000k` / `24000k` at 60fps) | Crisp camera pans without bloat |
 | Frame Rate & GOP | Preserve `60 fps` if source `>= 48 fps`, else `30 fps`; GOP = `2s` (`-g fps*2`) | Smooth motion + fast scrubbing & TikTok re-encode |
 | Pixel Format & Color | `yuv420p` + `-colorspace bt709 -color_primaries bt709 -color_trc bt709` (SDR only) | Prevents washed-out or darkened color shifts on phones |

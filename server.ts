@@ -89,6 +89,7 @@ import {
   type CloudWorkspaceMeta,
 } from './server/supabaseSync';
 import {
+  assignCloudVaultAssetAccount,
   cleanupPostedCloudVaultFiles,
   connectCloudflareR2,
   deleteCloudVaultAssetFile,
@@ -101,6 +102,18 @@ import {
   startCloudVaultSaveJob,
   updateCloudVaultAssetStatus,
 } from './server/cloudVault';
+import {
+  TIKTOK_CALLBACK_PATH,
+  TIKTOK_STATE_COOKIE_NAME,
+  buildTikTokAuthorizeUrl,
+  completeTikTokOAuthCallback,
+  disconnectTikTokAccount,
+  getTikTokDraftsStatus,
+  parseCookieHeader,
+  renderTikTokOAuthCallbackHtml,
+  saveTikTokCredentials,
+  sendCloudAssetToTikTokDrafts,
+} from './server/tiktokDrafts';
 import type {
   CloudAssetStatus,
   DownloadOptions,
@@ -116,6 +129,7 @@ async function startServer() {
   await apifyPool.initVault();
 
   const app = express();
+  app.set('trust proxy', 1);
   const PORT = Number(process.env.PORT || 3000);
 
   app.use(express.json({ limit: '25mb' }));
@@ -467,6 +481,120 @@ async function startServer() {
       return res.json({ ok: true, ...result });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to run cloud cleanup.' });
+    }
+  });
+
+  app.patch('/api/v1/vault/assets/:id/assign', async (req, res) => {
+    try {
+      const id = decodeURIComponent(req.params.id);
+      const { targetAccountId = null, targetAccountLabel = null } = (req.body || {}) as {
+        targetAccountId?: string | null;
+        targetAccountLabel?: string | null;
+      };
+      const updated = await assignCloudVaultAssetAccount(
+        id,
+        targetAccountId ? String(targetAccountId).trim() : null,
+        targetAccountLabel ? String(targetAccountLabel).trim() : null
+      );
+      if (!updated) return res.status(404).json({ error: 'Cloud Vault asset not found.' });
+      return res.json({ ok: true, asset: updated });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to assign account.' });
+    }
+  });
+
+  app.post('/api/v1/vault/assets/:id/send-tiktok-draft', async (req, res) => {
+    try {
+      const id = decodeURIComponent(req.params.id);
+      const { openId, allowReassign = false } = (req.body || {}) as {
+        openId?: string;
+        allowReassign?: boolean;
+      };
+      if (!openId || !String(openId).trim()) {
+        return res.status(400).json({ error: 'Select a connected TikTok account first.' });
+      }
+      const result = await sendCloudAssetToTikTokDrafts({
+        assetId: id,
+        openId: String(openId).trim(),
+        allowReassign: Boolean(allowReassign),
+      });
+      return res.json({ ok: true, ...result });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to send draft to TikTok.' });
+    }
+  });
+
+  // Multi-Account TikTok OAuth & Direct-to-Drafts API (portable across hosts)
+  app.get('/api/v1/tiktok/oauth/status', async (_req, res) => {
+    try {
+      const status = await getTikTokDraftsStatus();
+      return res.json(status);
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load TikTok status.' });
+    }
+  });
+
+  app.post('/api/v1/tiktok/oauth/config', async (req, res) => {
+    try {
+      const { clientKey, clientSecret } = (req.body || {}) as {
+        clientKey?: string;
+        clientSecret?: string;
+      };
+      const status = await saveTikTokCredentials({
+        clientKey: String(clientKey || ''),
+        clientSecret: String(clientSecret || ''),
+      });
+      return res.json(status);
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save TikTok credentials.' });
+    }
+  });
+
+  app.get('/api/v1/tiktok/oauth/url', async (_req, res) => {
+    try {
+      const { url, nonce } = await buildTikTokAuthorizeUrl();
+      res.cookie(TIKTOK_STATE_COOKIE_NAME, nonce, {
+        httpOnly: true,
+        secure: true,
+        sameSite: 'none',
+        path: TIKTOK_CALLBACK_PATH,
+        maxAge: 10 * 60 * 1000,
+      });
+      return res.json({ url });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Could not start TikTok login.' });
+    }
+  });
+
+  app.get([TIKTOK_CALLBACK_PATH, `${TIKTOK_CALLBACK_PATH}/`], async (req, res) => {
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const cookieNonce = cookies[TIKTOK_STATE_COOKIE_NAME];
+    res.clearCookie(TIKTOK_STATE_COOKIE_NAME, {
+      httpOnly: true,
+      secure: true,
+      sameSite: 'none',
+      path: TIKTOK_CALLBACK_PATH,
+    });
+    const result = await completeTikTokOAuthCallback({
+      code: typeof req.query.code === 'string' ? req.query.code : undefined,
+      state: typeof req.query.state === 'string' ? req.query.state : undefined,
+      error: typeof req.query.error === 'string' ? req.query.error : undefined,
+      errorDescription:
+        typeof req.query.error_description === 'string' ? req.query.error_description : undefined,
+      cookieNonce,
+    });
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.status(result.status).send(renderTikTokOAuthCallbackHtml(result.ok, result.message));
+  });
+
+  app.delete('/api/v1/tiktok/accounts/:openId', async (req, res) => {
+    try {
+      const openId = decodeURIComponent(req.params.openId);
+      await disconnectTikTokAccount(openId);
+      return res.json({ ok: true });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to disconnect account.' });
     }
   });
 

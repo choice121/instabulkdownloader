@@ -145,6 +145,35 @@ When saving items with `skipDuplicates: true`:
 
 ---
 
-## Optional Future Enhancement: TikTok Direct to Drafts
+## Multi-Account TikTok Direct-to-Drafts (`video.upload`)
 
-When you are ready to skip the mobile Share Sheet entirely, you can register an app on the **TikTok Developer Portal** using the **Content Posting API (`video.upload`)** scope. Because your videos already sit in private cloud storage with clean metadata and captions, the backend can later push prepared clips directly into your TikTok account's Drafts inbox.
+MediaBulkArchiver supports connecting multiple TikTok accounts (up to ~10 in TikTok Sandbox without App Review) and sending clips from the Cloud Vault straight to each account's TikTok Drafts/Inbox via server-to-server chunked `FILE_UPLOAD`:
+
+1. **Create 1 TikTok Developer app** (`Other`) with a **Sandbox** environment containing:
+   - **Login Kit (Web)** with redirect URI `<YOUR_APP_URL>/api/v1/tiktok/oauth/callback` (add up to 10 URIs as you deploy to new hosts).
+   - **Content Posting API** (Inbox Upload / `video.upload` enabled; keep Direct Post off until audited).
+   - **Scopes:** `user.info.basic` and `video.upload`.
+   - **Target Users:** Add each of your TikTok accounts (up to 10 in Sandbox).
+2. **Add Sandbox keys server-side** (in `.env` or **Settings → TikTok Accounts**):
+   - `TIKTOK_CLIENT_KEY`
+   - `TIKTOK_CLIENT_SECRET`
+   - Optional `PUBLIC_APP_URL` / `APP_URL` (overrides auto-detected runtime URL on any host).
+   - Keys saved from Settings are stored in `.env` and `mba.credentials` (`service_role` only).
+3. **Connect multiple accounts:** Open **Settings → TikTok Accounts → Connect TikTok Account** once per account. Each account stores its own OAuth tokens in `mba.tiktok_accounts` with automatic token refresh and a daily soft-limit tracker (`5 drafts/day`).
+4. **Route & send cleanly:** Inside **Cloud Vault**, filter by account, assign each video to a target account, and tap **Send to `<Account>` Drafts**. A unique-account check blocks accidentally sending the same clip to multiple accounts.
+
+### TikTok Drafts API Endpoints
+
+| Endpoint | Method | Description |
+| :--- | :--- | :--- |
+| `/api/v1/tiktok/oauth/status` | `GET` | Config state, masked client key, active callback URL, and connected accounts (no tokens) |
+| `/api/v1/tiktok/oauth/config` | `POST` | Saves Sandbox `clientKey` / `clientSecret` server-side |
+| `/api/v1/tiktok/oauth/url` | `GET` | Generates TikTok v2 authorize URL with browser-bound CSRF `state` cookie |
+| `/api/v1/tiktok/oauth/callback` | `GET` | Validates CSRF `state`, exchanges code, stores tokens in `mba.tiktok_accounts`, posts `TIKTOK_OAUTH_SUCCESS` |
+| `/api/v1/tiktok/accounts/:openId` | `DELETE` | Disconnects a TikTok account |
+| `/api/v1/vault/assets/:id/assign` | `PATCH` | Assigns a Cloud Vault clip to a target TikTok account |
+| `/api/v1/vault/assets/:id/send-tiktok-draft` | `POST` | Uploads a stored Cloud Vault clip straight to the selected TikTok account's Inbox/Drafts |
+
+### Static Legal Pages & App Icon (`legal-site/`)
+
+A standalone static site containing **Home**, **Terms of Service** (`/terms/`), **Privacy Policy** (`/privacy/`), and a **1024×1024 PNG app icon** (`/app-icon.png`) is included in `legal-site/` (deployed on Cloudflare Pages) with security headers in `legal-site/_headers`. Express also serves `/terms` and `/privacy` directly from `server/legalPages.ts` for self-hosted deployments.

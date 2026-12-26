@@ -560,6 +560,12 @@ export interface CloudVaultAsset {
   fileAvailable: boolean;
   streamUrl: string;
   downloadUrl: string;
+  targetAccountId?: string | null;
+  targetAccountLabel?: string | null;
+  tiktokPublishId?: string | null;
+  tiktokSentAt?: number | null;
+  tiktokSendStatus?: 'idle' | 'sending' | 'sent' | 'error' | null;
+  tiktokLastError?: string | null;
 }
 
 export interface CloudVaultStatus {
@@ -604,4 +610,27 @@ export interface CloudVaultJobStatus {
   savedAssetIds: string[];
   createdAt: number;
   updatedAt: number;
+}
+
+export interface TikTokConnectedAccount {
+  openId: string;
+  username: string;
+  displayName: string;
+  avatarUrl: string;
+  scope: string;
+  accessExpiresAt: number;
+  refreshExpiresAt: number;
+  dailySentCount: number;
+  dailySentDate: string;
+  connectedAt: number;
+}
+
+export interface TikTokDraftsStatus {
+  configured: boolean;
+  clientKeyMasked: string | null;
+  redirectUri: string;
+  callbackPath: string;
+  source: 'env' | 'supabase' | 'none';
+  accounts: TikTokConnectedAccount[];
+  dailySoftLimit: number;
 }

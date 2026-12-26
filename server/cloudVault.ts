@@ -49,6 +49,12 @@ interface CloudAssetRow {
   shared_at: number | null;
   posted_at: number | null;
   file_deleted_at: number | null;
+  target_account_id?: string | null;
+  target_account_label?: string | null;
+  tiktok_publish_id?: string | null;
+  tiktok_sent_at?: number | null;
+  tiktok_send_status?: 'idle' | 'sending' | 'sent' | 'error' | null;
+  tiktok_last_error?: string | null;
 }
 
 const vaultJobs = new Map<string, CloudVaultJobStatus>();
@@ -141,6 +147,12 @@ function rowToAsset(row: CloudAssetRow): CloudVaultAsset {
     fileAvailable,
     streamUrl: `/api/v1/vault/assets/${encodedId}/stream`,
     downloadUrl: `/api/v1/vault/assets/${encodedId}/stream?download=1`,
+    targetAccountId: row.target_account_id || null,
+    targetAccountLabel: row.target_account_label || null,
+    tiktokPublishId: row.tiktok_publish_id || null,
+    tiktokSentAt: row.tiktok_sent_at ? Number(row.tiktok_sent_at) : null,
+    tiktokSendStatus: row.tiktok_send_status || null,
+    tiktokLastError: row.tiktok_last_error || null,
   };
 }
 
@@ -600,6 +612,28 @@ export async function updateCloudVaultAssetStatus(
     .select('*')
     .single();
   if (error) throw new Error(error.message);
+  return rowToAsset(data as CloudAssetRow);
+}
+
+export async function assignCloudVaultAssetAccount(
+  id: string,
+  targetAccountId: string | null,
+  targetAccountLabel: string | null
+): Promise<CloudVaultAsset | null> {
+  const clients = getSupabaseClients();
+  if (!clients) throw new Error('Supabase is not configured.');
+  const { data, error } = await clients.db
+    .from('cloud_assets')
+    .update({
+      target_account_id: targetAccountId || null,
+      target_account_label: targetAccountLabel || null,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', id)
+    .select('*')
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data) return null;
   return rowToAsset(data as CloudAssetRow);
 }
 

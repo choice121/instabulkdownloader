@@ -105,12 +105,43 @@ CREATE INDEX IF NOT EXISTS mba_cloud_assets_sha256_idx
 CREATE INDEX IF NOT EXISTS mba_cloud_assets_owner_idx
   ON mba.cloud_assets (owner, archived_at DESC);
 
+ALTER TABLE mba.cloud_assets
+  ADD COLUMN IF NOT EXISTS target_account_id text,
+  ADD COLUMN IF NOT EXISTS target_account_label text,
+  ADD COLUMN IF NOT EXISTS tiktok_publish_id text,
+  ADD COLUMN IF NOT EXISTS tiktok_sent_at bigint,
+  ADD COLUMN IF NOT EXISTS tiktok_send_status text,
+  ADD COLUMN IF NOT EXISTS tiktok_last_error text;
+
+CREATE INDEX IF NOT EXISTS mba_cloud_assets_target_account_idx
+  ON mba.cloud_assets (target_account_id, status);
+
+CREATE TABLE IF NOT EXISTS mba.tiktok_accounts (
+  open_id text PRIMARY KEY,
+  username text NOT NULL DEFAULT '',
+  display_name text NOT NULL DEFAULT '',
+  avatar_url text NOT NULL DEFAULT '',
+  access_token text NOT NULL,
+  refresh_token text NOT NULL DEFAULT '',
+  scope text NOT NULL DEFAULT '',
+  access_expires_at bigint NOT NULL DEFAULT 0,
+  refresh_expires_at bigint NOT NULL DEFAULT 0,
+  daily_sent_count integer NOT NULL DEFAULT 0,
+  daily_sent_date text NOT NULL DEFAULT '',
+  connected_at bigint NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS mba_tiktok_accounts_connected_at_idx
+  ON mba.tiktok_accounts (connected_at ASC);
+
 ALTER TABLE mba.fetched_profiles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mba.bookmarks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mba.downloaded ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mba.studio_state ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mba.credentials ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mba.cloud_assets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE mba.tiktok_accounts ENABLE ROW LEVEL SECURITY;
 
 GRANT USAGE ON SCHEMA mba TO service_role;
 GRANT ALL ON ALL TABLES IN SCHEMA mba TO service_role;

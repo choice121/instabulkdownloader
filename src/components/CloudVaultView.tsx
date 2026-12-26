@@ -9,6 +9,7 @@ import {
   Play,
   RefreshCw,
   Search,
+  Send,
   Share2,
   Trash2,
   X,
@@ -20,6 +21,7 @@ import type {
   CloudVaultAsset,
   CloudVaultJobStatus,
   CloudVaultStatus,
+  TikTokDraftsStatus,
 } from '../types/instagram';
 
 interface CloudVaultViewProps {
@@ -51,13 +53,17 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
   const [preparingId, setPreparingId] = useState<string | null>(null);
   const [previewAsset, setPreviewAsset] = useState<CloudVaultAsset | null>(null);
   const [cleaningUp, setCleaningUp] = useState(false);
+  const [ttStatus, setTtStatus] = useState<TikTokDraftsStatus | null>(null);
+  const [accountFilter, setAccountFilter] = useState<string>('all');
+  const [sendingDraftId, setSendingDraftId] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
     try {
-      const [sRes, aRes, jRes] = await Promise.all([
+      const [sRes, aRes, jRes, ttRes] = await Promise.all([
         fetch('/api/v1/vault/status'),
         fetch('/api/v1/vault/assets'),
         fetch('/api/v1/vault/jobs'),
+        fetch('/api/v1/tiktok/oauth/status'),
       ]);
       if (sRes.ok) setStatusInfo((await sRes.json()) as CloudVaultStatus);
       if (aRes.ok) {
@@ -68,6 +74,9 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
         const jData = (await jRes.json()) as { jobs: CloudVaultJobStatus[] };
         setJobs(jData.jobs || []);
         onVaultJobUpdate?.(jData.jobs || []);
+      }
+      if (ttRes.ok) {
+        setTtStatus((await ttRes.json()) as TikTokDraftsStatus);
       }
     } catch {
       onToast('Could not load Cloud Vault.', 'error');
@@ -94,15 +103,73 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
     const needle = search.trim().toLowerCase();
     return assets.filter((a) => {
       if (statusFilter !== 'all' && a.status !== statusFilter) return false;
+      if (accountFilter === 'unassigned' && a.targetAccountId) return false;
+      if (accountFilter !== 'all' && accountFilter !== 'unassigned' && a.targetAccountId !== accountFilter) {
+        return false;
+      }
       if (!needle) return true;
       return (
         a.owner.toLowerCase().includes(needle) ||
         a.title.toLowerCase().includes(needle) ||
         a.caption.toLowerCase().includes(needle) ||
-        a.shortcode.toLowerCase().includes(needle)
+        a.shortcode.toLowerCase().includes(needle) ||
+        (a.targetAccountLabel || '').toLowerCase().includes(needle)
       );
     });
-  }, [assets, statusFilter, search]);
+  }, [assets, statusFilter, accountFilter, search]);
+
+  const handleAssignAccount = async (assetId: string, openId: string) => {
+    const account = ttStatus?.accounts.find((a) => a.openId === openId) || null;
+    try {
+      const res = await fetch(`/api/v1/vault/assets/${encodeURIComponent(assetId)}/assign`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetAccountId: account ? account.openId : null,
+          targetAccountLabel: account ? account.displayName : null,
+        }),
+      });
+      if (!res.ok) throw new Error('Could not assign account');
+      const { asset } = (await res.json()) as { asset: CloudVaultAsset };
+      setAssets((prev) => prev.map((a) => (a.id === asset.id ? asset : a)));
+      onToast(account ? `Assigned to ${account.displayName}.` : 'Cleared target account.', 'success');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Assign failed.', 'error');
+    }
+  };
+
+  const handleSendToTikTokDraft = async (asset: CloudVaultAsset) => {
+    const accounts = ttStatus?.accounts || [];
+    if (accounts.length === 0) {
+      onToast('Connect a TikTok account first in Settings → TikTok Accounts.', 'info');
+      return;
+    }
+    const chosenOpenId = asset.targetAccountId || accounts[0].openId;
+    setSendingDraftId(asset.id);
+    try {
+      const res = await fetch(`/api/v1/vault/assets/${encodeURIComponent(asset.id)}/send-tiktok-draft`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ openId: chosenOpenId }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        accountLabel?: string;
+        asset?: CloudVaultAsset;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || 'Could not send video to TikTok Drafts.');
+      if (data.asset) {
+        setAssets((prev) => prev.map((a) => (a.id === data.asset!.id ? data.asset! : a)));
+      }
+      onToast(`Sent to ${data.accountLabel || 'TikTok'} Drafts! Open TikTok to post.`, 'success');
+      void loadAll();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Draft upload failed.', 'error');
+    } finally {
+      setSendingDraftId(null);
+    }
+  };
 
   const canNativeShareFiles = useMemo(() => {
     if (typeof navigator === 'undefined' || typeof navigator.share !== 'function') return false;
@@ -372,16 +439,34 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
           ))}
         </div>
 
-        <label className="relative min-w-[220px] flex-1 max-w-xs">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search creator, title, caption…"
-            className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-1.5 pl-9 pr-3 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-          />
-        </label>
+        <div className="flex flex-wrap items-center gap-2 flex-1 justify-end">
+          {ttStatus && ttStatus.accounts.length > 0 && (
+            <select
+              value={accountFilter}
+              onChange={(e) => setAccountFilter(e.target.value)}
+              aria-label="Filter by TikTok account"
+              className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+            >
+              <option value="all">All Accounts</option>
+              <option value="unassigned">Unassigned</option>
+              {ttStatus.accounts.map((acc) => (
+                <option key={acc.openId} value={acc.openId}>
+                  {acc.displayName} ({acc.dailySentCount}/{ttStatus.dailySoftLimit} today)
+                </option>
+              ))}
+            </select>
+          )}
+          <label className="relative min-w-[200px] flex-1 max-w-xs">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search creator, title, caption…"
+              className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-1.5 pl-9 pr-3 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+            />
+          </label>
+        </div>
       </div>
 
       {/* Grid */}
@@ -466,9 +551,59 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
                     <p className="font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
                       {formatBytes(asset.fileSizeBytes)} · {formatShortDate(asset.originalPostedAt || asset.archivedAt)}
                     </p>
+                    {asset.tiktokSentAt && (
+                      <p className="text-[10px] font-semibold text-sky-600 dark:text-sky-400">
+                        Sent to {asset.targetAccountLabel || 'TikTok'} Drafts · {formatShortDate(asset.tiktokSentAt)}
+                      </p>
+                    )}
+                    {asset.tiktokSendStatus === 'error' && asset.tiktokLastError && (
+                      <p className="line-clamp-2 text-[10px] text-red-600 dark:text-red-400">
+                        {asset.tiktokLastError}
+                      </p>
+                    )}
                   </div>
 
                   <div className="space-y-2">
+                    {ttStatus && ttStatus.accounts.length > 0 && (
+                      <select
+                        value={asset.targetAccountId || ''}
+                        onChange={(e) => void handleAssignAccount(asset.id, e.target.value)}
+                        aria-label="Assign target TikTok account"
+                        className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                      >
+                        <option value="">Target account: Auto ({ttStatus.accounts[0]?.displayName})</option>
+                        {ttStatus.accounts.map((acc) => (
+                          <option key={acc.openId} value={acc.openId}>
+                            {acc.displayName} ({acc.dailySentCount}/{ttStatus.dailySoftLimit} today)
+                          </option>
+                        ))}
+                      </select>
+                    )}
+
+                    {asset.fileAvailable && ttStatus && ttStatus.accounts.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={sendingDraftId === asset.id}
+                        onClick={() => void handleSendToTikTokDraft(asset)}
+                        className="accent-btn flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold disabled:opacity-60"
+                      >
+                        {sendingDraftId === asset.id ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            <span>Sending to Drafts…</span>
+                          </>
+                        ) : (
+                          <>
+                            <Send className="h-3.5 w-3.5" />
+                            <span>
+                              Send to{' '}
+                              {asset.targetAccountLabel || ttStatus.accounts[0]?.displayName || 'TikTok'} Drafts
+                            </span>
+                          </>
+                        )}
+                      </button>
+                    )}
+
                     {asset.fileAvailable && (
                       <button
                         type="button"
@@ -476,7 +611,11 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
                         onClick={() =>
                           prepared ? void handleSharePrepared(asset) : void handlePrepareVideo(asset)
                         }
-                        className="accent-btn flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold disabled:opacity-60"
+                        className={`flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold disabled:opacity-60 ${
+                          ttStatus && ttStatus.accounts.length > 0
+                            ? 'border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-primary)] hover:border-[var(--accent)]'
+                            : 'accent-btn'
+                        }`}
                       >
                         {isPreparing ? (
                           <>

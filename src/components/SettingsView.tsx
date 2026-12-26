@@ -12,10 +12,11 @@ import {
   Puzzle,
   RefreshCw,
   RotateCcw,
+  Send,
   Server,
   Trash2,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { MasteringControls } from './MasteringControls';
 import { ThemeControls } from './ThemeControls';
 import { PATH_TEMPLATE_PRESETS } from '../lib/templates';
@@ -27,6 +28,7 @@ import type {
   StudioSettings,
   SystemStatusResponse,
   ThemeId,
+  TikTokDraftsStatus,
   YouTubeFormat,
   YouTubeQuality,
 } from '../types/instagram';
@@ -95,6 +97,15 @@ export function SettingsView({
   const [cfBusy, setCfBusy] = useState(false);
   const [cfMsg, setCfMsg] = useState<string | null>(null);
   const [cleanupBusy, setCleanupBusy] = useState(false);
+  const [ttStatus, setTtStatus] = useState<TikTokDraftsStatus | null>(null);
+  const [showTtSetup, setShowTtSetup] = useState(false);
+  const [ttClientKey, setTtClientKey] = useState('');
+  const [ttClientSecret, setTtClientSecret] = useState('');
+  const [ttBusy, setTtBusy] = useState(false);
+  const [ttConnecting, setTtConnecting] = useState(false);
+  const [ttMsg, setTtMsg] = useState<string | null>(null);
+  const [copiedTtUri, setCopiedTtUri] = useState(false);
+  const ttPopupRef = useRef<Window | null>(null);
 
   const loadVaultStatus = useCallback(async () => {
     try {
@@ -155,15 +166,138 @@ export function SettingsView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ olderThanDays: 7 }),
       });
-      const data = (await res.json()) as { deletedCount?: number; freedBytes?: number; error?: string };
+      const data = (await res.json()) as {
+        deletedFiles?: number;
+        deletedCount?: number;
+        freedBytes?: number;
+        error?: string;
+      };
       if (!res.ok) throw new Error(data.error || 'Cleanup failed');
       const freedMb = ((data.freedBytes ?? 0) / (1024 * 1024)).toFixed(1);
-      setCfMsg(`Cleaned ${data.deletedCount ?? 0} posted video file(s), freed ${freedMb} MB (duplicate history kept).`);
+      const removed = data.deletedFiles ?? data.deletedCount ?? 0;
+      setCfMsg(`Cleaned ${removed} posted video file(s), freed ${freedMb} MB (duplicate history kept).`);
       await loadVaultStatus();
     } catch (err) {
       setCfMsg(err instanceof Error ? err.message : 'Cleanup failed');
     } finally {
       setCleanupBusy(false);
+    }
+  };
+
+  const loadTikTokStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/v1/tiktok/oauth/status');
+      if (!res.ok) return;
+      const data = (await res.json()) as TikTokDraftsStatus;
+      setTtStatus(data);
+    } catch {
+      // ignore transient network errors
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadTikTokStatus();
+  }, [loadTikTokStatus]);
+
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      if (ttPopupRef.current && event.source !== ttPopupRef.current) return;
+      const payload = event.data as { type?: string; label?: string; error?: string } | null;
+      if (!payload?.type) return;
+      if (payload.type === 'TIKTOK_OAUTH_SUCCESS') {
+        setTtConnecting(false);
+        setTtMsg(`Connected TikTok account: ${payload.label || 'Ready to receive drafts'}.`);
+        void loadTikTokStatus();
+      } else if (payload.type === 'TIKTOK_OAUTH_ERROR') {
+        setTtConnecting(false);
+        setTtMsg(payload.error || 'TikTok connection failed.');
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [loadTikTokStatus]);
+
+  const activeTtRedirectUri =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}${ttStatus?.callbackPath || '/api/v1/tiktok/oauth/callback'}`
+      : ttStatus?.redirectUri || '';
+
+  const handleCopyTtRedirect = async () => {
+    try {
+      await navigator.clipboard.writeText(activeTtRedirectUri);
+      setCopiedTtUri(true);
+      window.setTimeout(() => setCopiedTtUri(false), 2000);
+    } catch {
+      // ignore clipboard restrictions
+    }
+  };
+
+  const handleSaveTikTokCreds = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!ttClientKey.trim() || !ttClientSecret.trim()) return;
+    setTtBusy(true);
+    setTtMsg(null);
+    try {
+      const res = await fetch('/api/v1/tiktok/oauth/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clientKey: ttClientKey.trim(),
+          clientSecret: ttClientSecret.trim(),
+        }),
+      });
+      const data = (await res.json()) as TikTokDraftsStatus & { error?: string };
+      if (!res.ok) throw new Error(data.error || 'Could not save TikTok keys');
+      setTtStatus(data);
+      setTtClientKey('');
+      setTtClientSecret('');
+      setShowTtSetup(false);
+      setTtMsg('Sandbox credentials saved securely. Tap Connect TikTok Account to link your first account.');
+    } catch (err) {
+      setTtMsg(err instanceof Error ? err.message : 'Failed to save TikTok keys');
+    } finally {
+      setTtBusy(false);
+    }
+  };
+
+  const handleConnectTikTokAccount = async () => {
+    setTtConnecting(true);
+    setTtMsg(null);
+    try {
+      const res = await fetch('/api/v1/tiktok/oauth/url', { credentials: 'include' });
+      const data = (await res.json()) as { url?: string; error?: string };
+      if (!res.ok || !data.url) throw new Error(data.error || 'Could not start TikTok login');
+      const popup = window.open(data.url, 'tiktok_oauth_popup', 'width=560,height=720');
+      if (!popup) {
+        setTtConnecting(false);
+        setTtMsg('Popup blocked — please allow popups for this site and tap Connect again.');
+        return;
+      }
+      ttPopupRef.current = popup;
+      const timer = window.setInterval(() => {
+        if (popup.closed) {
+          window.clearInterval(timer);
+          ttPopupRef.current = null;
+          setTtConnecting(false);
+          void loadTikTokStatus();
+        }
+      }, 600);
+    } catch (err) {
+      setTtConnecting(false);
+      setTtMsg(err instanceof Error ? err.message : 'Failed to open TikTok login');
+    }
+  };
+
+  const handleDisconnectTikTok = async (openId: string) => {
+    setTtMsg(null);
+    try {
+      const res = await fetch(`/api/v1/tiktok/accounts/${encodeURIComponent(openId)}`, { method: 'DELETE' });
+      if (!res.ok) throw new Error('Could not disconnect account');
+      setTtMsg('Account disconnected.');
+      void loadTikTokStatus();
+    } catch (err) {
+      setTtMsg(err instanceof Error ? err.message : 'Disconnect failed');
     }
   };
 
@@ -565,6 +699,138 @@ export function SettingsView({
               </button>
             </div>
           </form>
+        )}
+      </section>
+
+      {/* Multi-Account TikTok Drafts Integration */}
+      <section className="surface-card space-y-3 rounded-xl p-4 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <Send className="h-4 w-4 accent-text" />
+            <div>
+              <h2 className="font-display text-sm font-bold text-[var(--text-primary)]">
+                TikTok Accounts (Send Direct to Drafts)
+              </h2>
+              <p className="text-[11px] text-[var(--text-muted)]">
+                {ttStatus?.configured
+                  ? `${ttStatus.accounts.length} connected account${ttStatus.accounts.length === 1 ? '' : 's'} · Keys stored server-side (${ttStatus.clientKeyMasked})`
+                  : 'Add your TikTok Sandbox Client Key & Secret to send videos straight from Cloud Vault to each account’s Drafts/Inbox.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowTtSetup((v) => !v)}
+              className="rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+            >
+              {showTtSetup ? 'Hide Keys' : ttStatus?.configured ? 'Update Keys' : 'Add Sandbox Keys'}
+            </button>
+            <button
+              type="button"
+              disabled={!ttStatus?.configured || ttConnecting}
+              onClick={() => void handleConnectTikTokAccount()}
+              className="accent-btn inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold disabled:opacity-50"
+            >
+              {ttConnecting ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+              <span>{ttConnecting ? 'Waiting for TikTok…' : 'Connect TikTok Account'}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Portable Redirect URI Display */}
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2">
+          <div className="min-w-0">
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+              Active Callback URL (Paste into TikTok Login Kit → Redirect URI)
+            </p>
+            <p className="truncate font-mono text-[11px] text-[var(--text-primary)]">{activeTtRedirectUri}</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleCopyTtRedirect()}
+            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--accent)]"
+          >
+            {copiedTtUri ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+            <span>{copiedTtUri ? 'Copied' : 'Copy'}</span>
+          </button>
+        </div>
+
+        {ttMsg && <p className="text-[11px] font-medium text-[var(--text-primary)]">{ttMsg}</p>}
+
+        {(showTtSetup || !ttStatus?.configured) && (
+          <form
+            onSubmit={handleSaveTikTokCreds}
+            className="space-y-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3"
+          >
+            <div className="grid gap-2 sm:grid-cols-2">
+              <input
+                type="text"
+                placeholder="TikTok Sandbox Client Key"
+                value={ttClientKey}
+                onChange={(e) => setTtClientKey(e.target.value)}
+                className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
+              />
+              <input
+                type="password"
+                placeholder="TikTok Sandbox Client Secret"
+                value={ttClientSecret}
+                onChange={(e) => setTtClientSecret(e.target.value)}
+                className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
+              />
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[11px] text-[var(--text-muted)]">
+                Stored server-side only in .env and Supabase (mba.credentials) so moving hosts restores them automatically.
+              </p>
+              <button
+                type="submit"
+                disabled={ttBusy || !ttClientKey.trim() || !ttClientSecret.trim()}
+                className="accent-btn inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold disabled:opacity-50"
+              >
+                {ttBusy ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+                <span>{ttBusy ? 'Saving…' : 'Save Sandbox Keys'}</span>
+              </button>
+            </div>
+          </form>
+        )}
+
+        {ttStatus && ttStatus.accounts.length > 0 && (
+          <div className="divide-y divide-[var(--border-hairline)] overflow-hidden rounded-lg border border-[var(--border-hairline)]">
+            {ttStatus.accounts.map((acc) => (
+              <div key={acc.openId} className="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  {acc.avatarUrl ? (
+                    <img
+                      src={acc.avatarUrl}
+                      alt={acc.displayName}
+                      referrerPolicy="no-referrer"
+                      className="h-8 w-8 rounded-full object-cover"
+                    />
+                  ) : (
+                    <span className="flex h-8 w-8 items-center justify-center rounded-full bg-[var(--bg-subtle)] text-[11px] font-bold uppercase text-[var(--text-secondary)]">
+                      {acc.displayName.slice(0, 2)}
+                    </span>
+                  )}
+                  <div className="min-w-0">
+                    <p className="truncate font-semibold text-[var(--text-primary)]">{acc.displayName}</p>
+                    <p className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                      {acc.dailySentCount}/{ttStatus.dailySoftLimit} drafts sent today
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleDisconnectTikTok(acc.openId)}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:border-red-500/40 hover:text-red-500"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  Disconnect
+                </button>
+              </div>
+            ))}
+          </div>
         )}
       </section>
 

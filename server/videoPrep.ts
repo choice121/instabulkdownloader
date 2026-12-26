@@ -243,7 +243,7 @@ export async function preparePropertyVideoAsset(input: {
       currentLabel = '[vout]';
     }
 
-    const args: string[] = ['-y', '-hide_banner', '-threads', '0'];
+    const args: string[] = ['-y', '-hide_banner', '-threads', '2'];
     if (startSec > 0) {
       args.push('-ss', startSec.toFixed(2));
     }
@@ -354,7 +354,7 @@ export async function preparePropertyVideoAsset(input: {
         '-y',
         '-hide_banner',
         '-threads',
-        '0',
+        '2',
         '-i',
         outPath,
         '-map_metadata',

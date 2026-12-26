@@ -28,7 +28,7 @@ Read **[`docs/AI_OPERATIONS_PLAYBOOK.md`](./docs/AI_OPERATIONS_PLAYBOOK.md)** BE
    - **Newest clips:** auto-trims trailing black-canvas realtor business cards/freezes, skips or masks opening burned-in CA location/phone text (`drawbox`), mutes detected realtor speech narration, quarantines `< 11.5s` clean footage or persistent mid-video branding.
    - **Oldest clips:** leaves clean footage unmasked (no unnecessary black box when there is no burned text or outro), applies gentle `hqdn3d=1.2:0.9:3.0:2.2` + `cas=strength=0.30` restoration when `< 900p` or low bitrate (`bpp < 0.06`).
 4. **Always preserve highest safe TikTok quality:**
-   - `1080×1920`, Lanczos scaling (`flags=lanczos`), `libx264`, `-preset fast`, `-threads 0`, `-crf 18`, `-profile:v high`, `-level:v 4.1` (`4.2` for 60fps), `-maxrate 10000k` (`12000k` for 60fps), `-pix_fmt yuv420p`, 2-second GOP, BT.709 tags on SDR sources, `-movflags +faststart`, `48 kHz` stereo AAC at `192k` (`loudnorm=I=-14:TP=-1.5:LRA=11`), `-map_metadata -1`.
+   - `1080×1920`, Lanczos scaling (`flags=lanczos`), `libx264`, `-preset fast`, `-threads 2`, `-crf 18`, `-profile:v high`, `-level:v 4.1` (`4.2` for 60fps), `-maxrate 10000k` (`12000k` for 60fps), `-pix_fmt yuv420p`, 2-second GOP, BT.709 tags on SDR sources, `-movflags +faststart`, `48 kHz` stereo AAC at `192k` (`loudnorm=I=-14:TP=-1.5:LRA=11`), `-map_metadata -1`.
    - Keep the Supabase `45 MB` compact fallback intact (caps video up to `8000k` while preserving `192k` audio).
 
 ## 4. Schedule, Pricing & Hashtag Guardrails

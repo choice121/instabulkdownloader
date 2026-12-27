@@ -273,11 +273,6 @@ export async function preparePropertyVideoAsset(input: {
     const hasUsableFont = Boolean(resolvedFonts.primary && fs.existsSync(resolvedFonts.primary));
     const isInfoCard = input.plan.postType === 'info_awareness';
 
-    // If source clip showed opening lower-third text risk on a tour, anchor an opaque frosted dark card for first 6.5s
-    if (!isInfoCard && guard.coverOpeningLowerThird && input.plan.burnOverlay) {
-      toneFilters.push(`drawbox=x=70:y=1385:w=940:h=345:color=black@0.88:t=fill:enable='lt(t,6.5)'`);
-    }
-
     if (isInfoCard && hasUsableFont) {
       const infoThemes: Record<
         string,

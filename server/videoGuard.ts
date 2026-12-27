@@ -137,22 +137,17 @@ export async function inspectSourceVideoForSafety(input: {
   const openingTextRisk = Boolean(hasLowerThirdRealtorBanner || hasTopPinRealtorCaption || outroDetected);
 
   let headCutSec: number | null = null;
-  let coverOpeningLowerThird = false;
+  const coverOpeningLowerThird = false;
 
   const usableEnd = outroCutSec ?? dur;
   if (openingTextRisk) {
     if (hasLowerThirdRealtorBanner) {
-      const cutTarget = earlyScenes.find((t) => t >= 1.8 && t <= 5.0);
-      if (cutTarget && usableEnd - (cutTarget + 0.15) >= 16) {
+      const cutTarget = earlyScenes.find((t) => t >= 1.8 && t <= 4.5);
+      if (cutTarget && usableEnd - (cutTarget + 0.15) >= 18) {
         headCutSec = Number((cutTarget + 0.15).toFixed(2));
-        notes.push(`Skipped opening stamped exterior clip cleanly at scene cut (${headCutSec}s).`);
-      } else if (usableEnd >= 24) {
-        headCutSec = 3.2;
-        coverOpeningLowerThird = true;
-        notes.push('Trimmed opening 3.2s + armed opaque lower-third intro shield.');
+        notes.push(`Skipped opening exterior shot cleanly at scene cut (${headCutSec}s, boxless).`);
       } else {
-        coverOpeningLowerThird = true;
-        notes.push('Armed opaque lower-third intro shield on first 6.5s.');
+        notes.push('California source clip kept clean without lower-third dark cover box.');
       }
     } else if (hasTopPinRealtorCaption && usableEnd >= 24) {
       headCutSec = 5.6;

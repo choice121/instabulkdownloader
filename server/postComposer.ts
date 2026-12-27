@@ -12,6 +12,45 @@ import { isSupabaseConfigured } from './supabaseSync';
 export const MAX_DAILY_POSTS_PER_ACCOUNT = 5;
 export const DEFAULT_SCHEDULE_TIMEZONE = 'America/Chicago';
 
+// Permanent source blocklist: owner already posted clips from @therealtyinfluence_htx (36 posts)
+export const BLOCKED_SOURCE_HANDLES = new Set(['therealtyinfluence_htx']);
+
+export function isBlockedSourceHandle(handleOrUrl: string): boolean {
+  const clean = String(handleOrUrl || '')
+    .toLowerCase()
+    .replace(/^https?:\/\/(?:www\.)?instagram\.com\//, '')
+    .replace(/^@/, '')
+    .split(/[/?#]/)[0]
+    .trim();
+  return BLOCKED_SOURCE_HANDLES.has(clean);
+}
+
+export const RENTAGAIN_SECOND_CHANCE_CITIES = [
+  'Dallas',
+  'Houston',
+  'San Antonio',
+  'Fort Worth',
+  'Austin',
+  'Charlotte',
+  'Oklahoma City',
+  'Columbus',
+  'Cleveland',
+  'Cincinnati',
+];
+
+const VALUE_TIER_PRICING: Record<string, { p2: number; p3: number; p33: number; p4: number; exec: number }> = {
+  'Cleveland': { p2: 895, p3: 1095, p33: 1225, p4: 1275, exec: 1395 },
+  'Cincinnati': { p2: 950, p3: 1150, p33: 1295, p4: 1350, exec: 1450 },
+  'Oklahoma City': { p2: 975, p3: 1195, p33: 1350, p4: 1375, exec: 1495 },
+  'Columbus': { p2: 1050, p3: 1275, p33: 1425, p4: 1450, exec: 1595 },
+  'San Antonio': { p2: 1050, p3: 1275, p33: 1425, p4: 1450, exec: 1575 },
+  'Houston': { p2: 1075, p3: 1295, p33: 1450, p4: 1495, exec: 1595 },
+  'Fort Worth': { p2: 1095, p3: 1350, p33: 1495, p4: 1550, exec: 1650 },
+  'Austin': { p2: 1195, p3: 1450, p33: 1595, p4: 1650, exec: 1795 },
+  'Charlotte': { p2: 1225, p3: 1495, p33: 1650, p4: 1695, exec: 1795 },
+  'Dallas': { p2: 1250, p3: 1550, p33: 1695, p4: 1750, exec: 1850 },
+};
+
 export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
   {
     city: 'Oklahoma City',
@@ -476,17 +515,80 @@ const EMOJI_CTA_POOL = [
 ];
 
 const SECOND_CHANCE_BRIDGE_POOL = [
-  'All rental backgrounds reviewed',
-  'Flexible screening available',
-  'Past lease hurdles considered',
-  'Credit or rental concerns? Text us',
+  'Second-chance homes available',
+  'Dedicated fresh-start homes',
+  'Rental homes — hurdles accepted',
+  'Flexible rental history accepted',
 ];
 
 const SECOND_CHANCE_CAPTION_POOL = [
-  'All rental histories and credit backgrounds are reviewed privately — evictions, broken leases, or past denials are welcome to inquire.',
-  'Dealing with past rental hurdles, broken leases, or credit challenges? Flexible screening is available across multiple cities.',
-  'Everyone has a different rental story. Past credit challenges, evictions, or limited rental history are considered privately.',
-  'Looking for second-chance rental screening? Reach out privately with your target location, budget, and timeline.',
+  'Dedicated second-chance options accept past evictions and broken leases across Texas, Charlotte, OKC, and Ohio.',
+  'We maintain dedicated rental homes for eviction histories, broken leases, and credit rebuilds — direct options open now.',
+  'Past eviction or broken lease on your record? Dedicated second-chance options accept those situations across TX, NC, OKC, and OH.',
+  'No guessing — dedicated second-chance housing options are open for past evictions, broken leases, and fresh starts.',
+];
+
+const INFO_AWARENESS_THEMES: Array<{
+  title: string;
+  bullets: string[];
+  captionHook: string;
+  tags: string[];
+}> = [
+  {
+    title: 'Evictions & Broken Leases Accepted',
+    bullets: [
+      'Dedicated second-chance homes open now',
+      'Texas, Charlotte, OKC & Ohio metros',
+      'Direct options for credit rebuilds too',
+    ],
+    captionHook:
+      'Evictions and broken leases are accepted through our dedicated second-chance rental options in Dallas, Houston, San Antonio, Austin, Charlotte, Oklahoma City, Columbus, Cleveland, and Cincinnati.',
+    tags: ['#SecondChanceHousing', '#EvictionFriendly', '#BrokenLeaseHelp', '#SecondChanceRentals', '#FreshStartRentals'],
+  },
+  {
+    title: 'Dedicated Options For Fresh Starts',
+    bullets: [
+      'Built for past eviction history',
+      'Broken lease backgrounds accepted',
+      'Multiple bedrooms & metro areas open',
+    ],
+    captionHook:
+      'We do not guess on past evictions — dedicated second-chance options accept eviction and broken-lease backgrounds across TX, Charlotte, OKC, and OH.',
+    tags: ['#SecondChanceLeasing', '#EvictionFriendlyHomes', '#HoustonRentals', '#DallasRentals', '#FlexibleLease'],
+  },
+  {
+    title: 'Ready To Move After A Broken Lease?',
+    bullets: [
+      'Have income proof ready to go',
+      'Know your target city & bedrooms',
+      'Share your preferred move-in date',
+    ],
+    captionHook:
+      'Moving forward after an eviction or broken lease? Dedicated housing options are open across Texas, Charlotte, Oklahoma City, Columbus, Cleveland, and Cincinnati.',
+    tags: ['#BrokenLeaseRentals', '#SecondChanceHousing', '#CharlotteRentals', '#OKCRentals', '#FreshStartRentals'],
+  },
+  {
+    title: 'Drop Your City Below',
+    bullets: [
+      'Dallas · Houston · San Antonio · Austin',
+      'Charlotte · Oklahoma City',
+      'Columbus · Cleveland · Cincinnati',
+    ],
+    captionHook:
+      'Dedicated second-chance options accept past evictions and broken leases in TX, Charlotte, OKC, and Ohio. Comment your city below or reach out via the link in our profile.',
+    tags: ['#SecondChanceRentals', '#ColumbusRentals', '#ClevelandRentals', '#CincinnatiRentals', '#SecondChanceHousing'],
+  },
+  {
+    title: 'Real Second-Chance Housing Is Open',
+    bullets: [
+      'Eviction & broken-lease options ready',
+      'Major TX, NC, OK & OH cities covered',
+      'Reach out with your city & timeline',
+    ],
+    captionHook:
+      'Past eviction or broken lease? Dedicated second-chance options accept those histories across Dallas, Houston, Fort Worth, Charlotte, OKC, and Ohio.',
+    tags: ['#EvictionFriendly', '#FlexibleRentals', '#AustinRentals', '#SanAntonioRentals', '#SecondChanceLeasing'],
+  },
 ];
 
 const FB_TRUST_SIGNALS = [
@@ -627,8 +729,8 @@ export function parsePropertySpecsFromCaption(sourceCaption: string): ParsedProp
   };
 }
 
-function roundToMeaningfulRent(price: number): number {
-  const clamped = Math.max(1095, price);
+function roundToMeaningfulRent(price: number, minFloor = 1095): number {
+  const clamped = Math.max(minFloor, price);
   const rounded25 = Math.round(clamped / 25) * 25;
   // Slightly prefer classic *95 / *75 / *50 / *25 rental price endings
   return rounded25 % 100 === 0 ? rounded25 - 5 : rounded25;
@@ -639,47 +741,53 @@ export function defaultPriceForMarket(
   beds: number,
   baths: number,
   postType: PropertyPostType,
-  specs?: ParsedPropertySpecs
+  specs?: ParsedPropertySpecs,
+  pricingTier: 'standard' | 'value' = 'standard'
 ): number {
-  if (postType === 'executive') return market.executivePrice;
-  let price = market.defaultPrice2x2;
-  if (beds >= 4) price = market.defaultPrice4x2;
-  else if (beds === 3 && baths >= 3) price = market.defaultPrice3x3;
-  else if (beds >= 3) price = market.defaultPrice3x2;
+  const valuePreset = pricingTier === 'value' ? VALUE_TIER_PRICING[market.city] : undefined;
+  if (postType === 'executive') return valuePreset ? valuePreset.exec : market.executivePrice;
+
+  let price = valuePreset ? valuePreset.p2 : market.defaultPrice2x2;
+  if (beds >= 4) price = valuePreset ? valuePreset.p4 : market.defaultPrice4x2;
+  else if (beds === 3 && baths >= 3) price = valuePreset ? valuePreset.p33 : market.defaultPrice3x3;
+  else if (beds >= 3) price = valuePreset ? valuePreset.p3 : market.defaultPrice3x2;
+
+  const base3x2 = valuePreset ? valuePreset.p3 : market.defaultPrice3x2;
+  const base4x2 = valuePreset ? valuePreset.p4 : market.defaultPrice4x2;
 
   // Adjust for 1-bath 3+ bed homes (extra realistic discount on rare 4bd/1ba layouts)
   if (beds >= 4 && baths === 1) {
-    price -= market.defaultPrice4x2 >= 2000 ? 275 : 225;
+    price -= base4x2 >= 1800 ? 250 : 175;
   } else if (beds >= 3 && baths === 1) {
-    price -= market.defaultPrice3x2 >= 1750 ? 175 : 125;
+    price -= base3x2 >= 1650 ? 150 : 100;
   }
 
   // Adjust for 5+ bedrooms capped to 4-bed display
   if (specs?.rawBeds && specs.rawBeds >= 5) {
-    price += 175;
+    price += pricingTier === 'value' ? 125 : 175;
   }
 
   // Adjust for larger interior square footage so big homes don't look suspiciously underpriced
   if (specs?.sqft) {
-    if (specs.sqft >= 2000) price += 200;
-    else if (specs.sqft >= 1400 && beds <= 2) price += 150;
-    else if (specs.sqft >= 1400 && beds >= 3) price += 100;
+    if (specs.sqft >= 2000) price += pricingTier === 'value' ? 125 : 200;
+    else if (specs.sqft >= 1400 && beds <= 2) price += pricingTier === 'value' ? 100 : 150;
+    else if (specs.sqft >= 1400 && beds >= 3) price += pricingTier === 'value' ? 75 : 100;
   }
 
   // Mild realistic tiering for acreage / custom build / big yard / pool / manufactured
   if (specs?.hasAcreage || specs?.isCustom) {
-    price += specs.hasAcreage && specs.isCustom ? 200 : 125;
+    price += specs.hasAcreage && specs.isCustom ? 150 : 100;
   } else if (specs?.hasBigYard) {
     price += 50;
   }
   if (specs?.hasPool) {
-    price += 125;
+    price += 100;
   }
   if (specs?.isManufactured && !(specs?.rawBeds && specs.rawBeds >= 5)) {
-    price -= 125;
+    price -= 100;
   }
 
-  return roundToMeaningfulRent(price);
+  return roundToMeaningfulRent(price, pricingTier === 'value' ? 895 : 1095);
 }
 
 async function getRotationState(accountKey: string): Promise<RotationRow> {
@@ -777,20 +885,21 @@ function pickNextFromPool<T extends string>(pool: T[], lastValue: string | null 
 }
 
 function resolveAccountGeoPod(accountKey: string, accountLabel?: string): {
-  podId: 'tx_okc' | 'ok_kc' | 'sunbelt_se' | 'all_sunbelt';
+  podId: 'tx_okc' | 'rentagain_sc' | 'sunbelt_se' | 'all_sunbelt';
   preferredOkc: boolean;
+  defaultPricingTier: 'standard' | 'value';
 } {
   const hint = `${accountKey} ${accountLabel || ''}`.toLowerCase();
-  if (/choiceproperties|6b2f394001be4a856c00a007/.test(hint)) {
-    return { podId: 'tx_okc', preferredOkc: false };
-  }
   if (/rentagainwithchoi|6b2fa1f901be4a856c0648e8/.test(hint)) {
-    return { podId: 'ok_kc', preferredOkc: true };
+    return { podId: 'rentagain_sc', preferredOkc: false, defaultPricingTier: 'value' };
+  }
+  if (/choiceproperties|6b2f394001be4a856c00a007/.test(hint)) {
+    return { podId: 'tx_okc', preferredOkc: true, defaultPricingTier: 'standard' };
   }
   if (/choicerentalsolutions|6b2fa15401be4a856c063fdb/.test(hint)) {
-    return { podId: 'sunbelt_se', preferredOkc: false };
+    return { podId: 'sunbelt_se', preferredOkc: false, defaultPricingTier: 'standard' };
   }
-  return { podId: 'all_sunbelt', preferredOkc: false };
+  return { podId: 'all_sunbelt', preferredOkc: false, defaultPricingTier: 'standard' };
 }
 
 function getActiveRotationMarkets(
@@ -802,12 +911,13 @@ function getActiveRotationMarkets(
   const { podId } = resolveAccountGeoPod(accountKey, accountLabel);
 
   let pool: CityMarketPreset[];
-  if (podId === 'tx_okc') {
-    pool = sunbeltSafe.filter((m) => m.geoPod === 'tx_okc' || m.city === 'Oklahoma City');
-  } else if (podId === 'ok_kc') {
-    pool = sunbeltSafe.filter((m) => m.geoPod === 'ok_kc');
+  if (podId === 'rentagain_sc') {
+    // Dedicated Second-Chance lane: TX big cities + Charlotte + OKC + Columbus/Cleveland/Cincinnati
+    pool = APPROVED_CITY_MARKETS.filter((m) => RENTAGAIN_SECOND_CHANCE_CITIES.includes(m.city));
+  } else if (podId === 'tx_okc') {
+    pool = sunbeltSafe.filter((m) => m.geoPod === 'tx_okc' || m.state === 'OK');
   } else if (podId === 'sunbelt_se') {
-    pool = sunbeltSafe.filter((m) => m.geoPod === 'sunbelt_se');
+    pool = sunbeltSafe.filter((m) => m.geoPod === 'sunbelt_se' || m.city === 'Kansas City');
   } else {
     pool = sunbeltSafe;
   }
@@ -1017,14 +1127,16 @@ export function validatePropertyPostPlan(
     }
   }
 
-  if (!plan.city.trim() || !plan.state.trim()) {
-    issues.push('City and State are required.');
-  }
-  if (!Number.isFinite(plan.priceMonthly) || plan.priceMonthly <= 0) {
-    issues.push('Monthly rent price is required.');
-  }
-  if (!/\b(?:rental|apartment|available|properties|homes)\b/i.test(overlayLower)) {
-    issues.push('Overlay must include a search keyword ("rental", "apartment", or "available").');
+  if (plan.postType !== 'info_awareness') {
+    if (!plan.city.trim() || !plan.state.trim()) {
+      issues.push('City and State are required.');
+    }
+    if (!Number.isFinite(plan.priceMonthly) || plan.priceMonthly <= 0) {
+      issues.push('Monthly rent price is required.');
+    }
+    if (!/\b(?:rental|apartment|available|properties|homes)\b/i.test(overlayLower)) {
+      issues.push('Overlay must include a search keyword ("rental", "apartment", or "available").');
+    }
   }
   if (plan.style !== 'facebook_stripped' && !/\b(?:profile|bio)\b/i.test(captionLower)) {
     issues.push('Caption must redirect viewers to the number in your profile/bio.');
@@ -1046,6 +1158,72 @@ export function validatePropertyPostPlan(
   return { passed: issues.length === 0, issues };
 }
 
+export async function generateInfoAwarenessPlan(input: {
+  accountKey?: string;
+  accountLabel?: string;
+  themeIndex?: number;
+  city?: string;
+  state?: string;
+}): Promise<PropertyPostPlan> {
+  const accountKey = input.accountKey || 'rentagainwithchoi';
+  const now = Date.now();
+  const idx = Math.abs(input.themeIndex ?? Math.floor(now / 86_400_000)) % INFO_AWARENESS_THEMES.length;
+  const theme = INFO_AWARENESS_THEMES[idx];
+  const ctaLine = CTA_WORDING_POOL[idx % CTA_WORDING_POOL.length];
+  const pinnedComment =
+    'Dedicated second-chance housing options accept past evictions and broken leases in Dallas, Houston, San Antonio, Fort Worth, Austin, Charlotte, OKC, Columbus, Cleveland, and Cincinnati. Tap our profile link with your city, bedrooms, and move-in date.';
+  const fullCaption = [theme.captionHook, ctaLine, theme.tags.join(' ')].join('\n');
+
+  const plan: PropertyPostPlan = {
+    postType: 'info_awareness',
+    style: 'reach_v2',
+    intentMode: 'second_chance',
+    pricingTier: 'value',
+    geoPod: 'rentagain_sc',
+    infoCardTitle: theme.title,
+    infoCardBullets: theme.bullets,
+    city: input.city || 'Multi-City',
+    state: input.state || 'US',
+    neighborhood: '',
+    beds: 0,
+    baths: 0,
+    priceMonthly: 0,
+    isIllustrativePrice: false,
+    layout: 'A',
+    overlayTopLines: [theme.title],
+    overlayBottomLines: theme.bullets,
+    // Keep property-tour overlay compliance clean while card renderer draws infoCardTitle/Bullets directly
+    overlayBlock: 'Second-chance housing options available across TX, Charlotte, OKC, and Ohio',
+    bridgeLine: 'Second-chance options open',
+    captionLine1: theme.captionHook,
+    ctaLine,
+    hashtags: theme.tags,
+    fullCaption,
+    pinnedComment,
+    facebookCaption: fullCaption,
+    locationTag: 'Texas, North Carolina, Oklahoma & Ohio',
+    trimStartSec: 0,
+    trimEndSec: null,
+    coverOffsetMs: 2500,
+    burnOverlay: true,
+    muteAudio: false,
+    refreshFingerprint: true,
+    speedFactor: 1.0,
+    zoomCropFactor: 1.04,
+    mirrorVideo: false,
+    audioRemixMode: 'library_music',
+    compliancePassed: true,
+    complianceIssues: [],
+    reviewStatus: 'draft',
+    updatedAt: now,
+  };
+
+  const validation = validatePropertyPostPlan(plan);
+  plan.compliancePassed = validation.passed;
+  plan.complianceIssues = validation.issues;
+  return plan;
+}
+
 export async function generatePropertyPostPlan(input: {
   accountKey?: string;
   accountLabel?: string;
@@ -1058,6 +1236,7 @@ export async function generatePropertyPostPlan(input: {
   postType?: PropertyPostType;
   style?: PropertyPostStyle;
   intentMode?: PropertyIntentMode;
+  pricingTier?: 'standard' | 'value';
   slotIndexInDay?: number;
   layout?: OverlayLayoutCode;
   sourceCaption?: string;
@@ -1092,6 +1271,7 @@ export async function generatePropertyPostPlan(input: {
           : 'discovery';
 
   const pod = resolveAccountGeoPod(accountKey, input.accountLabel);
+  const pricingTier: 'standard' | 'value' = input.pricingTier || pod.defaultPricingTier;
 
   // Pick approved market anchored to account geo-pod
   let market = findCityMarket(input.city, input.state);
@@ -1108,7 +1288,7 @@ export async function generatePropertyPostPlan(input: {
   const hasExplicitPrice = Number.isFinite(Number(input.priceMonthly)) && Number(input.priceMonthly) > 0;
   const priceMonthly = hasExplicitPrice
     ? Math.round(Number(input.priceMonthly))
-    : defaultPriceForMarket(market, beds, baths, postType, parsedSpecs);
+    : defaultPriceForMarket(market, beds, baths, postType, parsedSpecs, pricingTier);
 
   const layout: OverlayLayoutCode =
     input.layout && OVERLAY_LAYOUTS.includes(input.layout)
@@ -1201,6 +1381,7 @@ export async function generatePropertyPostPlan(input: {
     postType,
     style,
     intentMode: resolvedIntent,
+    pricingTier,
     geoPod: pod.podId,
     city: market.city,
     state: market.state,
@@ -1254,6 +1435,23 @@ export async function generatePropertyPostPlan(input: {
 }
 
 export function rebuildPlanText(plan: PropertyPostPlan): PropertyPostPlan {
+  if (plan.postType === 'info_awareness') {
+    const cleanTags = (plan.hashtags || []).slice(0, 5);
+    const fullCaption = [plan.captionLine1, plan.ctaLine, cleanTags.join(' ')].filter(Boolean).join('\n');
+    const next: PropertyPostPlan = {
+      ...plan,
+      intentMode: 'second_chance',
+      pricingTier: 'value',
+      hashtags: cleanTags,
+      fullCaption,
+      facebookCaption: fullCaption,
+      updatedAt: Date.now(),
+    };
+    const v = validatePropertyPostPlan(next);
+    next.compliancePassed = v.passed;
+    next.complianceIssues = v.issues;
+    return next;
+  }
   const intentMode: 'discovery' | 'second_chance' =
     plan.intentMode === 'second_chance' ? 'second_chance' : 'discovery';
   const overlay = buildOverlayLines({

@@ -577,7 +577,7 @@ export interface CloudVaultAsset {
   postPlan?: PropertyPostPlan | null;
 }
 
-export type PropertyPostType = 'standard' | 'executive' | 'reach';
+export type PropertyPostType = 'standard' | 'executive' | 'reach' | 'info_awareness';
 export type PropertyPostStyle = 'reach_v2' | 'emoji_c' | 'facebook_stripped';
 export type PropertyIntentMode = 'auto_3_plus_2' | 'discovery' | 'second_chance';
 export type OverlayLayoutCode = 'A' | 'B' | 'C' | 'D';
@@ -620,6 +620,9 @@ export interface PropertyPostPlan {
   postType: PropertyPostType;
   style: PropertyPostStyle;
   intentMode?: 'discovery' | 'second_chance';
+  pricingTier?: 'standard' | 'value';
+  infoCardTitle?: string;
+  infoCardBullets?: string[];
   geoPod?: string;
   city: string;
   state: string;

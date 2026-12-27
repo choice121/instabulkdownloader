@@ -24,16 +24,15 @@ This manual trains **any AI coding agent or operator** to run, maintain, edit, p
 | `mba.bookmarks` | Saved creator handles |
 | `mba.downloaded` | Permanent duplicate-prevention log |
 
-### Active Publishing Channels & Default Source
-- **Default Instagram Source:** `https://www.instagram.com/erikvazquezrealestate`
-- **Processing Direction:** **Oldest → Newest** (`sort: "oldest_source"`) so older untouched house tours are exhausted cleanly before repeating or touching brand-new realtor-stamped posts.
-- **Buffer Free Tier Cap:** Maximum **10 queued posts per channel** (2 full days ahead at 5/day/account).
+### Active Publishing Channels, Sources & Blocklist
+- **Permanent Source Blocklist (`BLOCKED_SOURCE_HANDLES`):** **`@therealtyinfluence_htx`** (`36` posts, Houston) — **NEVER** scrape, download, save, or schedule anything from it.
+- **Buffer Free Tier Cap:** Maximum **10 queued posts per channel** (2–3 days ahead at `3/day/account`).
 
-| TikTok Handle | Buffer Channel ID | Geo-Pod | OKC Weight | Daily Slot Stagger |
-| :--- | :--- | :--- | :--- | :--- |
-| `choiceproperties0` | `6b2f394001be4a856c00a007` | `tx_okc` | No | `+0 min` |
-| `rentagainwithchoi` | `6b2fa1f901be4a856c0648e8` | `ok_kc` | **Yes** (`okc_counter < 2`) | `+20 min` |
-| `choicerentalsolutions1` | `6b2fa15401be4a856c063fdb` | `sunbelt_se` | No | `+40 min` |
+| TikTok Handle | Buffer Channel ID | Geo-Pod & Target Markets | Sources & Direction | Daily Mix & Pricing | Stagger |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `rentagainwithchoi` | `6b2fa1f901be4a856c0648e8` | `rentagain_sc` — Dallas, Houston, San Antonio, Fort Worth, Austin, Charlotte, OKC, Columbus, Cleveland, Cincinnati | `@therealtyinfluence_atx` (`56`) + `@therealtyinfluence` (`57`), **`newest_source`** (`1080×1920` VP9; skip `$700k+` mansions) | **`2 Property Tours + 1 info_awareness`**, **Value Tier (`$895+`)** | `+20 min` |
+| `choiceproperties0` | `6b2f394001be4a856c00a007` | `tx_okc` — OK (OKC weighted) + TX normal discovery | `@erikvazquezrealestate`, **`oldest_source`** | `3 discovery`, **Standard (`$1,095+`)** | `+0 min` |
+| `choicerentalsolutions1` | `6b2fa15401be4a856c063fdb` | `sunbelt_se` — SE / Sunbelt + Kansas City | `@erikvazquezrealestate`, **`oldest_source`** | `2 discovery + 1 second_chance`, **Standard (`$1,095+`)** | `+40 min` |
 
 ### Key Server Modules
 | File | Responsibility |
@@ -71,13 +70,12 @@ Each account publishes up to **`MAX_DAILY_POSTS_PER_ACCOUNT = 5`** posts per loc
 - `computeNextSpacedSlot()` enforces `minLeadMs = 15 min` and `minGapMs = 2.0 hours` on the same account.
 - **Never** pile two sibling accounts at the exact same timestamp; always pass `staggerMinutes: (idx * 20) % 60`.
 
-### Why 3+2 Discovery + Second-Chance Works
-- **Slots 0–2 (`discovery`):** Pure house-tour hook for broad FYP reach & saves. Overlay + main caption contain **zero** eviction/credit/denial language; flexible-screening context lives ONLY in `pinnedComment`.
-- **Slots 3–4 (`second_chance`):** Evening/night high-intent renters searching TikTok directly. Overlay stays clean (safe bridge like `"Flexible screening available"` or `"All rental backgrounds reviewed"` — **never** `"eviction / broken lease / bad credit"` burned into pixels), main caption includes calm, compliant private-review inquiry copy, and Slot 5 switches to `#SecondChance*` / `#Flexible*` search tags.
+### Intent Cadence & Confident Second-Chance Tone
+- **`@choiceproperties0` / `@choicerentalsolutions1` (3+2 / 2+1 Discovery + Second-Chance):** Daytime discovery tours keep eviction/credit language ONLY in `pinnedComment`; evening second-chance posts add compliant acceptance copy in the caption + `#SecondChance*` / `#Flexible*` Slot 5 tags while keeping pixel overlays clean.
+- **`@rentagainwithchoi` (`2 Tours + 1 info_awareness`):** Two `1080×1920` property walkthrough tours per day + one evening **`info_awareness`** dark frosted text card (`"Evictions & Broken Leases Accepted"`, `"Dedicated Options For Fresh Starts"`). All second-chance copy uses a **direct, confident acceptance stance** (*"Dedicated second-chance options accept past evictions and broken leases..."* — zero wishy-washy hedging, zero banned guarantee words).
 
 ### Climate-Safe Geo-Pods
-- Cold-winter cities (`Cleveland`, `Columbus`, `Cincinnati`, `St. Louis`, `Louisville`, `Lexington`, `Minneapolis`) are flagged `manualOnly: true` so sunny California exterior walkthroughs never get labeled as snowy Midwest cities automatically.
-- Keep each account inside its non-overlapping pod (`tx_okc`, `ok_kc`, `sunbelt_se`) unless the user explicitly chooses a city manually.
+- Cold-winter northern metros (`Cleveland`, `Columbus`, `Cincinnati`) are automatically included ONLY inside `@rentagainwithchoi`'s dedicated `rentagain_sc` second-chance lane (`RENTAGAIN_SECOND_CHANCE_CITIES`) alongside TX metros, Charlotte, and OKC, while `manualOnly: true` keeps unrequested northern cities (`St. Louis`, `Louisville`, `Lexington`, `Minneapolis`) out of sibling discovery rotation.
 
 ---
 
@@ -136,19 +134,13 @@ Always extract specs from `asset.caption` via `parsePropertySpecsFromCaption()` 
 - **Bedroom clamp:** displays as `2`, `3`, or `4` (`rawBeds >= 5` is remembered for pricing bump!).
 - **Bathroom clamp:** rounds to `1`, `2`, or `3`.
 
-### Pricing Formula (`defaultPriceForMarket(market, beds, baths, postType, specs)`)
-1. Start from city market base: `defaultPrice2x2`, `defaultPrice3x2`, `defaultPrice3x3`, `defaultPrice4x2` (or `executivePrice` for `postType: 'executive'`).
-2. **1-bath discount (3+ bed):** `-$175` if `market.defaultPrice3x2 >= 1750`, else `-$125`.
-3. **5+ bedroom bump:** `+$175` when `specs.rawBeds >= 5`.
-4. **Square footage tiers:**
-   - `>= 2000 sqft`: `+$200`
-   - `1400–1999 sqft` and `beds <= 2`: `+$150`
-   - `1400–1999 sqft` and `beds >= 3`: `+$100`
-5. **Property character adjustments:**
-   - Acreage or custom home: `+$125`
-   - Else big/large/huge yard: `+$50`
-   - Manufactured/mobile home (unless 5+ bed): `-$50`
-6. **Rounding (`roundToMeaningfulRent()`):** floor at `$1,095`, round to nearest `$25`, map `*00` endings → `*95` (e.g., `$1,400` → `$1,395`, `$1,500` → `$1,495`, `$1,850` → `$1,850`).
+### Pricing Formula (`defaultPriceForMarket(market, beds, baths, postType, specs, pricingTier)`)
+1. **Tier selection:** `value` tier (`@rentagainwithchoi` second-chance lane via `VALUE_TIER_PRICING`, floor `$895`) vs `standard` tier (`@choiceproperties0` & `@choicerentalsolutions1`, floor `$1,095`). Value-Tier markets: Cleveland `$895+`, Cincinnati `$950+`, OKC `$975+`, Columbus/San Antonio `$1,050+`, Houston `$1,075+`, Fort Worth `$1,095+`, Austin `$1,195+`, Charlotte `$1,225+`, Dallas `$1,250+`.
+2. **1-bath discount (3+ bed):** `-$100` to `-$250` depending on bed/market tier.
+3. **5+ bedroom bump:** `+$125` (`value`) / `+$175` (`standard`) when `specs.rawBeds >= 5`.
+4. **Square footage tiers:** `+$75` to `+$200` depending on beds, sqft (`>= 1400` / `>= 2000`), and tier.
+5. **Property character adjustments:** Acreage/custom (`+$100–$150`), big yard (`+$50`), pool (`+$100`), manufactured (`-$100` unless 5+ bed).
+6. **Rounding (`roundToMeaningfulRent()`):** floor at `$895` (`value`) or `$1,095` (`standard`), round to nearest `$25`, map `*00` endings → `*95`. Never label lower prices with banned discount words (`"cheap"`, `"affordable"`, `"below market"`).
 
 > **Critical consistency rule:** Whenever price, beds, baths, or city changes on an already-scheduled post, you **MUST** rebuild the plan text, re-render the video from raw (`useRaw: true`), and replace the Buffer post atomically (create new → verify → delete old). Never edit only the Buffer caption while leaving an old price burned into the video!
 
@@ -166,8 +158,8 @@ Every clip goes through `preparePropertyVideoAsset()` (`server/videoPrep.ts`) **
 ### Handling NEWEST Clips (Realtor Outro Cards, Burned Text & Voiceovers)
 `inspectSourceVideoForSafety()` (`server/videoGuard.ts`) automatically runs:
 1. **Trailing Realtor Outro Auto-Trim:** scans the tail window with `blackdetect` (top 24% black canvas typical of DRE business cards) + `freezedetect` and hard-cuts before the outro begins.
-2. **Opening Burned-Text Shield:** checks explicit realtor caption signatures (`02362184`, `559-917-0085`, `downtown realty`, `listing courtesy`, `erik vazquez`, `dre #`). Either cleanly cuts at the first interior scene transition (`1.8–5.0s`) or arms an opaque frosted lower-third shield (`drawbox=x=70:y=1385:w=940:h=345:color=black@0.88:enable='lt(t,6.5)'`) ONLY when a realtor signature is detected (never blindly on city keywords alone).
-3. **Speech Narration Mute Guard:** if realtor signatures exist on an audio clip, bandpass `280–3000 Hz` `silencedetect` detects voiceover cadence (`>= 4` pauses) and auto-mutes narration so California "for sale" audio never plays.
+2. **Opening Burned-Text Shield:** distinguishes `hasLowerThirdRealtorBanner` (`02362184`, `559-917-0085`, `downtown realty`, `listing courtesy`, `erik vazquez`, `dre #`) from `hasTopPinRealtorCaption` (`therealtyinfluence`, `now selling`, TX suburbs). Lower-third realtor clips cut at `1.8–5.0s` or arm `drawbox` first `6.5s`; top-pin clips cleanly trim `5.6s` with **zero black cover boxes**.
+3. **Speech Narration Mute Guard:** if realtor signatures exist on an audio clip, bandpass `280–3000 Hz` `silencedetect` detects voiceover cadence (`>= 4` pauses) and replaces narration with CC0 `library_music`.
 4. **Quarantine Gate:** blocks upload if remaining clean walkthrough is `< 11.5s`.
 5. **Post-Render Tail Audit (`verifyPreparedVideoSafety`):** re-scans the final `1.8s` of the rendered MP4 for black/frozen frames and blocks upload if anything slipped through (`< 11s` also blocked).
 
@@ -307,4 +299,4 @@ main().catch((e) => { console.error(e); process.exit(1); });
 - **URL-Free Replies:** `buildCompliantSuggestedReply()` (`server/bufferService.ts`) rotates natural human-sounding phrasings referencing `"the link in our profile"` / `"our bio link"` — never paste raw `https://` links into public TikTok comments.
 - **Per-Person Review:** Edit drafts inline in `CommentSeoPanel` (`Per-Person Comment Review`). User edits set `editedByUser: true` and are never overwritten on inbox re-sync.
 - **Pin Email Alerts:** Buffer API cannot pin comments. Once `reconcilePublishedBufferPosts()` sees `status === 'sent'`, `pinAlertService.ts` logs the `externalLink` + `pinnedComment` and emails `pollockjames50@gmail.com` via Resend when `RESEND_API_KEY` is configured on the server.
-- **Auto-Refill:** `autoRefillService.ts` stays paused (`autoRefillEnabled: false`) until toggled on in `AutomationControlPanel`.
+- **Auto-Refill:** `autoRefillService.ts` stays paused (`autoRefillEnabled: false`) until the owner inspects the first live `2 + 1` preview batch and toggles it on in `AutomationControlPanel`. Uses `accountLanes` per channel and rejects `@therealtyinfluence_htx`.

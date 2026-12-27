@@ -3,13 +3,48 @@ import { getBufferStatus } from './bufferService';
 import { startCloudAutopilotJob } from './autopilotService';
 import { listCloudVaultAssets, startCloudVaultSaveJob } from './cloudVault';
 import { fetchMediaByTab } from './instagramService';
+import { isBlockedSourceHandle } from './postComposer';
 import { isSupabaseConfigured } from './supabaseSync';
 
 const REFILL_STATE_ID = 'auto_refill_v1';
 
+export interface AccountSourceLane {
+  channelHandle: string;
+  sourceHandles: string[];
+  fetchOrder: 'oldest_source' | 'newest_source';
+  dailyMix: '2_tour_1_info' | '3_discovery' | '2_discovery_1_sc';
+  pricingTier: 'standard' | 'value';
+}
+
+export const DEFAULT_ACCOUNT_LANES: AccountSourceLane[] = [
+  {
+    channelHandle: 'rentagainwithchoi',
+    sourceHandles: ['therealtyinfluence_atx', 'therealtyinfluence'],
+    fetchOrder: 'newest_source',
+    dailyMix: '2_tour_1_info',
+    pricingTier: 'value',
+  },
+  {
+    channelHandle: 'choiceproperties0',
+    sourceHandles: ['erikvazquezrealestate'],
+    fetchOrder: 'oldest_source',
+    dailyMix: '3_discovery',
+    pricingTier: 'standard',
+  },
+  {
+    channelHandle: 'choicerentalsolutions1',
+    sourceHandles: ['erikvazquezrealestate'],
+    fetchOrder: 'oldest_source',
+    dailyMix: '2_discovery_1_sc',
+    pricingTier: 'standard',
+  },
+];
+
 export interface AutoRefillConfig {
   autoRefillEnabled: boolean;
   sourceHandle: string;
+  accountLanes: AccountSourceLane[];
+  blockedSourceHandles: string[];
   minQueuePerChannel: number;
   targetMaxDailyPosts: number;
   lastRunAt: number | null;
@@ -20,10 +55,12 @@ export interface AutoRefillConfig {
 const DEFAULT_REFILL_CONFIG = (): AutoRefillConfig => ({
   autoRefillEnabled: false,
   sourceHandle: 'erikvazquezrealestate',
+  accountLanes: DEFAULT_ACCOUNT_LANES.map((lane) => ({ ...lane, sourceHandles: [...lane.sourceHandles] })),
+  blockedSourceHandles: ['therealtyinfluence_htx'],
   minQueuePerChannel: 4,
   targetMaxDailyPosts: 3,
   lastRunAt: null,
-  lastStatus: 'Idle — click Run Refill Now or enable Auto-Refill.',
+  lastStatus: 'Paused — awaiting owner review of first 2+1 second-chance preview batch.',
   updatedAt: Date.now(),
 });
 
@@ -47,6 +84,12 @@ function getDb(): SupabaseClient<any, string> | null {
   );
 }
 
+function sanitizeSourceHandles(list: string[]): string[] {
+  return list
+    .map((h) => String(h || '').replace(/^@/, '').trim().toLowerCase())
+    .filter((h) => h && !isBlockedSourceHandle(h));
+}
+
 export async function getAutoRefillConfig(): Promise<AutoRefillConfig> {
   const db = getDb();
   if (db) {
@@ -56,9 +99,21 @@ export async function getAutoRefillConfig(): Promise<AutoRefillConfig> {
       .eq('id', REFILL_STATE_ID)
       .maybeSingle();
     if (data?.settings_json && typeof data.settings_json === 'object') {
+      const raw = data.settings_json as Partial<AutoRefillConfig>;
+      const lanes = Array.isArray(raw.accountLanes) && raw.accountLanes.length > 0
+        ? raw.accountLanes.map((lane) => ({
+            ...lane,
+            sourceHandles: sanitizeSourceHandles(lane.sourceHandles || []),
+          }))
+        : DEFAULT_ACCOUNT_LANES.map((lane) => ({ ...lane, sourceHandles: [...lane.sourceHandles] }));
       cachedConfig = {
         ...DEFAULT_REFILL_CONFIG(),
-        ...(data.settings_json as Partial<AutoRefillConfig>),
+        ...raw,
+        sourceHandle: isBlockedSourceHandle(raw.sourceHandle || '')
+          ? 'erikvazquezrealestate'
+          : (raw.sourceHandle || 'erikvazquezrealestate'),
+        accountLanes: lanes,
+        blockedSourceHandles: ['therealtyinfluence_htx'],
       };
       return cachedConfig;
     }
@@ -68,15 +123,44 @@ export async function getAutoRefillConfig(): Promise<AutoRefillConfig> {
 }
 
 export async function updateAutoRefillConfig(
-  patch: Partial<Pick<AutoRefillConfig, 'autoRefillEnabled' | 'sourceHandle' | 'minQueuePerChannel' | 'targetMaxDailyPosts'>>
+  patch: Partial<
+    Pick<
+      AutoRefillConfig,
+      'autoRefillEnabled' | 'sourceHandle' | 'accountLanes' | 'minQueuePerChannel' | 'targetMaxDailyPosts'
+    >
+  >
 ): Promise<AutoRefillConfig> {
   const cur = await getAutoRefillConfig();
+  let nextSourceHandle = cur.sourceHandle;
+  if (typeof patch.sourceHandle === 'string' && patch.sourceHandle.trim()) {
+    const cleaned = patch.sourceHandle.replace(/^@/, '').trim();
+    if (isBlockedSourceHandle(cleaned)) {
+      throw new Error(`Source @${cleaned} is permanently blocked by owner policy.`);
+    }
+    nextSourceHandle = cleaned;
+  }
+
+  let nextLanes = cur.accountLanes;
+  if (Array.isArray(patch.accountLanes) && patch.accountLanes.length > 0) {
+    nextLanes = patch.accountLanes.map((lane) => {
+      const safeSources = sanitizeSourceHandles(lane.sourceHandles || []);
+      if (safeSources.length === 0) {
+        throw new Error(`Lane @${lane.channelHandle} must keep at least one allowed source handle.`);
+      }
+      return {
+        ...lane,
+        channelHandle: lane.channelHandle.replace(/^@/, '').trim().toLowerCase(),
+        sourceHandles: safeSources,
+      };
+    });
+  }
+
   const next: AutoRefillConfig = {
     ...cur,
     ...(typeof patch.autoRefillEnabled === 'boolean' ? { autoRefillEnabled: patch.autoRefillEnabled } : {}),
-    ...(typeof patch.sourceHandle === 'string' && patch.sourceHandle.trim()
-      ? { sourceHandle: patch.sourceHandle.replace(/^@/, '').trim() }
-      : {}),
+    sourceHandle: nextSourceHandle,
+    accountLanes: nextLanes,
+    blockedSourceHandles: ['therealtyinfluence_htx'],
     ...(typeof patch.minQueuePerChannel === 'number'
       ? { minQueuePerChannel: Math.max(1, Math.min(10, Math.round(patch.minQueuePerChannel))) }
       : {}),
@@ -158,9 +242,14 @@ export async function runQueueRefillCheck(options?: { force?: boolean }): Promis
       return { triggered: false, message: msg };
     }
 
-    // First schedule any ready unscheduled videos already in Cloud Vault
+    // First schedule any ready unscheduled videos already in Cloud Vault (excluding permanently blocked sources)
     const readyUnsched = assets.filter(
-      (a) => a.status === 'ready' && a.fileAvailable && !a.scheduledFor && a.mimeType.startsWith('video/')
+      (a) =>
+        a.status === 'ready' &&
+        a.fileAvailable &&
+        !a.scheduledFor &&
+        a.mimeType.startsWith('video/') &&
+        !isBlockedSourceHandle(a.owner || '')
     );
     if (readyUnsched.length >= 3) {
       await startCloudAutopilotJob({
@@ -176,16 +265,49 @@ export async function runQueueRefillCheck(options?: { force?: boolean }): Promis
       return { triggered: true, message: msg };
     }
 
-    // Otherwise pull oldest unused reels from default source handle in true 1080p DASH
+    // Determine source lane for the most needy channel (defaulting to erikvazquezrealestate)
+    const targetCh = needyChannels[0] || buf.channels[0];
+    const targetHandle = String(targetCh?.name || '').toLowerCase();
+    const matchedLane = cfg.accountLanes.find((l) => targetHandle.includes(l.channelHandle));
+    const candidateSources = sanitizeSourceHandles(
+      matchedLane ? matchedLane.sourceHandles : [cfg.sourceHandle]
+    );
+    const fetchOrder = matchedLane?.fetchOrder || 'oldest_source';
+
+    if (candidateSources.length === 0) {
+      const msg = 'No allowed source handles configured for refill.';
+      await saveConfigStatus(msg);
+      return { triggered: false, message: msg };
+    }
+
     const knownShortcodes = new Set(assets.map((a) => a.shortcode.toLowerCase()));
-    const page = await fetchMediaByTab(`https://www.instagram.com/${cfg.sourceHandle}`, 'reels', 30);
-    const freshItems = (page.items || [])
-      .filter((it) => it.type === 'video' && it.shortcode && !knownShortcodes.has(it.shortcode.toLowerCase()))
-      .sort((a, b) => (a.takenAt || 0) - (b.takenAt || 0))
-      .slice(0, 6);
+    let chosenSource = candidateSources[0];
+    let freshItems: Awaited<ReturnType<typeof fetchMediaByTab>>['items'] = [];
+
+    for (const handle of candidateSources) {
+      if (isBlockedSourceHandle(handle)) continue;
+      const page = await fetchMediaByTab(`https://www.instagram.com/${handle}`, 'reels', 30);
+      const list = (page.items || []).filter(
+        (it) =>
+          it.type === 'video' &&
+          it.shortcode &&
+          !knownShortcodes.has(it.shortcode.toLowerCase()) &&
+          !isBlockedSourceHandle(it.ownerUsername || handle)
+      );
+      list.sort((a, b) =>
+        fetchOrder === 'newest_source'
+          ? (b.takenAt || 0) - (a.takenAt || 0)
+          : (a.takenAt || 0) - (b.takenAt || 0)
+      );
+      if (list.length > 0) {
+        chosenSource = handle;
+        freshItems = list.slice(0, 6);
+        break;
+      }
+    }
 
     if (freshItems.length === 0) {
-      const msg = `No fresh unused reels found on @${cfg.sourceHandle}.`;
+      const msg = `No fresh unused reels found across allowed sources (${candidateSources.map((s) => `@${s}`).join(', ')}).`;
       await saveConfigStatus(msg);
       return { triggered: false, message: msg };
     }
@@ -195,7 +317,8 @@ export async function runQueueRefillCheck(options?: { force?: boolean }): Promis
       ytQuality: '1080p',
       ytFormat: 'mp4',
     });
-    const msg = `Queued ${freshItems.length} oldest unused @${cfg.sourceHandle} reels for 1080p DASH download.`;
+    const orderLabel = fetchOrder === 'newest_source' ? 'newest' : 'oldest';
+    const msg = `Queued ${freshItems.length} ${orderLabel} unused @${chosenSource} reels for 1080p DASH download.`;
     await saveConfigStatus(msg);
     return { triggered: true, message: msg };
   } catch (err) {

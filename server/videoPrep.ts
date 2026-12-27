@@ -45,6 +45,24 @@ function sanitizeKeySegment(raw: string): string {
   );
 }
 
+function wrapCardLines(text: string, maxChars: number): string[] {
+  const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+  const lines: string[] = [];
+  let cur = '';
+  for (const word of words) {
+    if (!cur) {
+      cur = word;
+    } else if (cur.length + 1 + word.length <= maxChars) {
+      cur += ` ${word}`;
+    } else {
+      lines.push(cur);
+      cur = word;
+    }
+  }
+  if (cur) lines.push(cur);
+  return lines;
+}
+
 export async function preparePropertyVideoAsset(input: {
   assetId: string;
   plan: PropertyPostPlan;
@@ -133,12 +151,16 @@ export async function preparePropertyVideoAsset(input: {
         : refresh && duration > 8
           ? 0.25 + ((seedHash >> 4) % 30) / 100
           : 0;
-    const clipDuration =
+    const rawClipDuration =
       effectiveEndTarget > startSec + 1.2
         ? Math.min(effectiveEndTarget - startSec, Math.max(1.2, duration - startSec))
         : autoTailTrim > 0 && duration - startSec - autoTailTrim > 2.5
           ? duration - startSec - autoTailTrim
           : null;
+    const clipDuration =
+      input.plan.postType === 'info_awareness'
+        ? Math.min(18.5, rawClipDuration ?? Math.max(12, duration - startSec))
+        : rawClipDuration;
 
     const isLandscape = probe.width > probe.height && probe.width > 0 && probe.height > 0;
     const zoomFactor = refresh
@@ -222,12 +244,74 @@ export async function preparePropertyVideoAsset(input: {
       toneFilters.push('cas=strength=0.28');
     }
 
-    // If source clip showed opening lower-third California text risk, anchor an opaque frosted dark card for first 6.5s
-    if (guard.coverOpeningLowerThird && input.plan.burnOverlay) {
+    const isInfoCard = input.plan.postType === 'info_awareness';
+
+    // If source clip showed opening lower-third text risk on a tour, anchor an opaque frosted dark card for first 6.5s
+    if (!isInfoCard && guard.coverOpeningLowerThird && input.plan.burnOverlay) {
       toneFilters.push(`drawbox=x=70:y=1385:w=940:h=345:color=black@0.88:t=fill:enable='lt(t,6.5)'`);
     }
 
-    if (input.plan.burnOverlay && fs.existsSync(OVERLAY_FONT_PRIMARY_FILE)) {
+    if (isInfoCard && fs.existsSync(OVERLAY_FONT_PRIMARY_FILE)) {
+      // Smooth darkened moving interior backdrop + crisp centered dark translucent card
+      toneFilters.push(
+        `boxblur=5:2`,
+        `eq=contrast=1.06:saturation=0.78:brightness=-0.16`,
+        `drawbox=x=56:y=320:w=968:h=1260:color=black@0.66:t=fill`,
+        `drawbox=x=56:y=320:w=968:h=10:color=white@0.92:t=fill`
+      );
+      const primaryFontEsc = escapeDrawtextPath(OVERLAY_FONT_PRIMARY_FILE);
+      const secondaryFontEsc = escapeDrawtextPath(
+        fs.existsSync(OVERLAY_FONT_SECONDARY_FILE) ? OVERLAY_FONT_SECONDARY_FILE : OVERLAY_FONT_PRIMARY_FILE
+      );
+
+      const eyebrowFile = path.join(workDir, 'info_eyebrow.txt');
+      await fs.promises.writeFile(eyebrowFile, 'SECOND-CHANCE HOUSING UPDATE', { encoding: 'utf8', mode: 0o600 });
+      toneFilters.push(
+        `drawtext=fontfile='${secondaryFontEsc}':textfile='${escapeDrawtextPath(eyebrowFile)}':expansion=none:fontcolor=0x93C5FD@0.98:fontsize=28:x=(w-text_w)/2:y=385`
+      );
+
+      const titleLines = (
+        input.plan.infoCardTitle
+          ? wrapCardLines(input.plan.infoCardTitle, 22)
+          : (input.plan.overlayTopLines || []).map((l) => l.trim()).filter(Boolean)
+      ).slice(0, 3);
+      let yCursor = 465;
+      for (let i = 0; i < titleLines.length; i += 1) {
+        const tf = path.join(workDir, `info_title_${i}.txt`);
+        await fs.promises.writeFile(tf, titleLines[i], { encoding: 'utf8', mode: 0o600 });
+        const fSize = titleLines[i].length > 24 ? 50 : 58;
+        toneFilters.push(
+          `drawtext=fontfile='${primaryFontEsc}':textfile='${escapeDrawtextPath(tf)}':expansion=none:fontcolor=white@0.99:fontsize=${fSize}:shadowx=2:shadowy=3:shadowcolor=black@0.6:x=(w-text_w)/2:y=${yCursor}`
+        );
+        yCursor += fSize + 18;
+      }
+
+      yCursor += 38;
+      const rawBullets =
+        input.plan.infoCardBullets && input.plan.infoCardBullets.length > 0
+          ? input.plan.infoCardBullets
+          : (input.plan.overlayBottomLines || []).filter(Boolean);
+      const wrappedBullets: string[] = [];
+      for (const b of rawBullets.slice(0, 4)) {
+        const parts = wrapCardLines(b, 32);
+        wrappedBullets.push(...parts.map((p, idx) => (idx === 0 ? `• ${p}` : `  ${p}`)));
+      }
+      for (let i = 0; i < wrappedBullets.slice(0, 7).length; i += 1) {
+        const bf = path.join(workDir, `info_bul_${i}.txt`);
+        await fs.promises.writeFile(bf, wrappedBullets[i], { encoding: 'utf8', mode: 0o600 });
+        const bSize = 38;
+        toneFilters.push(
+          `drawtext=fontfile='${secondaryFontEsc}':textfile='${escapeDrawtextPath(bf)}':expansion=none:fontcolor=white@0.96:fontsize=${bSize}:shadowx=1:shadowy=2:shadowcolor=black@0.5:x=108:y=${yCursor}`
+        );
+        yCursor += bSize + 20;
+      }
+
+      const ctaFile = path.join(workDir, 'info_cta.txt');
+      await fs.promises.writeFile(ctaFile, 'Tap the link in our profile for open options', { encoding: 'utf8', mode: 0o600 });
+      toneFilters.push(
+        `drawtext=fontfile='${primaryFontEsc}':textfile='${escapeDrawtextPath(ctaFile)}':expansion=none:fontcolor=0xFDE68A@0.99:fontsize=34:x=(w-text_w)/2:y=1470`
+      );
+    } else if (input.plan.burnOverlay && fs.existsSync(OVERLAY_FONT_PRIMARY_FILE)) {
       const topLines = (input.plan.overlayTopLines || []).map((l) => l.trim()).filter(Boolean).slice(0, 4);
       const bottomLines = (input.plan.overlayBottomLines || []).map((l) => l.trim()).filter(Boolean).slice(0, 4);
       const primaryFontEsc = escapeDrawtextPath(OVERLAY_FONT_PRIMARY_FILE);

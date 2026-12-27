@@ -4,29 +4,30 @@ Read **[`docs/AI_OPERATIONS_PLAYBOOK.md`](./docs/AI_OPERATIONS_PLAYBOOK.md)** BE
 
 ## 1. Core Identity & Active Accounts
 - **Repo:** MediaBulkArchiver (`React 19 + Vite + Tailwind v4` + `Express server.ts` on port `3000`).
-- **Default Source Channel:** `https://www.instagram.com/erikvazquezrealestate` (oldest → newest workflow).
+- **Permanent Source Blocklist:** **NEVER** scrape, download, save, or schedule anything from **`@therealtyinfluence_htx`** (`36` posts — owner already posted clips from it on `@rentagainwithchoi`). Enforced in `BLOCKED_SOURCE_HANDLES` (`server/postComposer.ts`), `startCloudVaultSaveJob()`, and `server/autoRefillService.ts`.
 - **Permanent State & Vault:** Supabase isolated **`mba` schema** + private **`mba-cloud-vault`** bucket. Never touch `public`, `auth`, or sibling schemas.
-- **Active Buffer TikTok Channels (auto-publishing, free tier = max 10 queued/channel):**
-  - `choiceproperties0` (`6b2f394001be4a856c00a007`) — geo-pod **`tx_okc`**, stagger **`+0m`**
-  - `rentagainwithchoi` (`6b2fa1f901be4a856c0648e8`) — geo-pod **`ok_kc`** (OKC weighted), stagger **`+20m`**
-  - `choicerentalsolutions1` (`6b2fa15401be4a856c063fdb`) — geo-pod **`sunbelt_se`**, stagger **`+40m`**
+- **Active Buffer TikTok Channels & Dedicated Lanes (free tier = max 10 queued/channel):**
+  - `choiceproperties0` (`6b2f394001be4a856c00a007`) — geo-pod **`tx_okc`** (OK + TX normal discovery, `3/day`), source **`@erikvazquezrealestate`** (`oldest → newest`), **Standard pricing**, stagger **`+0m`**
+  - `rentagainwithchoi` (`6b2fa1f901be4a856c0648e8`) — **Main Second-Chance Engine (`rentagain_sc`)**: pulls **`newest → oldest`** (`1080×1920` VP9 DASH) from **`@therealtyinfluence_atx` (`56` posts)** + **`@therealtyinfluence` (`57` posts)** (skip `$700k+` mansion builds!). Targets TX big cities (`Dallas, Houston, San Antonio, Fort Worth, Austin`), `Charlotte, NC`, `Oklahoma City, OK`, and Ohio (`Columbus, Cleveland, Cincinnati`). Daily mix: **`2 Property Video Tours + 1 info_awareness bold text-card post`**. Uses **Value-Tier pricing** (`$895+` floor), stagger **`+20m`**.
+  - `choicerentalsolutions1` (`6b2fa15401be4a856c063fdb`) — geo-pod **`sunbelt_se`** + `Kansas City` (`2 discovery + 1 second_chance`), source **`@erikvazquezrealestate`** (`oldest → newest`), **Standard pricing**, stagger **`+40m`**.
 
 ## 2. Non-Negotiable Safety, Compliance & Copy Rules
 1. **Never write literal phone digits, brand name `"Choice Properties"`, `"for rent"`, `"move-in ready"`, `"no application fee"`, `"no credit check"`, `"bad credit ok"`, `"guaranteed"`, `"call"`, `"cheap"`, `"affordable"`, `"below market"`, `"everyone qualifies"`, `"fast approval"`, or spam hashtags (`#fyp`, `#foryou`, `#viral`, `#trending`, `#pov`).**
 2. **Never include the disallowed public-comment restriction phrase** anywhere in code, docs, captions, overlays, or replies (already enforced by regex in `server/postComposer.ts` → `validatePropertyPostPlan`).
 3. **Never write emojis inside Reach v2 overlays or main captions.**
 4. **Always run `validatePropertyPostPlan()`** after generating or editing any post plan.
-5. **Always keep eviction/broken-lease/denial details out of burned-in video overlays.**
-   - **Discovery slots (first 3/day):** clean housing/location focus; keep flexible-screening language ONLY in `pinnedComment`.
-   - **Second-Chance slots (last 2/day):** safe flexible-screening inquiry wording in caption + `#SecondChance*` / `#Flexible*` Slot 5 tag; still NO harsh claims inside video overlay.
+5. **Direct, confident acceptance tone + overlay safety:**
+   - **Property Video Tours:** keep `"eviction / broken lease / bad credit"` out of burned-in pixel overlays (`"Second-chance homes available"`, `"Dedicated fresh-start homes"`). In **Discovery** slots keep flexible-screening language ONLY in `pinnedComment`; in **Second-Chance** captions state directly and confidently that dedicated options **accept past evictions and broken leases** (never wishy-washy *"we'll see if we can help"* hedging, and never banned guarantees like `"guaranteed"` / `"everyone qualifies"` / `"fast approval"`).
+   - **`info_awareness` posts (Slot 3 of `@rentagainwithchoi` 2+1 mix):** render an editorial dark frosted card (`<= 18.5s`, evening CC0 music) directly stating `"Evictions & Broken Leases Accepted"` / `"Dedicated Options For Fresh Starts"`.
 6. **Always match video overlay text, caption, beds/baths, city/state, and rent price 100%.** If you change beds/baths/price/city on a scheduled post, **re-render the video from raw (`useRaw: true`) AND replace the Buffer post atomically** (create replacement first, verify success, THEN delete old post).
 
 ## 3. Non-Negotiable Video Editing & High-Quality Rules
 1. **Always use system FFmpeg (`/usr/bin/ffmpeg`) when available** — `ffmpeg-static` 7.0.2 in this project does **NOT** include `drawtext`! `server/mediaAnalyzer.ts` resolves `/usr/bin/ffmpeg` first automatically; never override `FFMPEG_PATH` with `ffmpeg-static`.
 2. **Always run `preparePropertyVideoAsset()` (`server/videoPrep.ts`) on raw source video (`useRaw: true`)**, never double-encode an already-prepared MP4.
 3. **Never bypass `server/videoGuard.ts`** (`inspectSourceVideoForSafety` + `verifyPreparedVideoSafety`):
-   - **Newest clips:** auto-trims trailing black-canvas realtor business cards/freezes, masks opening burned-in CA location/phone text (`drawbox` first `6.5s` ONLY when detected), strips/replaces flagged realtor speech narration with clean CC0 music, quarantines `< 11.5s` clean footage or persistent mid-video branding.
-   - **Oldest clips:** leaves clean footage unmasked (no black boxes at all), applies gentle `hqdn3d=1.2:0.9:3.0:2.2` + `cas=strength=0.30` restoration when `< 900p` or low bitrate (`bpp < 0.06`).
+   - **Lower-third DRE/phone realtor clips (`@erikvazquezrealestate` newest):** auto-trims trailing black-canvas realtor business cards/freezes, masks opening burned-in CA location/phone text (`drawbox` first `6.5s` ONLY when `hasLowerThirdRealtorBanner` is true and a clean cut isn't available), strips/replaces flagged realtor speech narration with clean CC0 music, quarantines `< 11.5s` clean footage or persistent mid-video branding.
+   - **Top-pin TX new-build clips (`@therealtyinfluence_atx` / `@therealtyinfluence`):** cleanly trims opening `~5.6s` past top city pin (`hasTopPinRealtorCaption`), leaving frames 100% free of black cover boxes.
+   - **Oldest clips:** leaves clean footage unmasked (no black boxes at all), applies gentle `hqdn3d=1.2:0.9:3.0:2.2` + `cas=strength=0.30` restoration when `< 900p` or low bitrate (`bpp < 0.045`).
 4. **Always use clean TikTok-native overlays & curated CC0-1.0 music (`server/musicLibrary.ts`):**
    - **Text style:** pure white (`white@0.99`), **NO background box** (except `guard.coverOpeningLowerThird` first `6.5s` safety cover), crisp dark outline (`borderw=3–4`) + soft drop shadow using bundled `assets/fonts/Poppins-ExtraBold.ttf` (headline) and `Poppins-Bold.ttf` (supporting lines).
    - **Audio default:** `library_music` replaces original reel audio with 12 bundled CC0-1.0 instrumental tracks (`assets/music/`, `daytime` for `discovery`, `evening` for `second_chance`), smooth fade-in/fade-out, `-14 LUFS`, `48 kHz` stereo `AAC 192k`. Use `mute` only when intentionally sending Drafts for manual trending sounds.
@@ -37,7 +38,9 @@ Read **[`docs/AI_OPERATIONS_PLAYBOOK.md`](./docs/AI_OPERATIONS_PLAYBOOK.md)** BE
 ## 4. Schedule, Pricing & Hashtag Guardrails
 - **Schedule:** `America/Chicago` (`US Central`), max **5 posts/day/account** at `[9:30 AM, 12:30 PM, 3:30 PM, 6:30 PM, 9:30 PM]` + account stagger (`+0m`, `+20m`, `+40m`).
 - **Climate safety:** Keep cold-winter northern cities (`manualOnly: true`) out of automatic rotation so sunny exterior clips stay believable.
-- **Pricing:** Always parse specs via `parsePropertySpecsFromCaption()` (catches hyphenated `"3-bedroom"`, emoji `"3 🛏"` / `"2 🛁"`, `sqft`, `acres`, `custom home`, `big yard`, `manufactured`) and price via `defaultPriceForMarket(..., specs)` + `roundToMeaningfulRent()` (classic `*95/*75/*50/*25` endings, `>= $1095`).
+- **Pricing:** Always parse specs via `parsePropertySpecsFromCaption()` and price via `defaultPriceForMarket(..., specs, pricingTier)` + `roundToMeaningfulRent()` (`*95/*75/*50/*25` endings):
+  - **`standard` tier (`@choiceproperties0`, `@choicerentalsolutions1`):** market defaults with `$1,095` floor.
+  - **`value` tier (`@rentagainwithchoi`):** `VALUE_TIER_PRICING` (`$895+` floor across Cleveland `$895+`, Cincinnati `$950+`, OKC `$975+`, Columbus/San Antonio `$1,050+`, Houston `$1,075+`, Fort Worth `$1,095+`, Austin `$1,195+`, Charlotte `$1,225+`, Dallas `$1,250+`) — zero discount buzzwords (`"cheap"`, `"affordable"`, `"below market"`).
 - **Hashtags:** Always **exactly 5 hashtags** for TikTok (`[cityTag, slot2Tour, slot3Intent, slot4NeighborhoodOrAlt, slot5StateOrSecondChance]`), rotated via `selectRotatedHashtags()` using `lastSet` exclusion + `seedOffset`.
 
 ## 5. Auto-Delete, Buffer API & Verification Rules
@@ -56,4 +59,4 @@ Read **[`docs/AI_OPERATIONS_PLAYBOOK.md`](./docs/AI_OPERATIONS_PLAYBOOK.md)** BE
 3. **Live Pinned-Comment Email Alerts (`server/pinAlertService.ts`):**
    - When `reconcilePublishedBufferPosts()` confirms a Buffer post is `sent`, it records a pending pin alert (with `externalLink` + `pinnedComment`) and emails **`pollockjames50@gmail.com`** via Resend (`RESEND_API_KEY`, `RESEND_FROM_EMAIL`). Without `RESEND_API_KEY`, alerts stay cleanly queued in the UI (`pending_email_config`) with zero fake sends.
 4. **Queue-Depth Auto-Refill (`server/autoRefillService.ts`):**
-   - Defaults to **`autoRefillEnabled: false`** (paused). When enabled or triggered via `POST /api/v1/automation/refill/run`, checks queue depth across the 3 channels and refills from ready Vault clips or oldest unused `@erikvazquezrealestate` reels via `yt-dlp` `1080×1920` DASH.
+   - Defaults to **`autoRefillEnabled: false`** (paused) until the owner inspects the first live `2 + 1` preview batch on `@rentagainwithchoi`. Routes per account via `accountLanes` (`rentagainwithchoi → @therealtyinfluence_atx + @therealtyinfluence newest_source`, siblings → `@erikvazquezrealestate oldest_source`) and rejects `@therealtyinfluence_htx`.

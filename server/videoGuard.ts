@@ -123,22 +123,25 @@ export async function inspectSourceVideoForSafety(input: {
     .filter((ts) => Number.isFinite(ts) && ts >= 1.5 && ts <= 5.4);
 
   const caption = String(input.sourceCaption || '');
-  const captionHasRealtorSignature =
+  const hasLowerThirdRealtorBanner =
     /02362184|559-917-0085|downtown\s+realty|listing\s+courtesy|erik\s+vazquez|dre\s*#?/i.test(caption);
+  const hasTopPinRealtorCaption =
+    /therealtyinfluence|realty\s+influence|now\s+selling|price\s+range\s+in\s+the\s+community|zoned\s+for\s+\w+\s+isd|buda,\s*texas|manor,\s*texas|leander,\s*texas|round\s+rock,\s*texas|del\s+valle,\s*texas|pflugerville|frisco,\s*texas|mckinney,\s*texas|prosper,\s*texas|forney,\s*texas|melissa,\s*texas|celina,\s*texas/i.test(caption);
+  const captionHasRealtorSignature = Boolean(hasLowerThirdRealtorBanner || hasTopPinRealtorCaption);
 
   let quarantined = false;
   let visionBlockedReason: string | null = null;
 
-  // Only arm the opening lower-third shield when an actual realtor signature or outro card is detected;
-  // avoid blindly masking clean walkthroughs just because a caption mentions a Central Valley city.
-  const openingTextRisk = Boolean(captionHasRealtorSignature || outroDetected);
+  // Only arm the opening lower-third shield when an actual lower-third realtor banner or outro card is detected;
+  // avoid blindly masking clean walkthroughs or top-pin TX clips.
+  const openingTextRisk = Boolean(hasLowerThirdRealtorBanner || hasTopPinRealtorCaption || outroDetected);
 
   let headCutSec: number | null = null;
   let coverOpeningLowerThird = false;
 
   const usableEnd = outroCutSec ?? dur;
   if (openingTextRisk) {
-    if (captionHasRealtorSignature) {
+    if (hasLowerThirdRealtorBanner) {
       const cutTarget = earlyScenes.find((t) => t >= 1.8 && t <= 5.0);
       if (cutTarget && usableEnd - (cutTarget + 0.15) >= 16) {
         headCutSec = Number((cutTarget + 0.15).toFixed(2));
@@ -151,6 +154,9 @@ export async function inspectSourceVideoForSafety(input: {
         coverOpeningLowerThird = true;
         notes.push('Armed opaque lower-third intro shield on first 6.5s.');
       }
+    } else if (hasTopPinRealtorCaption && usableEnd >= 24) {
+      headCutSec = 5.6;
+      notes.push('Cleanly trimmed first 5.6s past opening city pin (no black cover box needed).');
     } else if (outroDetected && earlyScenes[0] && usableEnd - earlyScenes[0] >= 20 && earlyScenes[0] <= 3.6) {
       // Advance past brief curb/address card cleanly when an ending realtor card was detected
       headCutSec = Number((earlyScenes[0] + 0.12).toFixed(2));

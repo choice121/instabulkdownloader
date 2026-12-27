@@ -20,6 +20,7 @@ import type {
 } from '../src/types/instagram';
 import { isAllowedInstagramMediaUrl, resolveInstagramItemsMedia } from './instagramService';
 import { masterMediaFile, normalizeMasteringOptions } from './mediaMaster';
+import { isBlockedSourceHandle } from './postComposer';
 import {
   isSupabaseConfigured,
   upsertDownloadedInCloud,
@@ -784,6 +785,12 @@ export async function startCloudVaultSaveJob(
   if (!clients) {
     throw new Error('Supabase database is required for Cloud Vault deduplication and tracking.');
   }
+
+  const blockedItems = items.filter((it) => isBlockedSourceHandle(it.ownerUsername || ''));
+  if (blockedItems.length > 0 && blockedItems.length === items.length) {
+    throw new Error('Blocked source: @therealtyinfluence_htx is permanently excluded by owner policy.');
+  }
+  items = items.filter((it) => !isBlockedSourceHandle(it.ownerUsername || ''));
 
   const provider: 'supabase' = 'supabase';
   const bucket = statusInfo.bucket;

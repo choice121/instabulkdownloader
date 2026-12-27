@@ -9,7 +9,7 @@ This manual trains **any AI coding agent or operator** to run, maintain, edit, p
 ### Tech Stack
 - **Frontend:** React 19 + Vite + Tailwind CSS v4 (`src/components/CloudVaultView.tsx`, `PostStudioModal.tsx`, `SettingsView.tsx`, `MasteringControls.tsx`, `ExportDrawer.tsx`, `QueueView.tsx`)
 - **Backend:** Express (`server.ts`, port `3000`, `"dev": "tsx server.ts"`, `"start": "tsx server.ts"`)
-- **Media Engine:** System `/usr/bin/ffmpeg` + `/usr/bin/ffprobe` (preferred!) with `ffmpeg-static`/`ffprobe-static` fallback; bundled `assets/fonts/Poppins-ExtraBold.ttf` & `Poppins-Bold.ttf` (OFL 1.1) + 12 CC0-1.0 instrumental tracks in `assets/music/`
+- **Media Engine:** System `/usr/bin/ffmpeg` + `/usr/bin/ffprobe` (preferred!) with `ffmpeg-static`/`ffprobe-static` fallback; 6 bundled Google font families (`Poppins`, `Montserrat`, `Plus Jakarta Sans`, `DM Sans`, `Space Grotesk`, `Playfair Display` in `assets/fonts/`) + 12 CC0-1.0 instrumental tracks in `assets/music/`
 - **Database & Private Media Vault:** Supabase isolated **`mba`** PostgreSQL schema + private bucket **`mba-cloud-vault`** (`public: false`)
 - **Safety Scan:** Deterministic FFmpeg checks (`blackdetect`, `freezedetect`, scene detection, speech-band `silencedetect`) + realtor caption signatures; zero external AI API key required.
 
@@ -30,7 +30,7 @@ This manual trains **any AI coding agent or operator** to run, maintain, edit, p
 
 | TikTok Handle | Buffer Channel ID | Geo-Pod & Target Markets | Sources & Direction | Daily Mix & Pricing | Stagger |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `rentagainwithchoi` | `6b2fa1f901be4a856c0648e8` | `rentagain_sc` — Dallas, Houston, San Antonio, Fort Worth, Austin, Charlotte, OKC, Columbus, Cleveland, Cincinnati | `@therealtyinfluence_atx` (`56`) + `@therealtyinfluence` (`57`), **`newest_source`** (`1080×1920` VP9; skip `$700k+` mansions) | **`2 Property Tours + 1 info_awareness`**, **Value Tier (`$895+`)** | `+20 min` |
+| `rentagainwithchoi` | `6b2fa1f901be4a856c0648e8` | `rentagain_sc` — Featured TX/Charlotte/OKC tours with nationwide acceptance copy | `@therealtyinfluence_atx` (`56`) + `@therealtyinfluence` (`57`), **`newest_source`** (`1080×1920` VP9; skip `$700k+` mansions) | **`2 Property Tours + 1 info_awareness`**, **Value Tier (`$895+`)** | `+20 min` |
 | `choiceproperties0` | `6b2f394001be4a856c00a007` | `tx_okc` — OK (OKC weighted) + TX normal discovery | `@erikvazquezrealestate`, **`oldest_source`** | `3 discovery`, **Standard (`$1,095+`)** | `+0 min` |
 | `choicerentalsolutions1` | `6b2fa15401be4a856c063fdb` | `sunbelt_se` — SE / Sunbelt + Kansas City | `@erikvazquezrealestate`, **`oldest_source`** | `2 discovery + 1 second_chance`, **Standard (`$1,095+`)** | `+40 min` |
 
@@ -75,7 +75,7 @@ Each account publishes up to **`MAX_DAILY_POSTS_PER_ACCOUNT = 5`** posts per loc
 - **`@rentagainwithchoi` (`2 Tours + 1 info_awareness`):** Two `1080×1920` property walkthrough tours per day + one evening **`info_awareness`** dark frosted text card (`"Evictions & Broken Leases Accepted"`, `"Dedicated Options For Fresh Starts"`). All second-chance copy uses a **direct, confident acceptance stance** (*"Dedicated second-chance options accept past evictions and broken leases..."* — zero wishy-washy hedging, zero banned guarantee words).
 
 ### Climate-Safe Geo-Pods
-- Cold-winter northern metros (`Cleveland`, `Columbus`, `Cincinnati`) are automatically included ONLY inside `@rentagainwithchoi`'s dedicated `rentagain_sc` second-chance lane (`RENTAGAIN_SECOND_CHANCE_CITIES`) alongside TX metros, Charlotte, and OKC, while `manualOnly: true` keeps unrequested northern cities (`St. Louis`, `Louisville`, `Lexington`, `Minneapolis`) out of sibling discovery rotation.
+- Cold-winter northern metros (`Cleveland`, `Columbus`, `Cincinnati`, `St. Louis`, `Louisville`, `Lexington`, `Minneapolis`) remain `manualOnly: true` so auto-rotation stays focused on believable sunny exterior tours while acceptance & info-card messaging explicitly welcomes inquiries **nationwide**.
 
 ---
 
@@ -105,7 +105,7 @@ Each account publishes up to **`MAX_DAILY_POSTS_PER_ACCOUNT = 5`** posts per loc
 - TikTok captions MUST have **exactly 5 hashtags** (`facebook_stripped` uses 3–5)
 - `pinnedComment` MUST be populated for post-publish pinning
 - `"Any state, any city"` is restricted to `postType: "executive"` only
-- Rotate overlay layouts `A → B → C → D`, enforce **48-hour CTA cooldown** (`recent_cta_history`), and enforce **no consecutive duplicate cities or hashtag sets**
+- Rotate overlay layouts `A → B → C → D → E → F`, font families, visual themes, enforce **48-hour CTA cooldown** (`recent_cta_history`), and enforce **no consecutive duplicate cities or hashtag sets**
 
 ---
 

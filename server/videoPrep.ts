@@ -244,6 +244,33 @@ export async function preparePropertyVideoAsset(input: {
       toneFilters.push('cas=strength=0.28');
     }
 
+    const resolveFontPair = (family?: string): { primary: string; secondary: string } => {
+      const fontsDir = path.resolve(process.cwd(), 'assets', 'fonts');
+      const fallbackPrimary = OVERLAY_FONT_PRIMARY_FILE;
+      const fallbackSecondary = fs.existsSync(OVERLAY_FONT_SECONDARY_FILE)
+        ? OVERLAY_FONT_SECONDARY_FILE
+        : OVERLAY_FONT_PRIMARY_FILE;
+      const candidates: Record<string, [string, string]> = {
+        montserrat: ['Montserrat-ExtraBold.ttf', 'Montserrat-Bold.ttf'],
+        jakarta: ['PlusJakartaSans-ExtraBold.ttf', 'PlusJakartaSans-Bold.ttf'],
+        dmsans: ['DMSans-ExtraBold.ttf', 'DMSans-Bold.ttf'],
+        spacegrotesk: ['SpaceGrotesk-Bold.ttf', 'DMSans-Bold.ttf'],
+        playfair: ['PlayfairDisplay-ExtraBold.ttf', 'DMSans-Bold.ttf'],
+        poppins: ['Poppins-ExtraBold.ttf', 'Poppins-Bold.ttf'],
+      };
+      const key = String(family || '').toLowerCase();
+      const pair = candidates[key];
+      if (!pair) return { primary: fallbackPrimary, secondary: fallbackSecondary };
+      const p1 = path.join(fontsDir, pair[0]);
+      const p2 = path.join(fontsDir, pair[1]);
+      return {
+        primary: fs.existsSync(p1) ? p1 : fallbackPrimary,
+        secondary: fs.existsSync(p2) ? p2 : fs.existsSync(p1) ? p1 : fallbackSecondary,
+      };
+    };
+
+    const resolvedFonts = resolveFontPair(input.plan.fontFamilyId);
+    const hasUsableFont = Boolean(resolvedFonts.primary && fs.existsSync(resolvedFonts.primary));
     const isInfoCard = input.plan.postType === 'info_awareness';
 
     // If source clip showed opening lower-third text risk on a tour, anchor an opaque frosted dark card for first 6.5s
@@ -251,23 +278,87 @@ export async function preparePropertyVideoAsset(input: {
       toneFilters.push(`drawbox=x=70:y=1385:w=940:h=345:color=black@0.88:t=fill:enable='lt(t,6.5)'`);
     }
 
-    if (isInfoCard && fs.existsSync(OVERLAY_FONT_PRIMARY_FILE)) {
-      // Smooth darkened moving interior backdrop + crisp centered dark translucent card
+    if (isInfoCard && hasUsableFont) {
+      const infoThemes: Record<
+        string,
+        {
+          boxColor: string;
+          accentColor: string;
+          eyebrowColor: string;
+          ctaColor: string;
+          cardY: number;
+          ctaText: string;
+        }
+      > = {
+        midnight_blue: {
+          boxColor: '0x0F172A@0.76',
+          accentColor: '0x60A5FA@0.95',
+          eyebrowColor: '0x93C5FD@0.99',
+          ctaColor: '0xFDE68A@0.99',
+          cardY: 315,
+          ctaText: 'Tap the link in our profile for open options',
+        },
+        obsidian_gold: {
+          boxColor: '0x18181B@0.76',
+          accentColor: '0xFBBF24@0.95',
+          eyebrowColor: '0xFDE68A@0.99',
+          ctaColor: '0xFEF3C7@0.99',
+          cardY: 300,
+          ctaText: 'Use our profile link with your city & move date',
+        },
+        emerald_slate: {
+          boxColor: '0x052E16@0.72',
+          accentColor: '0x34D399@0.95',
+          eyebrowColor: '0x6EE7B7@0.99',
+          ctaColor: '0xFEF08A@0.99',
+          cardY: 330,
+          ctaText: 'Message your city through the link in our bio',
+        },
+        indigo_sky: {
+          boxColor: '0x1E1B4B@0.74',
+          accentColor: '0xA78BFA@0.95',
+          eyebrowColor: '0xC4B5FD@0.99',
+          ctaColor: '0xBAE6FD@0.99',
+          cardY: 310,
+          ctaText: 'Tap our profile link — tell us where you move next',
+        },
+        warm_charcoal: {
+          boxColor: '0x1C1917@0.75',
+          accentColor: '0xFB923C@0.94',
+          eyebrowColor: '0xFDBA74@0.99',
+          ctaColor: '0xFDE68A@0.99',
+          cardY: 325,
+          ctaText: 'Drop your city & bedrooms via our profile link',
+        },
+        frosted_noir: {
+          boxColor: 'black@0.68',
+          accentColor: 'white@0.92',
+          eyebrowColor: '0x93C5FD@0.98',
+          ctaColor: '0xFDE68A@0.99',
+          cardY: 320,
+          ctaText: 'Open profile link • Share city & move window',
+        },
+      };
+      const cardPalette = infoThemes[input.plan.visualThemeId || ''] || infoThemes.midnight_blue;
+
+      // Smooth darkened moving interior backdrop + varied editorial translucent card
       toneFilters.push(
         `boxblur=5:2`,
         `eq=contrast=1.06:saturation=0.78:brightness=-0.16`,
-        `drawbox=x=56:y=320:w=968:h=1260:color=black@0.66:t=fill`,
-        `drawbox=x=56:y=320:w=968:h=10:color=white@0.92:t=fill`
+        `drawbox=x=56:y=${cardPalette.cardY}:w=968:h=1260:color=${cardPalette.boxColor}:t=fill`,
+        `drawbox=x=56:y=${cardPalette.cardY}:w=968:h=10:color=${cardPalette.accentColor}:t=fill`
       );
-      const primaryFontEsc = escapeDrawtextPath(OVERLAY_FONT_PRIMARY_FILE);
-      const secondaryFontEsc = escapeDrawtextPath(
-        fs.existsSync(OVERLAY_FONT_SECONDARY_FILE) ? OVERLAY_FONT_SECONDARY_FILE : OVERLAY_FONT_PRIMARY_FILE
-      );
+      const primaryFontEsc = escapeDrawtextPath(resolvedFonts.primary);
+      const secondaryFontEsc = escapeDrawtextPath(resolvedFonts.secondary);
 
       const eyebrowFile = path.join(workDir, 'info_eyebrow.txt');
-      await fs.promises.writeFile(eyebrowFile, 'SECOND-CHANCE HOUSING UPDATE', { encoding: 'utf8', mode: 0o600 });
+      await fs.promises.writeFile(
+        eyebrowFile,
+        input.plan.infoEyebrow || 'SECOND-CHANCE HOUSING UPDATE',
+        { encoding: 'utf8', mode: 0o600 }
+      );
       toneFilters.push(
-        `drawtext=fontfile='${secondaryFontEsc}':textfile='${escapeDrawtextPath(eyebrowFile)}':expansion=none:fontcolor=0x93C5FD@0.98:fontsize=28:x=(w-text_w)/2:y=385`
+        `drawtext=fontfile='${secondaryFontEsc}':textfile='${escapeDrawtextPath(eyebrowFile)}':expansion=none:fontcolor=${cardPalette.eyebrowColor}:fontsize=28:x=(w-text_w)/2:y=${cardPalette.cardY + 65}`
       );
 
       const titleLines = (
@@ -275,7 +366,7 @@ export async function preparePropertyVideoAsset(input: {
           ? wrapCardLines(input.plan.infoCardTitle, 22)
           : (input.plan.overlayTopLines || []).map((l) => l.trim()).filter(Boolean)
       ).slice(0, 3);
-      let yCursor = 465;
+      let yCursor = cardPalette.cardY + 145;
       for (let i = 0; i < titleLines.length; i += 1) {
         const tf = path.join(workDir, `info_title_${i}.txt`);
         await fs.promises.writeFile(tf, titleLines[i], { encoding: 'utf8', mode: 0o600 });
@@ -307,35 +398,89 @@ export async function preparePropertyVideoAsset(input: {
       }
 
       const ctaFile = path.join(workDir, 'info_cta.txt');
-      await fs.promises.writeFile(ctaFile, 'Tap the link in our profile for open options', { encoding: 'utf8', mode: 0o600 });
+      await fs.promises.writeFile(ctaFile, cardPalette.ctaText, { encoding: 'utf8', mode: 0o600 });
       toneFilters.push(
-        `drawtext=fontfile='${primaryFontEsc}':textfile='${escapeDrawtextPath(ctaFile)}':expansion=none:fontcolor=0xFDE68A@0.99:fontsize=34:x=(w-text_w)/2:y=1470`
+        `drawtext=fontfile='${primaryFontEsc}':textfile='${escapeDrawtextPath(ctaFile)}':expansion=none:fontcolor=${cardPalette.ctaColor}:fontsize=33:x=(w-text_w)/2:y=${cardPalette.cardY + 1150}`
       );
-    } else if (input.plan.burnOverlay && fs.existsSync(OVERLAY_FONT_PRIMARY_FILE)) {
+    } else if (input.plan.burnOverlay && hasUsableFont) {
       const topLines = (input.plan.overlayTopLines || []).map((l) => l.trim()).filter(Boolean).slice(0, 4);
       const bottomLines = (input.plan.overlayBottomLines || []).map((l) => l.trim()).filter(Boolean).slice(0, 4);
-      const primaryFontEsc = escapeDrawtextPath(OVERLAY_FONT_PRIMARY_FILE);
-      const secondaryFontEsc = escapeDrawtextPath(
-        fs.existsSync(OVERLAY_FONT_SECONDARY_FILE) ? OVERLAY_FONT_SECONDARY_FILE : OVERLAY_FONT_PRIMARY_FILE
-      );
+      const primaryFontEsc = escapeDrawtextPath(resolvedFonts.primary);
+      const secondaryFontEsc = escapeDrawtextPath(resolvedFonts.secondary);
 
-      // Pure white, no background box — crisp dark outline + soft drop shadow (TikTok-native clean look)
-      let topY = 185;
+      const tourThemes: Record<
+        string,
+        { topColor: string; subColor: string; bridgeColor: string; topY: number; bottomY: number; headlineSize: number }
+      > = {
+        clean_white: {
+          topColor: 'white@0.99',
+          subColor: 'white@0.97',
+          bridgeColor: 'white@0.99',
+          topY: 185,
+          bottomY: 1415,
+          headlineSize: 52,
+        },
+        warm_cream: {
+          topColor: '0xFEF3C7@0.99',
+          subColor: 'white@0.98',
+          bridgeColor: '0xFDE68A@0.98',
+          topY: 170,
+          bottomY: 1435,
+          headlineSize: 54,
+        },
+        sky_tint: {
+          topColor: '0xE0F2FE@0.99',
+          subColor: 'white@0.98',
+          bridgeColor: '0xBAE6FD@0.99',
+          topY: 205,
+          bottomY: 1405,
+          headlineSize: 50,
+        },
+        champagne_pop: {
+          topColor: 'white@0.99',
+          subColor: '0xFEF9C3@0.97',
+          bridgeColor: '0xFDE68A@0.99',
+          topY: 195,
+          bottomY: 1445,
+          headlineSize: 53,
+        },
+        mint_highlight: {
+          topColor: '0xECFDF5@0.99',
+          subColor: 'white@0.98',
+          bridgeColor: '0xA7F3D0@0.98',
+          topY: 178,
+          bottomY: 1395,
+          headlineSize: 51,
+        },
+        editorial_contrast: {
+          topColor: 'white@0.99',
+          subColor: '0xF3F4F6@0.98',
+          bridgeColor: '0xFDE68A@0.98',
+          topY: 215,
+          bottomY: 1425,
+          headlineSize: 49,
+        },
+      };
+      const tTheme = tourThemes[input.plan.visualThemeId || ''] || tourThemes.clean_white;
+
+      // Clean TikTok-native outline text — varied font family, gentle color tint & placement across clips
+      let topY = tTheme.topY;
       for (let i = 0; i < topLines.length; i += 1) {
         const line = topLines[i];
         const lineFile = path.join(workDir, `overlay_top_${i}.txt`);
         await fs.promises.writeFile(lineFile, line, { encoding: 'utf8', mode: 0o600 });
-        const baseSize = i === 0 ? 52 : 44;
+        const baseSize = i === 0 ? tTheme.headlineSize : tTheme.headlineSize - 8;
         const fontSize = line.length > 34 ? baseSize - 10 : line.length > 26 ? baseSize - 5 : baseSize;
         const fontEsc = i === 0 ? primaryFontEsc : secondaryFontEsc;
         const borderW = i === 0 ? 4 : 3;
+        const fColor = i === 0 ? tTheme.topColor : tTheme.subColor;
         toneFilters.push(
-          `drawtext=fontfile='${fontEsc}':textfile='${escapeDrawtextPath(lineFile)}':expansion=none:fontcolor=white@0.99:fontsize=${fontSize}:borderw=${borderW}:bordercolor=black@0.88:shadowx=2:shadowy=3:shadowcolor=black@0.55:x=(w-text_w)/2:y=${topY}`
+          `drawtext=fontfile='${fontEsc}':textfile='${escapeDrawtextPath(lineFile)}':expansion=none:fontcolor=${fColor}:fontsize=${fontSize}:borderw=${borderW}:bordercolor=black@0.88:shadowx=2:shadowy=3:shadowcolor=black@0.55:x=(w-text_w)/2:y=${topY}`
         );
         topY += fontSize + (i === 0 ? 18 : 14);
       }
 
-      let bottomY = 1420;
+      let bottomY = tTheme.bottomY;
       for (let i = 0; i < bottomLines.length; i += 1) {
         const line = bottomLines[i];
         const lineFile = path.join(workDir, `overlay_bot_${i}.txt`);
@@ -343,8 +488,9 @@ export async function preparePropertyVideoAsset(input: {
         const baseSize = i === 0 ? 38 : 33;
         const fontSize = line.length > 38 ? baseSize - 5 : line.length > 30 ? baseSize - 2 : baseSize;
         const fontEsc = i === 0 ? primaryFontEsc : secondaryFontEsc;
+        const bColor = i === 0 ? tTheme.bridgeColor : 'white@0.97';
         toneFilters.push(
-          `drawtext=fontfile='${fontEsc}':textfile='${escapeDrawtextPath(lineFile)}':expansion=none:fontcolor=white@0.98:fontsize=${fontSize}:borderw=3:bordercolor=black@0.86:shadowx=2:shadowy=2:shadowcolor=black@0.52:x=(w-text_w)/2:y=${bottomY}`
+          `drawtext=fontfile='${fontEsc}':textfile='${escapeDrawtextPath(lineFile)}':expansion=none:fontcolor=${bColor}:fontsize=${fontSize}:borderw=3:bordercolor=black@0.86:shadowx=2:shadowy=2:shadowcolor=black@0.52:x=(w-text_w)/2:y=${bottomY}`
         );
         bottomY += fontSize + (i === 0 ? 16 : 14);
       }

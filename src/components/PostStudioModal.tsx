@@ -622,6 +622,8 @@ export function PostStudioModal({
                     <option value="B">B — City First</option>
                     <option value="C">C — Question First</option>
                     <option value="D">D — Keyword First</option>
+                    <option value="E">E — Specs & Rent</option>
+                    <option value="F">F — Banner City</option>
                   </select>
                 </label>
               </div>

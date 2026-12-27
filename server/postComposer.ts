@@ -1,6 +1,7 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type {
   CityMarketPreset,
+  OverlayFontFamily,
   OverlayLayoutCode,
   PropertyIntentMode,
   PropertyPostPlan,
@@ -33,9 +34,6 @@ export const RENTAGAIN_SECOND_CHANCE_CITIES = [
   'Austin',
   'Charlotte',
   'Oklahoma City',
-  'Columbus',
-  'Cleveland',
-  'Cincinnati',
 ];
 
 const VALUE_TIER_PRICING: Record<string, { p2: number; p3: number; p33: number; p4: number; exec: number }> = {
@@ -458,10 +456,31 @@ export const APPROVED_CITY_MARKETS: CityMarketPreset[] = [
 const OVERLAY_BRIDGE_POOL = [
   'Other cities available',
   'More rental options',
-  'Other areas too',
+  'Homes across other markets',
   'More homes available',
-  'More listings — we can help',
-  'Looking for something else? We have more options',
+  'Available homes in your city',
+  'More rental homes open now',
+  'Nationwide rental options',
+];
+
+const OVERLAY_BOTTOM_PROMPT_POOL = [
+  'Share your target city & move date',
+  'Need 2, 3, or 4+ bedrooms?',
+  'Moving to another city soon?',
+  'Searching a different area?',
+  'Tell us where you want to live',
+  'Different city or budget in mind?',
+  'Looking outside this neighborhood?',
+  'Want open homes in your city?',
+];
+
+const OVERLAY_PROFILE_LINE_POOL = [
+  'Link in profile • No TikTok DMs',
+  'Use the profile link directly',
+  'Details via link in our bio',
+  'Profile link open • Skip TikTok DMs',
+  'Tap profile link for full info',
+  'Reach out via the link in profile',
 ];
 
 const EXECUTIVE_BUDGET_POOL = [
@@ -471,47 +490,40 @@ const EXECUTIVE_BUDGET_POOL = [
 ];
 
 const CTA_WORDING_POOL = [
-  "Hunting in another area? Drop your preferred location to the number in our profile and we'll send what's open.",
-  "Wherever you're searching, message the profile number with your area and we'll reply with available rentals.",
-  "Prefer a different city? Send your target area to the number in our profile and we'll share matching options.",
-  "Your area not listed? Text the profile number with the location you want and we'll send what's available there.",
-  "Tell the profile number which city you're after and we'll come back with rental options for that area.",
-  "Searching outside this area? Text the number in our profile with your preferred location and we'll send available options.",
-  "Prefer another city? Message the profile number with the area you want and we'll reply with what's available.",
-  "Not seeing your area? Text the profile number with your preferred location and we'll share matching rentals.",
-  "Looking in a different area? Send your preferred location to the number in our profile and we'll share what's open.",
-  "Wherever you're looking, text the profile number with your area and we'll come back with available rentals.",
-  "Need a home in a different city? Send your target location to the number in our profile and we'll match what's open.",
-  "Checking another market? Text the number in our bio with the city you want and we'll send open rentals.",
-  "Want options in your city instead? Message the profile number with your area and we'll pull what's available.",
-  "Ready to look in your area? Drop your city to the number in our profile and we'll send current openings.",
-  "Save this tour for your move — or drop your city below and text the number in our profile for open rentals.",
-  "Comparing areas? Save this walkthrough and message the profile number with the city you want to see next.",
-  "Comment the city you're searching in, then text the number in our profile so we can send matching rentals.",
-  "Bookmark this tour for later and text the number in our bio with your preferred city, beds, and timeline.",
+  "Hunting in another area? Drop your preferred city via the profile link and we'll share what's open.",
+  "Wherever you're moving, reach out through the link in our profile with your area and bedroom count.",
+  "Prefer a different city? Send your target area via our profile link and we'll pull matching rentals.",
+  "Your area not featured here? Use our profile link with your city and move-in date to see what is open.",
+  "Tell us which city you're searching through the link in our profile and we'll send open options there.",
+  "Searching elsewhere? Tap the link in our bio with your preferred city, budget, and timeline.",
+  "Need a place in a different market? Share your area through our profile link for current openings.",
+  "Checking another city? Message us via the profile link with the area and bedrooms you need.",
+  "Looking anywhere across the U.S.? Send your preferred city through our profile link for open homes.",
+  "Save this tour for your move, or tap our profile link with your city and bedrooms to get matched.",
+  "Comparing neighborhoods? Comment your target city and reach out via our bio link for current availability.",
+  "Want listings in your area? Use the link in our profile with your city, beds, and target move date.",
 ];
 
 const PINNED_COMMENT_POOL = [
-  'We consider different rental situations — evictions, broken leases, credit challenges, limited rental history, and more. Text the number in our profile with your preferred location and needs.',
-  'Different rental backgrounds are welcome — including past rental challenges. Text the number in our profile with your preferred area and rental needs.',
-  "Your rental search doesn't have to stop because of previous difficulties. We consider situations involving evictions, broken leases, credit challenges, and more. Text the number in our profile.",
-  "Everyone's rental journey is different. Whether it's credit challenges, previous denials, or rental-history concerns, you're welcome to explore options. Text the number in our profile.",
-  'Looking for a home in a different city? Reach out with your preferred location. We consider different rental backgrounds, including past rental challenges. Text the number in our profile.',
+  'We welcome all kinds of rental histories — including past evictions, broken leases, and credit rebuilds anywhere you are searching. Tap the link in our profile with your city and bedrooms.',
+  'Looking in another city or rebuilding after a past rental hurdle? Dedicated second-chance options accept evictions and broken leases nationwide. Reach out via our profile link.',
+  "Your move doesn't stop over a past eviction or broken lease. Dedicated rental options are open across multiple states — send your city and move-in date through our profile link.",
+  "Every renter's background is different. If you have a past eviction, broken lease, or credit hiccup, message your target city via the link in our profile.",
+  'Searching outside this city? Use the link in our profile with your location, bedrooms, and move timeline so we can share what fits.',
 ];
 
 const EMOJI_SERVICE_PARAGRAPH_POOL = [
-  '🏡 Looking for a rental in another location or dealing with rental challenges? We consider different situations, including evictions, broken leases, credit challenges, limited rental history, and more.',
-  '🏡 Searching for a home outside this advertised location? Contact us with your preferred area and rental needs. Different rental circumstances are considered.',
-  "🏡 Everyone's rental journey is different. Whether you're dealing with credit challenges, previous denials, or rental-history concerns, you're welcome to explore available options.",
-  "🏡 Your rental search doesn't have to stop because of previous rental difficulties. We consider situations involving evictions, broken leases, credit challenges, and more.",
-  '🏡 Looking for a home in a different city? Reach out with your preferred location. We consider different rental backgrounds, including past rental challenges.',
+  '🏡 Dealing with past evictions, broken leases, or credit hurdles? Dedicated second-chance options accept those situations across multiple states.',
+  '🏡 Searching for a home in another city? Share your target area and bedrooms through our profile link — flexible options are open nationwide.',
+  "🏡 Your move shouldn't stall over rental history. Dedicated options accept past evictions, broken leases, and credit rebuilds.",
+  '🏡 Looking in a different market? Reach out via our profile link with your city and move date for matching homes.',
 ];
 
 const EMOJI_CTA_POOL = [
-  '📲 Text the number in our profile with your preferred location and rental needs.',
-  "📲 Text the number in our profile with your location and what you're looking for.",
-  '📲 Text the number in our profile with your preferred area and rental needs.',
-  '📲 Text the number in our profile with your location and rental needs.',
+  '📲 Tap the link in our profile with your city and rental needs.',
+  '📲 Message your preferred area and bedrooms via our profile link.',
+  '📲 Use our profile bio link to share your city and move-in date.',
+  '📲 Reach out through our profile link with where you are moving.',
 ];
 
 const SECOND_CHANCE_BRIDGE_POOL = [
@@ -519,77 +531,124 @@ const SECOND_CHANCE_BRIDGE_POOL = [
   'Dedicated fresh-start homes',
   'Rental homes — hurdles accepted',
   'Flexible rental history accepted',
+  'Open homes • Fresh starts welcome',
+  'Rental options — past hurdles ok',
+  'Nationwide second-chance homes',
 ];
 
 const SECOND_CHANCE_CAPTION_POOL = [
-  'Dedicated second-chance options accept past evictions and broken leases across Texas, Charlotte, OKC, and Ohio.',
-  'We maintain dedicated rental homes for eviction histories, broken leases, and credit rebuilds — direct options open now.',
-  'Past eviction or broken lease on your record? Dedicated second-chance options accept those situations across TX, NC, OKC, and OH.',
-  'No guessing — dedicated second-chance housing options are open for past evictions, broken leases, and fresh starts.',
+  'Dedicated second-chance options accept past evictions and broken leases — tell us whichever city you are relocating to.',
+  'Past eviction or broken lease on your record? Dedicated fresh-start rentals accept those backgrounds across multiple states.',
+  'We maintain dedicated rental homes built for eviction histories, broken leases, and credit rebuilds nationwide.',
+  'No guessing — dedicated second-chance housing options accept past evictions and broken leases wherever you are searching.',
+  'Open doors for real-life rental history: past evictions, broken leases, and credit challenges are accepted in markets across the U.S.',
+  'Moving forward after an eviction or broken lease? Direct second-chance options are open without limiting your city search.',
+  'Fresh-start housing options accept past lease hurdles and evictions — share the city you need next.',
+  'Dedicated second-chance leasing is open now for renters with past evictions, broken leases, or thin credit in any target metro.',
 ];
 
 const INFO_AWARENESS_THEMES: Array<{
+  eyebrow: string;
   title: string;
   bullets: string[];
   captionHook: string;
   tags: string[];
 }> = [
   {
+    eyebrow: 'SECOND-CHANCE HOUSING',
     title: 'Evictions & Broken Leases Accepted',
     bullets: [
       'Dedicated second-chance homes open now',
-      'Texas, Charlotte, OKC & Ohio metros',
-      'Direct options for credit rebuilds too',
+      'Options available in cities nationwide',
+      'Direct pathways for credit rebuilds',
     ],
     captionHook:
-      'Evictions and broken leases are accepted through our dedicated second-chance rental options in Dallas, Houston, San Antonio, Austin, Charlotte, Oklahoma City, Columbus, Cleveland, and Cincinnati.',
+      'Evictions and broken leases are accepted through our dedicated second-chance rental options nationwide — tell us any city you are looking in.',
     tags: ['#SecondChanceHousing', '#EvictionFriendly', '#BrokenLeaseHelp', '#SecondChanceRentals', '#FreshStartRentals'],
   },
   {
+    eyebrow: 'FRESH-START RENTALS',
     title: 'Dedicated Options For Fresh Starts',
     bullets: [
       'Built for past eviction history',
       'Broken lease backgrounds accepted',
-      'Multiple bedrooms & metro areas open',
+      '2, 3 & 4+ bedroom layouts open',
     ],
     captionHook:
-      'We do not guess on past evictions — dedicated second-chance options accept eviction and broken-lease backgrounds across TX, Charlotte, OKC, and OH.',
-    tags: ['#SecondChanceLeasing', '#EvictionFriendlyHomes', '#HoustonRentals', '#DallasRentals', '#FlexibleLease'],
+      'No guessing on past rental history — dedicated second-chance homes accept eviction and broken-lease backgrounds across the country.',
+    tags: ['#SecondChanceLeasing', '#EvictionFriendlyHomes', '#RentalHousing', '#FreshStartHomes', '#FlexibleLease'],
   },
   {
+    eyebrow: 'RENTER APPROVAL UPDATE',
     title: 'Ready To Move After A Broken Lease?',
     bullets: [
-      'Have income proof ready to go',
-      'Know your target city & bedrooms',
-      'Share your preferred move-in date',
+      'Have income proof ready to share',
+      'Pick your target city & bedrooms',
+      'Set your ideal move-in timeline',
     ],
     captionHook:
-      'Moving forward after an eviction or broken lease? Dedicated housing options are open across Texas, Charlotte, Oklahoma City, Columbus, Cleveland, and Cincinnati.',
-    tags: ['#BrokenLeaseRentals', '#SecondChanceHousing', '#CharlotteRentals', '#OKCRentals', '#FreshStartRentals'],
+      'Moving forward after an eviction or broken lease? Dedicated second-chance options are open wherever you are planning your next move.',
+    tags: ['#BrokenLeaseRentals', '#SecondChanceHousing', '#HouseHunting', '#RentalOptions', '#FreshStartRentals'],
   },
   {
-    title: 'Drop Your City Below',
+    eyebrow: 'NATIONWIDE OPTIONS OPEN',
+    title: 'Tell Us Which City You Need Next',
     bullets: [
-      'Dallas · Houston · San Antonio · Austin',
-      'Charlotte · Oklahoma City',
-      'Columbus · Cleveland · Cincinnati',
+      'Major metros & growing suburbs',
+      'Houses, townhomes & apartments',
+      'Eviction & broken-lease options open',
     ],
     captionHook:
-      'Dedicated second-chance options accept past evictions and broken leases in TX, Charlotte, OKC, and Ohio. Comment your city below or reach out via the link in our profile.',
-    tags: ['#SecondChanceRentals', '#ColumbusRentals', '#ClevelandRentals', '#CincinnatiRentals', '#SecondChanceHousing'],
+      'Dedicated second-chance housing options accept past evictions and broken leases without locking you into one metro — message us your city.',
+    tags: ['#SecondChanceRentals', '#ApartmentHunting', '#HomeRentals', '#FlexibleRentals', '#SecondChanceHousing'],
   },
   {
+    eyebrow: 'DIRECT LEASING ACCESS',
     title: 'Real Second-Chance Housing Is Open',
     bullets: [
-      'Eviction & broken-lease options ready',
-      'Major TX, NC, OK & OH cities covered',
-      'Reach out with your city & timeline',
+      'Past eviction backgrounds accepted',
+      'Broken leases & credit hurdles welcome',
+      'Share your city, beds & move date',
     ],
     captionHook:
-      'Past eviction or broken lease? Dedicated second-chance options accept those histories across Dallas, Houston, Fort Worth, Charlotte, OKC, and Ohio.',
-    tags: ['#EvictionFriendly', '#FlexibleRentals', '#AustinRentals', '#SanAntonioRentals', '#SecondChanceLeasing'],
+      'Past eviction or broken lease on your record? Dedicated fresh-start rental homes accept those histories in markets nationwide.',
+    tags: ['#EvictionFriendly', '#FlexibleRentals', '#FreshStartRentals', '#RentalHomes', '#SecondChanceLeasing'],
+  },
+  {
+    eyebrow: 'HOUSING OPTIONS UPDATE',
+    title: 'Do Not Wait On Your Next Move',
+    bullets: [
+      'Dedicated homes for past hurdles',
+      'Skip endless dead-end applications',
+      'Send your city & move-in window',
+    ],
+    captionHook:
+      'Rebuilding after a broken lease or eviction takes one solid home — dedicated options are open across cities nationwide.',
+    tags: ['#SecondChanceHousing', '#BrokenLeaseHelp', '#FreshStartHomes', '#RentalProperty', '#FlexibleLease'],
   },
 ];
+
+function buildDynamicCaptionLine1(
+  beds: number,
+  baths: number,
+  city: string,
+  state: string,
+  priceMonthly: number,
+  seed: number
+): string {
+  const p = formatPrice(priceMonthly);
+  const templates = [
+    `${beds} bed ${baths} bath rental in ${city}, ${state} — $${p}/month.`,
+    `Tour this ${beds} bd / ${baths} ba home in ${city}, ${state} at $${p}/mo.`,
+    `Now available in ${city}, ${state}: ${beds} bed, ${baths} bath home for $${p}/month.`,
+    `${city}, ${state} walkthrough — ${beds} bedrooms, ${baths} baths ($${p}/mo).`,
+    `Inside look at a ${beds} bed ${baths} bath rental in ${city}, ${state} — $${p}/month.`,
+    `Spotted this ${beds} bd ${baths} ba layout in ${city}, ${state} at $${p}/mo.`,
+    `${beds} beds, ${baths} baths in ${city}, ${state} listed at $${p}/month.`,
+    `Step inside this ${city}, ${state} ${beds}-bed, ${baths}-bath home ($${p}/mo).`,
+  ];
+  return templates[Math.abs(seed) % templates.length];
+}
 
 const FB_TRUST_SIGNALS = [
   'Pet-friendly.',
@@ -627,7 +686,42 @@ const SECOND_CHANCE_SEARCH_TAGS = [
   '#FlexibleRentals',
 ];
 
-const OVERLAY_LAYOUTS: OverlayLayoutCode[] = ['A', 'B', 'C', 'D'];
+const OVERLAY_LAYOUTS: OverlayLayoutCode[] = ['A', 'B', 'C', 'D', 'E', 'F'];
+
+const OVERLAY_FONT_FAMILIES: OverlayFontFamily[] = [
+  'poppins',
+  'montserrat',
+  'jakarta',
+  'dmsans',
+  'spacegrotesk',
+  'playfair',
+];
+
+const TOUR_VISUAL_THEMES = [
+  'clean_white',
+  'warm_cream',
+  'sky_tint',
+  'champagne_pop',
+  'mint_highlight',
+  'editorial_contrast',
+];
+
+const INFO_VISUAL_THEMES = [
+  'midnight_blue',
+  'obsidian_gold',
+  'emerald_slate',
+  'indigo_sky',
+  'warm_charcoal',
+  'frosted_noir',
+];
+
+function computeAccountSeed(accountKey: string): number {
+  let h = 0;
+  for (let i = 0; i < accountKey.length; i += 1) {
+    h = (h * 33 + accountKey.charCodeAt(i)) >>> 0;
+  }
+  return h;
+}
 
 interface RotationRow {
   account_key: string;
@@ -866,6 +960,8 @@ export async function recordRotationUsed(accountKey: string, plan: PropertyPostP
       last_cta: plan.ctaLine,
       last_cta_at: now,
       last_pinned_comment: plan.pinnedComment,
+      last_service_paragraph: plan.fullCaption.split('\n')[1] || plan.bridgeLine,
+      last_trust_signal: `${plan.fontFamilyId || 'poppins'}|${plan.visualThemeId || 'clean_white'}`,
       recent_cta_history: nextCtaHistory,
       recent_hashtag_sets: nextHashtagHistory,
       recent_cities: nextRecentCities,
@@ -876,12 +972,25 @@ export async function recordRotationUsed(accountKey: string, plan: PropertyPostP
   );
 }
 
-function pickNextFromPool<T extends string>(pool: T[], lastValue: string | null | undefined, cooldownValues?: Set<string>): T {
-  const nonCooldown = pool.filter((item) => item !== lastValue && (!cooldownValues || !cooldownValues.has(item)));
-  if (nonCooldown.length > 0) return nonCooldown[0];
-  const nonLast = pool.filter((item) => item !== lastValue);
-  if (nonLast.length > 0) return nonLast[0];
-  return pool[0];
+function pickNextFromPool<T extends string>(
+  pool: T[],
+  lastValue: string | null | undefined,
+  cooldownValues?: Set<string>,
+  offsetSeed = 0
+): T {
+  const lastIdx = lastValue ? pool.indexOf(lastValue as T) : -1;
+  const start = lastIdx >= 0 ? (lastIdx + 1) % pool.length : Math.abs(offsetSeed) % pool.length;
+  for (let step = 0; step < pool.length; step += 1) {
+    const candidate = pool[(start + step) % pool.length];
+    if (candidate !== lastValue && (!cooldownValues || !cooldownValues.has(candidate))) {
+      return candidate;
+    }
+  }
+  for (let step = 0; step < pool.length; step += 1) {
+    const candidate = pool[(start + step) % pool.length];
+    if (candidate !== lastValue) return candidate;
+  }
+  return pool[Math.abs(offsetSeed) % pool.length];
 }
 
 function resolveAccountGeoPod(accountKey: string, accountLabel?: string): {
@@ -912,7 +1021,7 @@ function getActiveRotationMarkets(
 
   let pool: CityMarketPreset[];
   if (podId === 'rentagain_sc') {
-    // Dedicated Second-Chance lane: TX big cities + Charlotte + OKC + Columbus/Cleveland/Cincinnati
+    // Dedicated Second-Chance lane: TX big cities + Charlotte + OKC showcase tours (nationwide acceptance copy)
     pool = APPROVED_CITY_MARKETS.filter((m) => RENTAGAIN_SECOND_CHANCE_CITIES.includes(m.city));
   } else if (podId === 'tx_okc') {
     pool = sunbeltSafe.filter((m) => m.geoPod === 'tx_okc' || m.state === 'OK');
@@ -963,17 +1072,23 @@ function buildOverlayLines(input: {
   city: string;
   state: string;
   bridgeLine: string;
+  variationSeed?: number;
 }): { top: string[]; bottom: string[]; block: string } {
   const priceStr = `$${formatPrice(input.priceMonthly)}/month`;
+  const priceShort = `$${formatPrice(input.priceMonthly)}/mo`;
   const specStr = `${input.beds} bed | ${input.baths} bath`;
+  const specPlus = `${input.beds} Beds · ${input.baths} Baths`;
   const cityState = `${input.city}, ${input.state}`;
+  const seed = Math.abs(input.variationSeed ?? 0);
+  const promptLine = OVERLAY_BOTTOM_PROMPT_POOL[seed % OVERLAY_BOTTOM_PROMPT_POOL.length];
+  const profileLine = OVERLAY_PROFILE_LINE_POOL[(seed * 3 + 1) % OVERLAY_PROFILE_LINE_POOL.length];
 
   let top: string[];
   let bottom: string[];
 
   if (input.style === 'emoji_c') {
     top = [specStr, `📍 ${cityState}`, `💰 ${priceStr}`];
-    bottom = [input.bridgeLine, 'Text your location', 'Number in profile • No TikTok DMs'];
+    bottom = [input.bridgeLine, promptLine, profileLine];
   } else if (input.style === 'facebook_stripped') {
     top = [priceStr, specStr, cityState];
     bottom = [input.bridgeLine || 'Rental home available'];
@@ -981,26 +1096,34 @@ function buildOverlayLines(input: {
     switch (input.layout) {
       case 'B':
         top = [cityState, specStr, priceStr];
-        bottom = [input.bridgeLine, 'Send us your location', 'Number in profile • No TikTok DMs'];
+        bottom = [input.bridgeLine, promptLine, profileLine];
         break;
       case 'C':
         top = ['Looking for a rental?', specStr, cityState, priceStr];
-        bottom = [input.bridgeLine, 'Text your location', 'Number in profile • No TikTok DMs'];
+        bottom = [input.bridgeLine, promptLine];
         break;
       case 'D':
         top = [`${input.city} rental`, specStr, priceStr];
-        bottom = [input.bridgeLine, "Tell us where you're looking", 'Text the number in our profile'];
+        bottom = [input.bridgeLine, promptLine, profileLine];
+        break;
+      case 'E':
+        top = [priceShort, `${input.city} home`, specPlus];
+        bottom = [input.bridgeLine, profileLine];
+        break;
+      case 'F':
+        top = [`Now open in ${input.city}, ${input.state}`, `${specPlus} • ${priceShort}`];
+        bottom = [input.bridgeLine, promptLine, profileLine];
         break;
       case 'A':
       default:
         top = [priceStr, specStr, cityState];
-        bottom = [input.bridgeLine, 'Text your location', 'Number in profile • No TikTok DMs'];
+        bottom = [input.bridgeLine, promptLine, profileLine];
         break;
     }
     if (input.postType === 'executive') {
       const idx = OVERLAY_LAYOUTS.indexOf(input.layout);
       const budgetLine = EXECUTIVE_BUDGET_POOL[Math.max(0, idx) % EXECUTIVE_BUDGET_POOL.length];
-      bottom = [input.bridgeLine, budgetLine, bottom[1], bottom[2]];
+      bottom = [input.bridgeLine, budgetLine, ...bottom.slice(1)];
     }
   }
 
@@ -1167,11 +1290,14 @@ export async function generateInfoAwarenessPlan(input: {
 }): Promise<PropertyPostPlan> {
   const accountKey = input.accountKey || 'rentagainwithchoi';
   const now = Date.now();
+  const rot = await getRotationState(accountKey);
   const idx = Math.abs(input.themeIndex ?? Math.floor(now / 86_400_000)) % INFO_AWARENESS_THEMES.length;
   const theme = INFO_AWARENESS_THEMES[idx];
-  const ctaLine = CTA_WORDING_POOL[idx % CTA_WORDING_POOL.length];
-  const pinnedComment =
-    'Dedicated second-chance housing options accept past evictions and broken leases in Dallas, Houston, San Antonio, Fort Worth, Austin, Charlotte, OKC, Columbus, Cleveland, and Cincinnati. Tap our profile link with your city, bedrooms, and move-in date.';
+  const seed = computeAccountSeed(accountKey) + idx + rot.recent_cities.length;
+  const ctaLine = pickNextFromPool(CTA_WORDING_POOL, rot.last_cta, undefined, seed + 3);
+  const pinnedComment = pickNextFromPool(PINNED_COMMENT_POOL, rot.last_pinned_comment, undefined, seed + 2);
+  const fontFamilyId = OVERLAY_FONT_FAMILIES[(idx + 2) % OVERLAY_FONT_FAMILIES.length];
+  const visualThemeId = INFO_VISUAL_THEMES[idx % INFO_VISUAL_THEMES.length];
   const fullCaption = [theme.captionHook, ctaLine, theme.tags.join(' ')].join('\n');
 
   const plan: PropertyPostPlan = {
@@ -1179,29 +1305,32 @@ export async function generateInfoAwarenessPlan(input: {
     style: 'reach_v2',
     intentMode: 'second_chance',
     pricingTier: 'value',
+    fontFamilyId,
+    visualThemeId,
+    infoEyebrow: theme.eyebrow,
     geoPod: 'rentagain_sc',
     infoCardTitle: theme.title,
     infoCardBullets: theme.bullets,
-    city: input.city || 'Multi-City',
+    city: input.city || 'Nationwide',
     state: input.state || 'US',
     neighborhood: '',
     beds: 0,
     baths: 0,
     priceMonthly: 0,
     isIllustrativePrice: false,
-    layout: 'A',
+    layout: OVERLAY_LAYOUTS[idx % OVERLAY_LAYOUTS.length],
     overlayTopLines: [theme.title],
     overlayBottomLines: theme.bullets,
     // Keep property-tour overlay compliance clean while card renderer draws infoCardTitle/Bullets directly
-    overlayBlock: 'Second-chance housing options available across TX, Charlotte, OKC, and Ohio',
-    bridgeLine: 'Second-chance options open',
+    overlayBlock: 'Second-chance housing options available in cities nationwide',
+    bridgeLine: SECOND_CHANCE_BRIDGE_POOL[idx % SECOND_CHANCE_BRIDGE_POOL.length],
     captionLine1: theme.captionHook,
     ctaLine,
     hashtags: theme.tags,
     fullCaption,
     pinnedComment,
     facebookCaption: fullCaption,
-    locationTag: 'Texas, North Carolina, Oklahoma & Ohio',
+    locationTag: 'United States',
     trimStartSec: 0,
     trimEndSec: null,
     coverOffsetMs: 2500,
@@ -1290,13 +1419,24 @@ export async function generatePropertyPostPlan(input: {
     ? Math.round(Number(input.priceMonthly))
     : defaultPriceForMarket(market, beds, baths, postType, parsedSpecs, pricingTier);
 
+  const accountSeed = computeAccountSeed(accountKey);
+  const slotSeed = typeof input.slotIndexInDay === 'number' ? input.slotIndexInDay : 0;
+  const variationSeed = accountSeed + rot.recent_cities.length * 7 + slotSeed * 5;
+
   const layout: OverlayLayoutCode =
     input.layout && OVERLAY_LAYOUTS.includes(input.layout)
       ? input.layout
-      : OVERLAY_LAYOUTS[(OVERLAY_LAYOUTS.indexOf((rot.last_layout as OverlayLayoutCode) || 'D') + 1) % OVERLAY_LAYOUTS.length];
+      : OVERLAY_LAYOUTS[
+          (Math.max(0, OVERLAY_LAYOUTS.indexOf((rot.last_layout as OverlayLayoutCode) || 'F')) + 1 + (accountSeed % 2)) %
+            OVERLAY_LAYOUTS.length
+        ];
+
+  const [lastFont, lastTheme] = String(rot.last_trust_signal || '').split('|');
+  const fontFamilyId = pickNextFromPool(OVERLAY_FONT_FAMILIES, lastFont, undefined, variationSeed);
+  const visualThemeId = pickNextFromPool(TOUR_VISUAL_THEMES, lastTheme, undefined, variationSeed + 2);
 
   const bridgePool = resolvedIntent === 'second_chance' ? SECOND_CHANCE_BRIDGE_POOL : OVERLAY_BRIDGE_POOL;
-  const bridgeLine = pickNextFromPool(bridgePool, rot.last_bridge);
+  const bridgeLine = pickNextFromPool(bridgePool, rot.last_bridge, undefined, variationSeed);
 
   const now = Date.now();
   const cutoff48h = now - 48 * 60 * 60 * 1000;
@@ -1305,12 +1445,12 @@ export async function generatePropertyPostPlan(input: {
   );
   const ctaLine =
     style === 'emoji_c'
-      ? pickNextFromPool(EMOJI_CTA_POOL, rot.last_cta, recentCtaSet)
-      : pickNextFromPool(CTA_WORDING_POOL, rot.last_cta, recentCtaSet);
+      ? pickNextFromPool(EMOJI_CTA_POOL, rot.last_cta, recentCtaSet, variationSeed)
+      : pickNextFromPool(CTA_WORDING_POOL, rot.last_cta, recentCtaSet, variationSeed);
 
-  const pinnedComment = pickNextFromPool(PINNED_COMMENT_POOL, rot.last_pinned_comment);
+  const pinnedComment = pickNextFromPool(PINNED_COMMENT_POOL, rot.last_pinned_comment, undefined, variationSeed);
   const neighborhood = String(input.neighborhood || '').trim();
-  const tagSeed = (typeof input.slotIndexInDay === 'number' ? input.slotIndexInDay * 3 : 0) + (rot.okc_counter || 0);
+  const tagSeed = slotSeed * 3 + (rot.okc_counter || 0) + (accountSeed % 11);
   const hashtags = selectRotatedHashtags(market, neighborhood, rot.recent_hashtag_sets, resolvedIntent, tagSeed);
 
   const overlay = buildOverlayLines({
@@ -1324,13 +1464,19 @@ export async function generatePropertyPostPlan(input: {
     city: market.city,
     state: market.state,
     bridgeLine,
+    variationSeed,
   });
 
-  const captionLine1 = `${beds} bed ${baths} bath rental in ${market.city}, ${market.state} — $${formatPrice(priceMonthly)}/month.`;
-  const secondChanceLine = pickNextFromPool(SECOND_CHANCE_CAPTION_POOL, rot.last_service_paragraph);
+  const captionLine1 = buildDynamicCaptionLine1(beds, baths, market.city, market.state, priceMonthly, variationSeed);
+  const secondChanceLine = pickNextFromPool(
+    SECOND_CHANCE_CAPTION_POOL,
+    rot.last_service_paragraph,
+    undefined,
+    variationSeed
+  );
   let fullCaption = '';
   if (style === 'emoji_c') {
-    const emojiService = pickNextFromPool(EMOJI_SERVICE_PARAGRAPH_POOL, rot.last_service_paragraph);
+    const emojiService = pickNextFromPool(EMOJI_SERVICE_PARAGRAPH_POOL, rot.last_service_paragraph, undefined, variationSeed);
     fullCaption = [
       `🛏️ ${beds} Beds | 🛁 ${baths} Baths`,
       `📍 ${market.city}, ${market.state}`,
@@ -1364,7 +1510,7 @@ export async function generatePropertyPostPlan(input: {
     fullCaption = [captionLine1, ctaLine, hashtags.join(' ')].join('\n');
   }
 
-  const fbTrust = pickNextFromPool(FB_TRUST_SIGNALS, rot.last_trust_signal);
+  const fbTrust = pickNextFromPool(FB_TRUST_SIGNALS, rot.last_trust_signal, undefined, variationSeed);
   const facebookCaption = [
     `${beds} Beds | ${baths} Baths | $${formatPrice(priceMonthly)}/month | ${market.city}, ${market.state}`,
     '',
@@ -1382,6 +1528,8 @@ export async function generatePropertyPostPlan(input: {
     style,
     intentMode: resolvedIntent,
     pricingTier,
+    fontFamilyId,
+    visualThemeId,
     geoPod: pod.podId,
     city: market.city,
     state: market.state,
@@ -1454,6 +1602,7 @@ export function rebuildPlanText(plan: PropertyPostPlan): PropertyPostPlan {
   }
   const intentMode: 'discovery' | 'second_chance' =
     plan.intentMode === 'second_chance' ? 'second_chance' : 'discovery';
+  const seed = computeAccountSeed(`${plan.city}:${plan.state}:${plan.priceMonthly}:${plan.layout}:${plan.fontFamilyId || ''}`);
   const overlay = buildOverlayLines({
     layout: plan.layout,
     style: plan.style,
@@ -1466,10 +1615,22 @@ export function rebuildPlanText(plan: PropertyPostPlan): PropertyPostPlan {
     state: plan.state,
     bridgeLine:
       plan.bridgeLine ||
-      (intentMode === 'second_chance' ? SECOND_CHANCE_BRIDGE_POOL[0] : OVERLAY_BRIDGE_POOL[0]),
+      (intentMode === 'second_chance'
+        ? SECOND_CHANCE_BRIDGE_POOL[seed % SECOND_CHANCE_BRIDGE_POOL.length]
+        : OVERLAY_BRIDGE_POOL[seed % OVERLAY_BRIDGE_POOL.length]),
+    variationSeed: seed,
   });
   const market = findCityMarket(plan.city, plan.state);
-  const captionLine1 = `${plan.beds} bed ${plan.baths} bath rental in ${plan.city}, ${plan.state} — $${formatPrice(plan.priceMonthly)}/month.`;
+  const priceToken = formatPrice(plan.priceMonthly);
+  const keepExistingLine1 =
+    Boolean(plan.captionLine1?.trim()) &&
+    plan.captionLine1.includes(plan.city) &&
+    plan.captionLine1.includes(priceToken) &&
+    plan.captionLine1.includes(String(plan.beds));
+  const captionLine1 = keepExistingLine1
+    ? plan.captionLine1.trim()
+    : buildDynamicCaptionLine1(plan.beds, plan.baths, plan.city, plan.state, plan.priceMonthly, seed * 31 + plan.beds * 7 + plan.priceMonthly);
+  const secondChanceLine = SECOND_CHANCE_CAPTION_POOL[(seed * 3 + 1) % SECOND_CHANCE_CAPTION_POOL.length];
   const cleanTags = (plan.hashtags || []).slice(0, 5);
   while (cleanTags.length < 5 && market) {
     const extra = ['#RentalHomes', '#ApartmentTour', '#HouseHunting', market.stateTag, market.cityTag].find(
@@ -1494,7 +1655,7 @@ export function rebuildPlanText(plan: PropertyPostPlan): PropertyPostPlan {
       `📍 ${plan.city}, ${plan.state}`,
       `💰 $${formatPrice(plan.priceMonthly)}/month`,
       '',
-      EMOJI_SERVICE_PARAGRAPH_POOL[0],
+      EMOJI_SERVICE_PARAGRAPH_POOL[seed % EMOJI_SERVICE_PARAGRAPH_POOL.length],
       '',
       plan.ctaLine.startsWith('📲') ? plan.ctaLine : `📲 ${plan.ctaLine}`,
       '',
@@ -1506,7 +1667,7 @@ export function rebuildPlanText(plan: PropertyPostPlan): PropertyPostPlan {
         ? [
             captionLine1,
             'We have properties for every budget — and options in other locations too.',
-            SECOND_CHANCE_CAPTION_POOL[0],
+            secondChanceLine,
             plan.ctaLine,
             cleanTags.join(' '),
           ].join('\n')
@@ -1517,7 +1678,7 @@ export function rebuildPlanText(plan: PropertyPostPlan): PropertyPostPlan {
             cleanTags.join(' '),
           ].join('\n');
   } else if (intentMode === 'second_chance') {
-    fullCaption = [captionLine1, SECOND_CHANCE_CAPTION_POOL[0], plan.ctaLine, cleanTags.join(' ')].join('\n');
+    fullCaption = [captionLine1, secondChanceLine, plan.ctaLine, cleanTags.join(' ')].join('\n');
   } else {
     fullCaption = [captionLine1, plan.ctaLine, cleanTags.join(' ')].join('\n');
   }

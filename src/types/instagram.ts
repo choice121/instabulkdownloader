@@ -580,7 +580,14 @@ export interface CloudVaultAsset {
 export type PropertyPostType = 'standard' | 'executive' | 'reach' | 'info_awareness';
 export type PropertyPostStyle = 'reach_v2' | 'emoji_c' | 'facebook_stripped';
 export type PropertyIntentMode = 'auto_3_plus_2' | 'discovery' | 'second_chance';
-export type OverlayLayoutCode = 'A' | 'B' | 'C' | 'D';
+export type OverlayLayoutCode = 'A' | 'B' | 'C' | 'D' | 'E' | 'F';
+export type OverlayFontFamily =
+  | 'poppins'
+  | 'montserrat'
+  | 'jakarta'
+  | 'dmsans'
+  | 'spacegrotesk'
+  | 'playfair';
 export type PostReviewStatus = 'draft' | 'approved' | 'scheduled' | 'published';
 
 export interface VideoSafetyReport {
@@ -621,6 +628,9 @@ export interface PropertyPostPlan {
   style: PropertyPostStyle;
   intentMode?: 'discovery' | 'second_chance';
   pricingTier?: 'standard' | 'value';
+  fontFamilyId?: OverlayFontFamily;
+  visualThemeId?: string;
+  infoEyebrow?: string;
   infoCardTitle?: string;
   infoCardBullets?: string[];
   geoPod?: string;

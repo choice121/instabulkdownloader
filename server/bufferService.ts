@@ -10,6 +10,7 @@ import {
   updateCloudVaultAssetStatus,
 } from './cloudVault';
 import { recordRotationUsed } from './postComposer';
+import { recordPendingPinAlert } from './pinAlertService';
 import { isSupabaseConfigured } from './supabaseSync';
 
 const BUFFER_GRAPHQL_URL = 'https://api.buffer.com';
@@ -598,7 +599,7 @@ export async function reconcilePublishedBufferPosts(): Promise<{
   const cutoffMs = Date.now() + 2 * 60 * 1000;
   const { data, error } = await db
     .from('cloud_assets')
-    .select('id, buffer_post_id, scheduled_for, status, file_deleted_at')
+    .select('id, buffer_post_id, scheduled_for, status, file_deleted_at, post_plan_json, target_account_label, target_account_id')
     .eq('publish_channel', 'buffer')
     .neq('status', 'posted')
     .not('buffer_post_id', 'is', null)
@@ -618,18 +619,35 @@ export async function reconcilePublishedBufferPosts(): Promise<{
       id
       status
       sentAt
+      externalLink
       error {
         message
       }
     }
   }`;
 
-  for (const row of data as Array<{ id: string; buffer_post_id: string | null }>) {
+  for (const row of data as Array<{
+    id: string;
+    buffer_post_id: string | null;
+    post_plan_json?: {
+      city?: string;
+      state?: string;
+      pinnedComment?: string;
+      marketLabel?: string;
+    } | null;
+    target_account_label?: string | null;
+  }>) {
     if (!row.buffer_post_id) continue;
     checked += 1;
     try {
       const res = await bufferGraphql<{
-        post?: { id?: string; status?: string; sentAt?: string | null; error?: { message?: string } | null } | null;
+        post?: {
+          id?: string;
+          status?: string;
+          sentAt?: string | null;
+          externalLink?: string | null;
+          error?: { message?: string } | null;
+        } | null;
       }>(apiKey, query, { input: { id: row.buffer_post_id } });
 
       const status = String(res.post?.status || '').toLowerCase();
@@ -639,6 +657,26 @@ export async function reconcilePublishedBufferPosts(): Promise<{
           buffer_status: 'sent',
           buffer_error: null,
         });
+        const plan = row.post_plan_json;
+        const cityLabel =
+          plan?.city && plan?.state
+            ? `${plan.city}, ${plan.state}`
+            : plan?.marketLabel || 'Property Tour';
+        const channelName = String(row.target_account_label || 'tiktok')
+          .replace(/\s*\(tiktok\)\s*/i, '')
+          .replace(/^@/, '')
+          .trim();
+        const pinnedComment =
+          (plan?.pinnedComment && plan.pinnedComment.trim()) ||
+          `Want details on ${cityLabel} or other current openings? Check the contact link in our profile and share your preferred city, bedrooms, and move-in timeframe.`;
+        await recordPendingPinAlert({
+          assetId: row.id,
+          bufferPostId: row.buffer_post_id,
+          channelName,
+          cityLabel,
+          liveUrl: res.post?.externalLink || '',
+          pinnedComment,
+        }).catch(() => {});
         cleaned += 1;
       } else if (status === 'error') {
         await updateCloudVaultAssetFields(row.id, {
@@ -765,45 +803,65 @@ function classifyCommentIntent(text: string): CommentIntent {
   return 'other';
 }
 
+function stableHashIndex(seed: string, modulus: number): number {
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i += 1) {
+    h ^= seed.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return Math.abs(h) % modulus;
+}
+
 function buildCompliantSuggestedReply(input: {
   intent: CommentIntent;
   channelName: string;
   detectedCity: string | null;
   authorUsername: string;
+  engagementId?: string;
 }): { contactUrl: string; suggestedReply: string } {
   const src = channelNameToSrcSlug(input.channelName);
   const cityParam = input.detectedCity ? `&city=${encodeURIComponent(input.detectedCity)}` : '';
+  // Kept as reference metadata only — never pasted verbatim into public TikTok comments
   const contactUrl = `https://choice-properties-site.pages.dev/chat?src=${src}${cityParam}`;
-  const area = input.detectedCity || 'your preferred area';
+  const area = input.detectedCity || 'your target area';
+  const idx = stableHashIndex(`${input.engagementId || ''}:${input.authorUsername}:${input.intent}`, 3);
 
-  // Compliant: no literal phone digits, no banned marketing claims, clean /chat link (no prefilled SMS body)
-  switch (input.intent) {
-    case 'screening_question':
-      return {
-        contactUrl,
-        suggestedReply: `Different rental backgrounds are reviewed privately. Reach out directly at our profile link (${contactUrl}) with ${area}, bedrooms, and move-in timeframe so we can share current options.`,
-      };
-    case 'location_question':
-      return {
-        contactUrl,
-        suggestedReply: `We cover multiple cities including ${area}. Message us through the link in our profile (${contactUrl}) with your target neighborhood, bedroom count, and budget to check current openings.`,
-      };
-    case 'hot_lead':
-      return {
-        contactUrl,
-        suggestedReply: `Happy to share current availability in ${area}. Tap our profile link (${contactUrl}) and send your preferred city, bedrooms, and move-in date.`,
-      };
-    case 'details_question':
-      return {
-        contactUrl,
-        suggestedReply: `Sent you the easiest way to get full details — reach our team at ${contactUrl} with ${area}, bed count, and target budget so we can match open homes.`,
-      };
-    default:
-      return {
-        contactUrl,
-        suggestedReply: `Thanks for watching! If you're searching in ${area}, connect with us directly at ${contactUrl} with your city and bedroom needs.`,
-      };
-  }
+  // Rotating natural human-sounding phrasings:
+  // Zero raw https:// URLs (protects TikTok reach from link-spam filtering),
+  // zero literal phone digits, zero banned marketing phrases, zero prefilled SMS text.
+  const templates: Record<CommentIntent, string[]> = {
+    screening_question: [
+      `Different rental backgrounds are reviewed privately. Tap the link in our profile and share ${area}, bedroom count, and move-in timing so we can check current options.`,
+      `We look at each rental background case by case. Reach out using our bio link with ${area}, bedrooms needed, and when you plan to move.`,
+      `Happy to go over screening privately. Open the link in our profile and let us know ${area}, bed count, and your ideal move-in window.`,
+    ],
+    location_question: [
+      `We share openings across several cities including ${area}. Check the link in our profile and send your preferred neighborhood, bedrooms, and budget.`,
+      `Options cover multiple areas including ${area}. Use our bio link to share the city, bed count, and target budget you want to check.`,
+      `We work in several metro areas including ${area}. Tap our profile link with your preferred part of town and move-in timing.`,
+    ],
+    hot_lead: [
+      `Glad to share what is open right now in ${area}. Tap the link in our profile and send your city, bedroom count, and move-in date.`,
+      `We can help you check current availability in ${area}. Reach out through our bio link with bedrooms needed and target timing.`,
+      `Happy to send over current listings for ${area}. Open our profile link and share your preferred area, beds, and move-in month.`,
+    ],
+    details_question: [
+      `For full details on ${area} and similar options, reach us through the link in our profile with your bedroom count, target budget, and move-in window.`,
+      `Happy to share details — tap our bio link and let us know ${area}, how many bedrooms you need, and when you are looking to move.`,
+      `Check the link in our profile to get full property details for ${area} along with your bedroom and budget preferences.`,
+    ],
+    other: [
+      `Thanks for watching! If you are looking in ${area}, tap the link in our profile and share your city and bedroom needs.`,
+      `Appreciate the comment! Reach out through our bio link anytime if you want to check openings in ${area}.`,
+      `Thanks for stopping by. You can reach our team via the link in our profile with your target city and move-in timing.`,
+    ],
+  };
+
+  const choices = templates[input.intent] || templates.other;
+  return {
+    contactUrl,
+    suggestedReply: choices[idx % choices.length],
+  };
 }
 
 export async function listBufferComments(options?: {
@@ -939,6 +997,7 @@ export async function listBufferComments(options?: {
         channelName,
         detectedCity,
         authorUsername: n.author?.username || '',
+        engagementId: n.id,
       });
       return {
         id: n.id,

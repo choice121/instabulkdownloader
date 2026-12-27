@@ -23,6 +23,7 @@ import {
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { proxyMediaUrl } from '../lib/format';
 import { CommentSeoPanel } from './CommentSeoPanel';
+import { AutomationControlPanel } from './AutomationControlPanel';
 import { PostStudioModal } from './PostStudioModal';
 import type {
   BufferStatus,
@@ -739,8 +740,11 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
         )}
       </div>
 
-      {/* Official Buffer Comment Hub & Live SEO Keywords Panel */}
+      {/* Official Buffer Comment Review Queue & Live SEO Keywords Panel */}
       <CommentSeoPanel onToast={onToast} />
+
+      {/* Safety-Locked Automation Control Panel (Auto-Reply Lock, Pin Email Alerts, Auto-Refill) */}
+      <AutomationControlPanel onToast={onToast} />
 
       {/* Upcoming Schedule Queue */}
       {scheduledAssets.length > 0 && (

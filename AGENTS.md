@@ -45,3 +45,15 @@ Read **[`docs/AI_OPERATIONS_PLAYBOOK.md`](./docs/AI_OPERATIONS_PLAYBOOK.md)** BE
 - **Buffer GraphQL trap:** `filter: { status: [scheduled] }` **MUST** use an unquoted GraphQL enum literal (`scheduled`, NOT `"scheduled"`).
 - **One-off `tsx -e` trap:** Wrap async code in `async function main()` (no top-level `await` in CJS eval mode).
 - **Secrets & Git:** NEVER commit `.env`, API keys, Supabase keys, Buffer keys, or GitHub PATs. Never persist PATs in `.git/config`. Always run `npm run lint` (`tsc --noEmit`) and `npm run build` (`vite build`) before pushing.
+
+## 6. Hard-Locked Comment Automation, Email Pin Alerts & Auto-Refill
+1. **CRITICAL — NEVER start commenting automatically yet!**
+   - `autoReplyEnabled` **AND** `trainingApproved` in `server/commentReviewService.ts` (`mba.studio_state` id `comment_review_queue_v1`) **MUST stay `false`** until the owner explicitly discusses, reviews, edits, trains, and signs off on comment reply wording.
+   - `runSafeAutoReplyTick()` is a **strict no-op** unless **both** flags are `true`, and `updateCommentAutomationSettings()` throws an error if an API caller tries to enable `autoReplyEnabled: true` without `trainingApproved: true`.
+   - Even after future training sign-off, the worker only sends replies explicitly marked `reviewStatus === 'approved'`, during `8 AM–10 PM US Central`, max `6/hr/account`, `3–7 min` spacing, `24h` per-author dedup, and **never** pastes raw `https://` URLs into public TikTok comments (use rotating natural `"link in our profile"` / `"bio link"` copy).
+2. **Per-Person Review Queue:**
+   - Every unreplied comment enters `pending_review` (or `held` for non-lead/`other` comments) so the owner can inspect, edit text, add training notes, save, approve, hold, dismiss, or explicitly click **Send Now** for a single person.
+3. **Live Pinned-Comment Email Alerts (`server/pinAlertService.ts`):**
+   - When `reconcilePublishedBufferPosts()` confirms a Buffer post is `sent`, it records a pending pin alert (with `externalLink` + `pinnedComment`) and emails **`pollockjames50@gmail.com`** via Resend (`RESEND_API_KEY`, `RESEND_FROM_EMAIL`). Without `RESEND_API_KEY`, alerts stay cleanly queued in the UI (`pending_email_config`) with zero fake sends.
+4. **Queue-Depth Auto-Refill (`server/autoRefillService.ts`):**
+   - Defaults to **`autoRefillEnabled: false`** (paused). When enabled or triggered via `POST /api/v1/automation/refill/run`, checks queue depth across the 3 channels and refills from ready Vault clips or oldest unused `@erikvazquezrealestate` reels via `yt-dlp` `1080×1920` DASH.

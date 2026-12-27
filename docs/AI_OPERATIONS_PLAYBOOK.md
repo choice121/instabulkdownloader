@@ -48,7 +48,10 @@ This manual trains **any AI coding agent or operator** to run, maintain, edit, p
 | `server/bufferService.ts` | Buffer GraphQL + `tus` upload, `scheduleBufferVideoPost()`, `editBufferScheduledPost()`, `deleteBufferScheduledPost()`, `reconcilePublishedBufferPosts()` |
 | `server/autopilotService.ts` | End-to-end batch orchestrator: slot picking → plan generation → safety scan & render → Buffer/TikTok Inbox scheduling → rotation recording |
 | `server/cloudVault.ts` | Supabase Storage stream/upload/delete (`updateCloudVaultAssetStatus(..., { deleteFile: true })` deletes **both** raw + prepared blobs) |
-| `server/tiktokDrafts.ts` | TikTok OAuth, chunked Inbox upload, `fetchTikTokPublishStatus()`, 60-second background dispatcher + Buffer auto-cleanup sweeper |
+| `server/tiktokDrafts.ts` | TikTok OAuth, chunked Inbox upload, `fetchTikTokPublishStatus()`, 60-second background dispatcher + Buffer auto-cleanup sweeper + locked safe hooks |
+| `server/commentReviewService.ts` | Per-person Comment Review Queue (`comment_review_queue_v1`) + **hard-locked** Safe Auto-Reply Worker (`autoReplyEnabled: false`, `trainingApproved: false`) |
+| `server/pinAlertService.ts` | Live Pinned-Comment queue + Resend email alerts (`pin_alerts_v1`, default `pollockjames50@gmail.com`) |
+| `server/autoRefillService.ts` | Queue-depth auto-refill monitor (`auto_refill_v1`, defaults paused) pulling ready clips or oldest unused source reels |
 
 ---
 
@@ -243,6 +246,11 @@ Every clip goes through `preparePropertyVideoAsset()` (`server/videoPrep.ts`) **
 | `/api/v1/vault/autopilot/start` / `jobs` / `:jobId` | `POST`/`GET` | Batch prepare & schedule across channels |
 | `/api/v1/vault/assets/:id/send-tiktok-draft` / `check-tiktok-status` | `POST` | Immediate Inbox draft & status check |
 | `/api/v1/media/analyze` / `master` | `POST` | Standalone FFmpeg analysis & mastering |
+| `/api/v1/comments/review` / `:id` / `bulk` | `GET`/`PATCH`/`POST` | Per-person Comment Review Queue (edit, save, approve, hold) |
+| `/api/v1/comments/review/:id/send` / `dismiss` | `POST` | Manual single-person reply send or dismiss in Buffer |
+| `/api/v1/comments/automation` | `PATCH` | Locked auto-reply settings (requires `trainingApproved: true`) |
+| `/api/v1/pins/alerts` / `config` / `test` / `:id` | `GET`/`PATCH`/`POST` | Live pinned-comment alerts & Resend email delivery |
+| `/api/v1/automation/refill` / `run` | `GET`/`PATCH`/`POST` | Queue-depth auto-refill config & manual trigger |
 
 ---
 
@@ -287,3 +295,16 @@ main().catch((e) => { console.error(e); process.exit(1); });
 5. Verify no raw secrets or disallowed compliance phrases exist in staged diffs.
 6. Never store GitHub PATs in `.git/config` — use a one-shot authenticated push URL only when explicitly pushing.
 7. Run `npm run test:processing` after any change to `server/mediaMaster.ts` or `server/mediaAnalyzer.ts`.
+
+---
+
+## 10. Comment Automation Policy (HARD LOCKED OFF)
+
+> **DO NOT ENABLE AUTOMATIC COMMENTING YET.**
+> The owner MUST carefully discuss, review, edit, and train per-person comment replies before `autoReplyEnabled` may ever be turned on.
+
+- **Double Lock:** Both `trainingApproved: false` and `autoReplyEnabled: false` are enforced in `server/commentReviewService.ts` (`mba.studio_state` id `'comment_review_queue_v1'`). Neither flag may default to `true`, and `runSafeAutoReplyTick()` is a strict no-op while either is `false`.
+- **URL-Free Replies:** `buildCompliantSuggestedReply()` (`server/bufferService.ts`) rotates natural human-sounding phrasings referencing `"the link in our profile"` / `"our bio link"` — never paste raw `https://` links into public TikTok comments.
+- **Per-Person Review:** Edit drafts inline in `CommentSeoPanel` (`Per-Person Comment Review`). User edits set `editedByUser: true` and are never overwritten on inbox re-sync.
+- **Pin Email Alerts:** Buffer API cannot pin comments. Once `reconcilePublishedBufferPosts()` sees `status === 'sent'`, `pinAlertService.ts` logs the `externalLink` + `pinnedComment` and emails `pollockjames50@gmail.com` via Resend when `RESEND_API_KEY` is configured on the server.
+- **Auto-Refill:** `autoRefillService.ts` stays paused (`autoRefillEnabled: false`) until toggled on in `AutomationControlPanel`.

@@ -166,9 +166,10 @@ export async function preparePropertyVideoAsset(input: {
       probe.width > 0 && probe.height > 0 && sourceFps > 0 && probe.bitRate > 0
         ? probe.bitRate / (probe.width * probe.height * sourceFps)
         : 0;
-    const isOlderOrSoftSource =
-      minSourceDim < 900 || (bitsPerPixelPerFrame > 0 && bitsPerPixelPerFrame < 0.06);
     const isLowResSource = minSourceDim < 700;
+    const isVp9Source = /vp0?9/i.test(String(probe.videoCodec || ''));
+    const isOlderOrSoftSource =
+      minSourceDim < 900 || (!isVp9Source && bitsPerPixelPerFrame > 0 && bitsPerPixelPerFrame < 0.045);
     const isHdrSource =
       probe.colorTransfer === 'smpte2084' || probe.colorTransfer === 'arib-std-b67';
     if (isLowResSource) {
@@ -363,7 +364,7 @@ export async function preparePropertyVideoAsset(input: {
         '-map',
         '1:a:0',
         '-af',
-        `atrim=start=${selectedMusic.startOffsetSec.toFixed(2)}:duration=${estOutputDur.toFixed(2)},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.45,afade=t=out:st=${fadeOutStart.toFixed(2)}:d=${fadeOutDur.toFixed(2)},loudnorm=I=-14:TP=-1.8:LRA=10,aresample=48000,alimiter=limit=-1.6dB:attack=5:release=50:level=disabled`,
+        `atrim=start=${selectedMusic.startOffsetSec.toFixed(2)}:duration=${estOutputDur.toFixed(2)},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.45,afade=t=out:st=${fadeOutStart.toFixed(2)}:d=${fadeOutDur.toFixed(2)},loudnorm=I=-14:TP=-1.8:LRA=10,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,alimiter=limit=-1.6dB:attack=5:release=50:level=disabled`,
         '-c:a',
         'aac',
         '-b:a',
@@ -384,7 +385,7 @@ export async function preparePropertyVideoAsset(input: {
         '-map',
         '0:a?',
         '-af',
-        `aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,asetrate=${shiftedRate},aresample=48000,atempo=${tempoAdjust.toFixed(4)},loudnorm=I=-14:TP=-1.8:LRA=11,aresample=48000,alimiter=limit=-1.6dB:attack=5:release=50:level=disabled`,
+        `aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,asetrate=${shiftedRate},aresample=48000,atempo=${tempoAdjust.toFixed(4)},loudnorm=I=-14:TP=-1.8:LRA=11,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,alimiter=limit=-1.6dB:attack=5:release=50:level=disabled`,
         '-c:a',
         'aac',
         '-b:a',
@@ -400,7 +401,7 @@ export async function preparePropertyVideoAsset(input: {
         '-map',
         '0:a?',
         '-af',
-        `${audioTempo}loudnorm=I=-14:TP=-1.8:LRA=11,aresample=48000,alimiter=limit=-1.6dB:attack=5:release=50:level=disabled`,
+        `${audioTempo}loudnorm=I=-14:TP=-1.8:LRA=11,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,alimiter=limit=-1.6dB:attack=5:release=50:level=disabled`,
         '-c:a',
         'aac',
         '-b:a',
@@ -415,7 +416,7 @@ export async function preparePropertyVideoAsset(input: {
     args.push('-movflags', '+faststart', outPath);
 
     try {
-      await execFileAsync(FFMPEG_BIN, args, { timeout: 180_000, maxBuffer: 4 * 1024 * 1024 });
+      await execFileAsync(FFMPEG_BIN, args, { timeout: 300_000, maxBuffer: 4 * 1024 * 1024 });
     } catch (err) {
       const msg = err instanceof Error ? sanitizeProcessingError(err.message) : 'FFmpeg processing failed';
       throw new Error(`Could not render prepared video: ${msg}`);

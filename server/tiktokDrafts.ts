@@ -13,6 +13,8 @@ import {
   updateCloudVaultAssetStatus,
 } from './cloudVault';
 import { reconcilePublishedBufferPosts } from './bufferService';
+import { runSafeAutoReplyTick } from './commentReviewService';
+import { runQueueRefillCheck } from './autoRefillService';
 import { recordRotationUsed } from './postComposer';
 import { isSupabaseConfigured } from './supabaseSync';
 
@@ -762,6 +764,8 @@ export async function fetchTikTokPublishStatus(assetId: string): Promise<{
 }
 
 let dispatchRunning = false;
+let lastRefillCheckAt = 0;
+const REFILL_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 
 export async function runDueScheduledDispatches(): Promise<void> {
   if (dispatchRunning) return;
@@ -779,27 +783,29 @@ export async function runDueScheduledDispatches(): Promise<void> {
       .lte('scheduled_for', now)
       .limit(10);
 
-    if (error || !Array.isArray(data)) return;
-    for (const row of data as Array<{
-      id: string;
-      target_account_id: string | null;
-      tiktok_send_status: string | null;
-    }>) {
-      if (!row.target_account_id) continue;
-      if (row.tiktok_send_status === 'sending' || row.tiktok_send_status === 'sent' || row.tiktok_send_status === 'error') {
-        continue;
-      }
-      try {
-        await sendCloudAssetToTikTokDrafts({
-          assetId: row.id,
-          openId: row.target_account_id,
-          allowReassign: true,
-        });
-      } catch {
-        // Error already persisted on row by sendCloudAssetToTikTokDrafts
+    if (!error && Array.isArray(data)) {
+      for (const row of data as Array<{
+        id: string;
+        target_account_id: string | null;
+        tiktok_send_status: string | null;
+      }>) {
+        if (!row.target_account_id) continue;
+        if (row.tiktok_send_status === 'sending' || row.tiktok_send_status === 'sent' || row.tiktok_send_status === 'error') {
+          continue;
+        }
+        try {
+          await sendCloudAssetToTikTokDrafts({
+            assetId: row.id,
+            openId: row.target_account_id,
+            allowReassign: true,
+          });
+        } catch {
+          // Error already persisted on row by sendCloudAssetToTikTokDrafts
+        }
       }
     }
-    // Auto-delete cloud video files once Buffer confirms a scheduled post is 'sent'
+
+    // Auto-delete cloud video files once Buffer confirms a scheduled post is 'sent' (+ record pending pin alert email)
     await reconcilePublishedBufferPosts().catch(() => {});
 
     // Also auto-check sent TikTok Inbox items and delete cloud blobs once PUBLISH_COMPLETE
@@ -815,6 +821,15 @@ export async function runDueScheduledDispatches(): Promise<void> {
       for (const row of sentTt as Array<{ id: string }>) {
         await fetchTikTokPublishStatus(row.id).catch(() => {});
       }
+    }
+
+    // Safe Auto-Reply Worker tick — strict no-op unless owner approves training AND enables autoReplyEnabled
+    await runSafeAutoReplyTick().catch(() => {});
+
+    // Hourly Queue-Depth Auto-Refill check — strict no-op while autoRefillEnabled is false
+    if (now - lastRefillCheckAt >= REFILL_CHECK_INTERVAL_MS) {
+      lastRefillCheckAt = now;
+      await runQueueRefillCheck().catch(() => {});
     }
   } finally {
     dispatchRunning = false;

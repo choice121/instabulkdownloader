@@ -457,7 +457,7 @@ export function buildYtdlpFormatSelector(
     const longSideCap = Math.max(maxHeight, 1920);
     return [
       `bestvideo[width<=${shortSideCap}][height<=${longSideCap}][vcodec^=avc1]+bestaudio[ext=m4a]`,
-      `bestvideo[width<=${shortSideCap}][height<=${longSideCap}][vcodec^=vp9]+bestaudio`,
+      `bestvideo[width<=${shortSideCap}][height<=${longSideCap}][vcodec^=vp]+bestaudio`,
       `bestvideo[width<=${shortSideCap}][height<=${longSideCap}]+bestaudio`,
       `bestvideo[height>=720]+bestaudio`,
       `best[height>=720]`,

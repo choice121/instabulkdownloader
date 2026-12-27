@@ -121,6 +121,27 @@ import {
 } from './server/bufferService';
 import { getSeoInsights, syncSeoInsights } from './server/insightsService';
 import {
+  bulkUpdateCommentReviewStatus,
+  dismissReviewedComment,
+  sendSingleReviewedReply,
+  syncCommentReviewQueue,
+  updateCommentAutomationSettings,
+  updateCommentReviewItem,
+  type ReviewItemStatus,
+} from './server/commentReviewService';
+import {
+  getPinAlertsState,
+  markPinAlertDone,
+  saveResendApiKey,
+  sendTestPinAlertEmail,
+  updatePinAlertConfig,
+} from './server/pinAlertService';
+import {
+  getAutoRefillConfig,
+  runQueueRefillCheck,
+  updateAutoRefillConfig,
+} from './server/autoRefillService';
+import {
   APPROVED_CITY_MARKETS,
   DEFAULT_SCHEDULE_TIMEZONE,
   MAX_DAILY_POSTS_PER_ACCOUNT,
@@ -179,7 +200,7 @@ async function startServer() {
       /^http:\/\/localhost:\d+$/i.test(origin)
     ) {
       res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
     }
     if (req.method === 'OPTIONS') {
@@ -975,6 +996,211 @@ async function startServer() {
     } catch (err) {
       return res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to sync SEO insights.',
+      });
+    }
+  });
+
+  // Per-Person Comment Review Queue & Hard-Locked Safe Auto-Reply Settings
+  app.get('/api/v1/comments/review', async (req, res) => {
+    try {
+      const channelId = typeof req.query.channelId === 'string' ? req.query.channelId : undefined;
+      const limit = req.query.limit ? Number(req.query.limit) : 50;
+      const data = await syncCommentReviewQueue({ channelId, limit });
+      return res.json(data);
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load comment review queue.',
+      });
+    }
+  });
+
+  app.patch('/api/v1/comments/review/:id', async (req, res) => {
+    try {
+      const engagementId = decodeURIComponent(req.params.id);
+      const { draftReply, reviewStatus, notes } = (req.body || {}) as {
+        draftReply?: string;
+        reviewStatus?: ReviewItemStatus;
+        notes?: string;
+      };
+      const item = await updateCommentReviewItem({ engagementId, draftReply, reviewStatus, notes });
+      return res.json({ ok: true, item });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to update comment draft.',
+      });
+    }
+  });
+
+  app.post('/api/v1/comments/review/bulk', async (req, res) => {
+    try {
+      const { engagementIds, reviewStatus } = (req.body || {}) as {
+        engagementIds?: string[];
+        reviewStatus?: ReviewItemStatus;
+      };
+      if (!Array.isArray(engagementIds) || !reviewStatus) {
+        return res.status(400).json({ error: 'engagementIds and reviewStatus are required.' });
+      }
+      const allowed: ReviewItemStatus[] = ['pending_review', 'approved', 'held', 'sent', 'dismissed'];
+      if (!allowed.includes(reviewStatus)) {
+        return res.status(400).json({ error: 'Invalid reviewStatus value.' });
+      }
+      const result = await bulkUpdateCommentReviewStatus(engagementIds, reviewStatus);
+      return res.json({ ok: true, ...result });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Bulk update failed.',
+      });
+    }
+  });
+
+  app.post('/api/v1/comments/review/:id/send', async (req, res) => {
+    try {
+      const engagementId = decodeURIComponent(req.params.id);
+      const { textOverride } = (req.body || {}) as { textOverride?: string };
+      const item = await sendSingleReviewedReply({ engagementId, textOverride });
+      return res.json({ ok: true, item });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Could not send comment reply.',
+      });
+    }
+  });
+
+  app.post('/api/v1/comments/review/:id/dismiss', async (req, res) => {
+    try {
+      const engagementId = decodeURIComponent(req.params.id);
+      const item = await dismissReviewedComment(engagementId);
+      return res.json({ ok: true, item });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Could not dismiss comment.',
+      });
+    }
+  });
+
+  app.patch('/api/v1/comments/automation', async (req, res) => {
+    try {
+      const { autoReplyEnabled, trainingApproved, trainingNotes, maxRepliesPerHourPerAccount } = (req.body || {}) as {
+        autoReplyEnabled?: boolean;
+        trainingApproved?: boolean;
+        trainingNotes?: string;
+        maxRepliesPerHourPerAccount?: number;
+      };
+      const state = await updateCommentAutomationSettings({
+        autoReplyEnabled,
+        trainingApproved,
+        trainingNotes,
+        maxRepliesPerHourPerAccount,
+      });
+      return res.json({ ok: true, state });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Could not update comment automation settings.',
+      });
+    }
+  });
+
+  // Live Pinned-Comment Email Alerts (pollockjames50@gmail.com)
+  app.get('/api/v1/pins/alerts', async (_req, res) => {
+    try {
+      const state = await getPinAlertsState();
+      return res.json(state);
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load pin alerts.',
+      });
+    }
+  });
+
+  app.patch('/api/v1/pins/alerts/config', async (req, res) => {
+    try {
+      const { alertEmail, emailAlertsEnabled } = (req.body || {}) as {
+        alertEmail?: string;
+        emailAlertsEnabled?: boolean;
+      };
+      const state = await updatePinAlertConfig({ alertEmail, emailAlertsEnabled });
+      return res.json({ ok: true, ...state });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to save email alert settings.',
+      });
+    }
+  });
+
+  app.post('/api/v1/pins/alerts/resend-key', async (req, res) => {
+    try {
+      const { apiKey } = (req.body || {}) as { apiKey?: string };
+      const result = await saveResendApiKey(String(apiKey || ''));
+      // Never return the raw key in any response
+      return res.json({ ok: true, emailConfigured: result.configured });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to save Resend API key.',
+      });
+    }
+  });
+
+  app.post('/api/v1/pins/alerts/test', async (_req, res) => {
+    try {
+      const result = await sendTestPinAlertEmail();
+      return res.status(result.ok ? 200 : 400).json(result);
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Test email failed.',
+      });
+    }
+  });
+
+  app.patch('/api/v1/pins/alerts/:id', async (req, res) => {
+    try {
+      const id = decodeURIComponent(req.params.id);
+      const { done } = (req.body || {}) as { done?: boolean };
+      const state = await markPinAlertDone(id, done !== false);
+      return res.json({ ok: true, ...state });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to update pin alert status.',
+      });
+    }
+  });
+
+  // Queue-Depth Auto-Refill Controls (defaults paused)
+  app.get('/api/v1/automation/refill', async (_req, res) => {
+    try {
+      const config = await getAutoRefillConfig();
+      return res.json({ config });
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load auto-refill settings.',
+      });
+    }
+  });
+
+  app.patch('/api/v1/automation/refill', async (req, res) => {
+    try {
+      const patch = (req.body || {}) as {
+        autoRefillEnabled?: boolean;
+        sourceHandle?: string;
+        minQueuePerChannel?: number;
+        targetMaxDailyPosts?: number;
+      };
+      const config = await updateAutoRefillConfig(patch);
+      return res.json({ ok: true, config });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to update auto-refill settings.',
+      });
+    }
+  });
+
+  app.post('/api/v1/automation/refill/run', async (_req, res) => {
+    try {
+      const result = await runQueueRefillCheck({ force: true });
+      const config = await getAutoRefillConfig();
+      return res.json({ ok: true, ...result, config });
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Manual refill run failed.',
       });
     }
   });

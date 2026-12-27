@@ -113,9 +113,13 @@ import {
 import {
   clearBufferApiKey,
   getBufferStatus,
+  dismissBufferComment,
+  listBufferComments,
+  replyToBufferComment,
   saveBufferApiKey,
   scheduleBufferVideoPost,
 } from './server/bufferService';
+import { getSeoInsights, syncSeoInsights } from './server/insightsService';
 import {
   APPROVED_CITY_MARKETS,
   DEFAULT_SCHEDULE_TIMEZONE,
@@ -683,6 +687,8 @@ async function startServer() {
             : 'library_music',
         postType: body.postType,
         style: body.style,
+        maxDailyPosts: body.maxDailyPosts ? Number(body.maxDailyPosts) : 3,
+        jitterEnabled: body.jitterEnabled !== false,
       });
       return res.status(202).json(job);
     } catch (err) {
@@ -897,6 +903,79 @@ async function startServer() {
       return res.json(status);
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to disconnect Buffer.' });
+    }
+  });
+
+  // Official Buffer Engagement / Comment Hub (Live TikTok Comments + Direct Replies)
+  app.get('/api/v1/buffer/comments', async (req, res) => {
+    try {
+      const statusParam = String(req.query.status || 'unreplied');
+      const status =
+        statusParam === 'replied' || statusParam === 'dismissed' || statusParam === 'all'
+          ? statusParam
+          : 'unreplied';
+      const channelId = typeof req.query.channelId === 'string' ? req.query.channelId : undefined;
+      const limit = req.query.limit ? Number(req.query.limit) : 35;
+      const inbox = await listBufferComments({ status, channelId, limit });
+      return res.json(inbox);
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load Buffer TikTok comments.',
+      });
+    }
+  });
+
+  app.post('/api/v1/buffer/comments/reply', async (req, res) => {
+    try {
+      const { engagementId, text } = (req.body || {}) as { engagementId?: string; text?: string };
+      const result = await replyToBufferComment({
+        engagementId: String(engagementId || ''),
+        text: String(text || ''),
+      });
+      return res.json(result);
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Could not send reply to TikTok via Buffer.',
+      });
+    }
+  });
+
+  app.post('/api/v1/buffer/comments/dismiss', async (req, res) => {
+    try {
+      const { engagementId, dismiss } = (req.body || {}) as { engagementId?: string; dismiss?: boolean };
+      const result = await dismissBufferComment({
+        engagementId: String(engagementId || ''),
+        dismiss: dismiss !== false,
+      });
+      return res.json(result);
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Could not update comment status.',
+      });
+    }
+  });
+
+  // Automated SEO Keyword & Account Insights Loop
+  app.get('/api/v1/insights/seo', async (_req, res) => {
+    try {
+      const snapshot = await getSeoInsights();
+      return res.json({ snapshot });
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load SEO insights.',
+      });
+    }
+  });
+
+  app.post('/api/v1/insights/seo/sync', async (req, res) => {
+    try {
+      const { seedCities } = (req.body || {}) as { seedCities?: string[] };
+      const snapshot = await syncSeoInsights({ seedCities });
+      return res.json({ snapshot });
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to sync SEO insights.',
+      });
     }
   });
 

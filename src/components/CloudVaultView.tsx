@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { proxyMediaUrl } from '../lib/format';
+import { CommentSeoPanel } from './CommentSeoPanel';
 import { PostStudioModal } from './PostStudioModal';
 import type {
   BufferStatus,
@@ -85,7 +86,9 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
   const [checkingStatusId, setCheckingStatusId] = useState<string | null>(null);
 
   // Batch Autopilot Scheduler controls
-  const [autoBatchSize, setAutoBatchSize] = useState<number>(15);
+  const [autoBatchSize, setAutoBatchSize] = useState<number>(9);
+  const [autoMaxDaily, setAutoMaxDaily] = useState<number>(3);
+  const [autoJitter, setAutoJitter] = useState<boolean>(true);
   const [autoChannel, setAutoChannel] = useState<'buffer' | 'tiktok_inbox'>('buffer');
   const [autoOrder, setAutoOrder] = useState<'oldest_source' | 'newest_source'>('oldest_source');
   const [autoIntentMode, setAutoIntentMode] = useState<PropertyIntentMode>('auto_3_plus_2');
@@ -424,6 +427,8 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           batchSize: autoBatchSize,
+          maxDailyPosts: autoMaxDaily,
+          jitterEnabled: autoJitter,
           channel: autoChannel,
           order: autoOrder,
           intentMode: autoIntentMode,
@@ -564,9 +569,11 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
               onChange={(e) => setAutoBatchSize(Number(e.target.value))}
               className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
             >
-              <option value={15}>15 videos (1 day · 5/acct)</option>
-              <option value={30}>30 videos (2 days · 10/acct)</option>
-              <option value={5}>5 videos (1 day · 1 acct)</option>
+              <option value={9}>9 videos (1 day · 3/acct)</option>
+              <option value={6}>6 videos (1 day · 2/acct)</option>
+              <option value={15}>15 videos (3–5/acct)</option>
+              <option value={30}>30 videos (multi-day)</option>
+              <option value={5}>5 videos (small batch)</option>
             </select>
           </label>
 
@@ -631,6 +638,27 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
               className="h-3.5 w-3.5 accent-[var(--accent)]"
             />
             <span>Mirror horizontal flip (off by default to keep signs/numbers readable)</span>
+          </label>
+          <label className="inline-flex items-center gap-1.5 cursor-pointer">
+            <span className="text-[10px] font-medium text-[var(--text-muted)]">Cap/day/acct:</span>
+            <select
+              value={autoMaxDaily}
+              onChange={(e) => setAutoMaxDaily(Number(e.target.value))}
+              className="rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-primary)]"
+            >
+              <option value={2}>2/day</option>
+              <option value={3}>3/day (Recommended)</option>
+              <option value={5}>5/day (Max)</option>
+            </select>
+          </label>
+          <label className="inline-flex items-center gap-1.5 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={autoJitter}
+              onChange={(e) => setAutoJitter(e.target.checked)}
+              className="h-3.5 w-3.5 accent-[var(--accent)]"
+            />
+            <span>Organic minute jitter (±18–35m)</span>
           </label>
           <label className="inline-flex items-center gap-1.5 cursor-pointer">
             <input
@@ -710,6 +738,9 @@ export function CloudVaultView({ onToast, onVaultJobUpdate }: CloudVaultViewProp
           </div>
         )}
       </div>
+
+      {/* Official Buffer Comment Hub & Live SEO Keywords Panel */}
+      <CommentSeoPanel onToast={onToast} />
 
       {/* Upcoming Schedule Queue */}
       {scheduledAssets.length > 0 && (

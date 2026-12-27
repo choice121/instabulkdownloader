@@ -665,7 +665,15 @@ async function resolveDownloadSource(
     return { url: item.url, ext: 'mp4', mimeType: 'video/mp4', isYtdlp: true };
   }
 
-  // Instagram
+  // Instagram: prefer yt-dlp to grab true 1080x1920 DASH stream + best audio,
+  // with fallbackUrl kept for resilient fallback if yt-dlp is blocked/rate-limited.
+  if (
+    item.url &&
+    /^https?:\/\/(?:www\.)?(?:instagram\.com|instagr\.am)\/(?:reel|reels|p|tv)\//i.test(item.url) &&
+    (item.type === 'video' || Boolean(item.videoUrl))
+  ) {
+    return { url: item.url, ext: 'mp4', mimeType: 'video/mp4', isYtdlp: true };
+  }
   if (item.videoUrl && /^https?:\/\//i.test(item.videoUrl)) {
     return { url: item.videoUrl, ext: 'mp4', mimeType: 'video/mp4', isYtdlp: false };
   }
@@ -681,6 +689,28 @@ async function resolveDownloadSource(
   throw new Error('Could not resolve media URL for item.');
 }
 
+async function fetchDirectMediaToFile(url: string, destPath: string): Promise<void> {
+  const parsed = isAllowedInstagramMediaUrl(url);
+  const headers: Record<string, string> = {
+    'User-Agent':
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+  };
+  if (/(?:tiktokcdn|tiktokv|tiktok|byteoversea|ibytedtos|ibyteimg|muscdn)/i.test(parsed.hostname)) {
+    headers.Referer = 'https://www.tiktok.com/';
+  }
+  const upstream = await fetch(parsed.toString(), { headers, signal: AbortSignal.timeout(90_000) });
+  if (!upstream.ok || !upstream.body) {
+    throw new Error(`Upstream HTTP ${upstream.status}`);
+  }
+  const ctype = (upstream.headers.get('content-type') || '').toLowerCase();
+  if (ctype.includes('text/html') || ctype.includes('application/xhtml')) {
+    throw new Error('Upstream returned HTML instead of media.');
+  }
+  await pipeline(Readable.fromWeb(upstream.body as never), fs.createWriteStream(destPath), {
+    signal: AbortSignal.timeout(90_000),
+  });
+}
+
 async function downloadItemToTemp(
   item: InstagramMediaItem,
   workDir: string,
@@ -691,34 +721,32 @@ async function downloadItemToTemp(
   const outPath = path.join(workDir, `out.${src.ext}`);
 
   if (src.isYtdlp) {
-    const dl = await downloadWithYtdlpToFile(src.url, rawPath, {
-      platform: item.platform || 'youtube',
-      quality: opts.ytQuality || '1080p',
-      format: (src.ext === 'webm' || src.ext === 'mp3' || src.ext === 'm4a' ? src.ext : 'mp4') as YouTubeFormat,
-    });
-    if (dl !== rawPath && fs.existsSync(dl)) {
-      await fs.promises.rename(dl, rawPath);
+    try {
+      const dl = await downloadWithYtdlpToFile(src.url, rawPath, {
+        platform: item.platform || 'instagram',
+        quality: opts.ytQuality || '1080p',
+        format: (src.ext === 'webm' || src.ext === 'mp3' || src.ext === 'm4a' ? src.ext : 'mp4') as YouTubeFormat,
+      });
+      if (dl !== rawPath && fs.existsSync(dl)) {
+        await fs.promises.rename(dl, rawPath);
+      }
+    } catch (ytErr) {
+      // Automatic fallback for Instagram reels if yt-dlp cannot fetch directly
+      if ((item.platform || 'instagram') === 'instagram') {
+        let fallbackUrl = item.videoUrl && /^https?:\/\//i.test(item.videoUrl) ? item.videoUrl : '';
+        if (!fallbackUrl) {
+          const igMap = await resolveInstagramItemsMedia([item]).catch(() => new Map());
+          const igItem = igMap.get(item.id);
+          fallbackUrl = igItem?.videoUrl || igItem?.slides?.[0]?.videoUrl || '';
+        }
+        if (!fallbackUrl) throw ytErr;
+        await fetchDirectMediaToFile(fallbackUrl, rawPath);
+      } else {
+        throw ytErr;
+      }
     }
   } else {
-    const parsed = isAllowedInstagramMediaUrl(src.url);
-    const headers: Record<string, string> = {
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-    };
-    if (/(?:tiktokcdn|tiktokv|tiktok|byteoversea|ibytedtos|ibyteimg|muscdn)/i.test(parsed.hostname)) {
-      headers.Referer = 'https://www.tiktok.com/';
-    }
-    const upstream = await fetch(parsed.toString(), { headers, signal: AbortSignal.timeout(90_000) });
-    if (!upstream.ok || !upstream.body) {
-      throw new Error(`Upstream HTTP ${upstream.status}`);
-    }
-    const ctype = (upstream.headers.get('content-type') || '').toLowerCase();
-    if (ctype.includes('text/html') || ctype.includes('application/xhtml')) {
-      throw new Error('Upstream returned HTML instead of media.');
-    }
-    await pipeline(Readable.fromWeb(upstream.body as never), fs.createWriteStream(rawPath), {
-      signal: AbortSignal.timeout(90_000),
-    });
+    await fetchDirectMediaToFile(src.url, rawPath);
   }
 
   let finalPath = rawPath;

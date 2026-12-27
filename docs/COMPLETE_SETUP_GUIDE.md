@@ -139,8 +139,8 @@ Inside **Cloud Vault**, click **Open Post Studio** on any saved video to prepare
 
 ### Hands-Off Video Safety Shield & Originality Prep (`server/videoGuard.ts` + `server/videoPrep.ts`)
 Before rendering any video (and again after rendering before upload), every source clip is inspected automatically:
-- **Realtor Outro Auto-Trim:** Detects frozen solid-black business card outros in the tail window (such as Erik's DRE/phone end card) using FFmpeg `blackdetect` + `freezedetect` + optional Gemini Vision frame check (`gemini-helium`) and hard-cuts before the outro starts.
-- **Opening Burned-Text Shield:** Detects stamped location/phone text (e.g., `FRESNO CA 93728`) in the opening exterior frames and either trims past the intro card or covers the lower-third zone cleanly with an opaque plate.
+- **Realtor Outro Auto-Trim:** Detects frozen solid-black business card outros in the tail window (such as Erik's DRE/phone end card) using FFmpeg `blackdetect` + `freezedetect` and hard-cuts before the outro starts.
+- **Opening Burned-Text Shield:** When explicit realtor signatures are detected in the source caption, trims cleanly past the intro scene cut or shields the lower-third zone cleanly without darkening clean walkthroughs.
 - **Speech & Duration Guardrail:** Automatically mutes narration if realtor intro/outro voiceovers are flagged and quarantines clips that shrink below `11.5s` clean walkthrough footage instead of publishing a realtor's contact info.
 - **Adaptive High-Quality Originality Shield:** Scales every stage with `flags=lanczos` into `1080×1920`, applies gentle `hqdn3d` + `cas=0.30` restoration for older/lower-bitrate clips (or clean `cas=0.16` without denoise on crisp 1080p clips), encodes `libx264` High L4.1/4.2 (`-preset fast -threads 2 -crf 18`, `10/12 Mbps` VBV cap, 2s GOP, BT.709 SDR tags, `+faststart`), remixes/normalizes stereo audio at `48 kHz / 192k AAC` (`-14 LUFS`), strips metadata (`-map_metadata -1`), and burns 2-block high-contrast safe overlays (`textfile=`). See [`AGENTS.md`](../AGENTS.md) and [`AI_OPERATIONS_PLAYBOOK.md`](./AI_OPERATIONS_PLAYBOOK.md) for full AI operating rules.
 

@@ -438,13 +438,32 @@ export async function runYtdlpJson<T = Record<string, any>>(
   return parsed;
 }
 
-export function buildYtdlpFormatSelector(quality: YouTubeQuality = '2160p', format: YouTubeFormat = 'mp4'): string {
+export function buildYtdlpFormatSelector(
+  quality: YouTubeQuality = '2160p',
+  format: YouTubeFormat = 'mp4',
+  platform?: PlatformType
+): string {
   const maxHeight = parseInt(quality.replace('p', ''), 10) || 2160;
   if (format === 'mp3' || format === 'm4a') {
     return 'bestaudio/best';
   }
   if (format === 'webm') {
     return `bestvideo[height<=${maxHeight}][ext=webm]+bestaudio[ext=webm]/bestvideo[height<=${maxHeight}]+bestaudio/best[height<=${maxHeight}]/best`;
+  }
+  // Vertical Reels/TikToks are 1080x1920 (height = 1920, width = 1080).
+  // Allow up to 1920px height when selecting "1080p" so true Full-HD DASH streams are never skipped!
+  if (platform === 'instagram' || platform === 'tiktok') {
+    const shortSideCap = Math.min(maxHeight, 1080);
+    const longSideCap = Math.max(maxHeight, 1920);
+    return [
+      `bestvideo[width<=${shortSideCap}][height<=${longSideCap}][vcodec^=avc1]+bestaudio[ext=m4a]`,
+      `bestvideo[width<=${shortSideCap}][height<=${longSideCap}][vcodec^=vp9]+bestaudio`,
+      `bestvideo[width<=${shortSideCap}][height<=${longSideCap}]+bestaudio`,
+      `bestvideo[height>=720]+bestaudio`,
+      `best[height>=720]`,
+      `bestvideo+bestaudio`,
+      `best`,
+    ].join('/');
   }
   // Pick true highest resolution stream up to maxHeight (supports 4K/1440p/1080p original quality)
   if (maxHeight > 1080) {
@@ -469,7 +488,7 @@ export async function downloadWithYtdlpToFile(
   const safeUrl = validateExternalMediaTargetUrl(targetUrl);
   const format = options.format || 'mp4';
   const quality = options.quality || '1080p';
-  const selector = buildYtdlpFormatSelector(quality, format);
+  const selector = buildYtdlpFormatSelector(quality, format, options.platform);
 
   // Avoid passing a `.part` suffix directly to yt-dlp (yt-dlp treats `.part` as its own temp extension).
   const dir = path.dirname(destPath);

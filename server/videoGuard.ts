@@ -1,12 +1,6 @@
-import { GoogleGenAI } from '@google/genai';
-import { execFile, spawn } from 'node:child_process';
-import fs from 'node:fs';
-import path from 'node:path';
-import { promisify } from 'node:util';
+import { spawn } from 'node:child_process';
 import type { VideoSafetyReport } from '../src/types/instagram';
 import { FFMPEG_BIN, probeMediaDetailed } from './mediaAnalyzer';
-
-const execFileAsync = promisify(execFile);
 
 function runFfmpegStderrSafe(args: string[], timeoutMs = 20_000): Promise<string> {
   return new Promise((resolve) => {
@@ -33,102 +27,6 @@ function runFfmpegStderrSafe(args: string[], timeoutMs = 20_000): Promise<string
     proc.on('error', finish);
     proc.on('close', finish);
   });
-}
-
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-  if (!apiKey) return null;
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
-}
-
-interface VisionSafetyVerdict {
-  hasOutroBusinessCard: boolean;
-  hasOpeningBurnedLocationOrPhone: boolean;
-  hasPersistentMidVideoBranding: boolean;
-  isNonTourTalkingHeadOrSlide: boolean;
-  summary: string;
-}
-
-async function scanKeyframesWithGeminiVision(
-  rawPath: string,
-  durationSec: number,
-  workDir: string,
-  tailProbeSec: number
-): Promise<VisionSafetyVerdict | null> {
-  const ai = getGeminiClient();
-  if (!ai) return null;
-
-  try {
-    const stamps = [
-      Math.min(0.6, Math.max(0.1, durationSec * 0.05)),
-      Math.min(2.2, Math.max(0.4, durationSec * 0.12)),
-      durationSec * 0.48,
-      Math.max(0.5, tailProbeSec),
-    ];
-    const framesB64: string[] = [];
-    for (let i = 0; i < stamps.length; i += 1) {
-      const jpgPath = path.join(workDir, `guard_kf_${i}.jpg`);
-      await execFileAsync(
-        FFMPEG_BIN,
-        ['-y', '-hide_banner', '-ss', stamps[i].toFixed(2), '-i', rawPath, '-frames:v', '1', '-vf', 'scale=540:-2', '-q:v', '5', jpgPath],
-        { timeout: 10_000 }
-      ).catch(() => {});
-      if (fs.existsSync(jpgPath)) {
-        const buf = await fs.promises.readFile(jpgPath);
-        framesB64.push(buf.toString('base64'));
-      }
-    }
-    if (framesB64.length === 0) return null;
-
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      store: false,
-      input: [
-        ...framesB64.map((data) => ({
-          type: 'image' as const,
-          mime_type: 'image/jpeg',
-          data,
-        })),
-        {
-          type: 'text' as const,
-          text:
-            'Inspect these 4 chronological frames from a real estate walkthrough video (0.6s, 2.2s, mid, end). ' +
-            'Detect any burned-in realtor business cards, personal phone numbers (like 559-917-0085), agent names/DRE licenses, ' +
-            'or California city overlays (Fresno, Visalia, Clovis, Sanger). Return structured JSON only.',
-        },
-      ],
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            hasOutroBusinessCard: { type: 'boolean' },
-            hasOpeningBurnedLocationOrPhone: { type: 'boolean' },
-            hasPersistentMidVideoBranding: { type: 'boolean' },
-            isNonTourTalkingHeadOrSlide: { type: 'boolean' },
-            summary: { type: 'string' },
-          },
-          required: [
-            'hasOutroBusinessCard',
-            'hasOpeningBurnedLocationOrPhone',
-            'hasPersistentMidVideoBranding',
-            'isNonTourTalkingHeadOrSlide',
-            'summary',
-          ],
-        },
-      },
-    });
-
-    const txt = interaction.output_text?.trim();
-    if (!txt) return null;
-    return JSON.parse(txt) as VisionSafetyVerdict;
-  } catch {
-    return null;
-  }
 }
 
 export async function inspectSourceVideoForSafety(input: {
@@ -219,7 +117,7 @@ export async function inspectSourceVideoForSafety(input: {
     notes.push(`Auto-trimmed trailing realtor/black outro at ${outroCutSec.toFixed(2)}s (was ${dur.toFixed(1)}s).`);
   }
 
-  // 2. Check early exterior scene transitions & optional Gemini Vision keyframe audit
+  // 2. Check early exterior scene transitions & deterministic realtor signature signals
   const earlyScenes = Array.from(headScanStderr.matchAll(/pts_time:([0-9.]+)/g))
     .map((m) => Number(m[1]))
     .filter((ts) => Number.isFinite(ts) && ts >= 1.5 && ts <= 5.4);
@@ -227,41 +125,20 @@ export async function inspectSourceVideoForSafety(input: {
   const caption = String(input.sourceCaption || '');
   const captionHasRealtorSignature =
     /02362184|559-917-0085|downtown\s+realty|listing\s+courtesy|erik\s+vazquez|dre\s*#?/i.test(caption);
-  const captionHasFresnoGeo =
-    /\bfresno\b|\bvisalia\b|\bclovis\b|\bsanger\b|\breedley\b|\bmadera\b|\btulare\b|\bhanford\b|\bbakersfield\b|\bmodesto\b|\bstockton\b|\bmerced\b|\bturlock\b|\bcentral\s+valley\b/i.test(
-      caption
-    );
-
-  const tailProbeTs = outroCutSec ? Math.max(1, outroCutSec - 0.6) : Math.max(1, dur - 1.2);
-  const vision = await scanKeyframesWithGeminiVision(input.rawPath, dur, input.workDir, tailProbeTs);
 
   let quarantined = false;
   let visionBlockedReason: string | null = null;
-  if (vision?.hasPersistentMidVideoBranding) {
-    quarantined = true;
-    visionBlockedReason = `Persistent mid-video branding detected (${vision.summary || 'burned agent branding'})`;
-    notes.push(visionBlockedReason);
-  } else if (vision?.isNonTourTalkingHeadOrSlide) {
-    quarantined = true;
-    visionBlockedReason = `Non-walkthrough slide/talking-head clip blocked (${vision.summary || 'not a house tour'})`;
-    notes.push(visionBlockedReason);
-  }
-  if (vision?.hasOutroBusinessCard && outroCutSec === null && dur > 18) {
-    // Fallback safety trim if Vision sees an ending business card without pure black top margin
-    outroCutSec = Number((dur - 3.6).toFixed(2));
-    notes.push(`Vision safety trimmed ending business card (-3.6s -> ${outroCutSec}s).`);
-  }
 
-  const openingTextRisk = Boolean(
-    vision?.hasOpeningBurnedLocationOrPhone || captionHasRealtorSignature || outroDetected || captionHasFresnoGeo
-  );
+  // Only arm the opening lower-third shield when an actual realtor signature or outro card is detected;
+  // avoid blindly masking clean walkthroughs just because a caption mentions a Central Valley city.
+  const openingTextRisk = Boolean(captionHasRealtorSignature || outroDetected);
 
   let headCutSec: number | null = null;
   let coverOpeningLowerThird = false;
 
   const usableEnd = outroCutSec ?? dur;
   if (openingTextRisk) {
-    if (vision?.hasOpeningBurnedLocationOrPhone || captionHasRealtorSignature) {
+    if (captionHasRealtorSignature) {
       const cutTarget = earlyScenes.find((t) => t >= 1.8 && t <= 5.0);
       if (cutTarget && usableEnd - (cutTarget + 0.15) >= 16) {
         headCutSec = Number((cutTarget + 0.15).toFixed(2));
@@ -272,15 +149,12 @@ export async function inspectSourceVideoForSafety(input: {
         notes.push('Trimmed opening 3.2s + armed opaque lower-third intro shield.');
       } else {
         coverOpeningLowerThird = true;
-        notes.push('Armed opaque lower-third intro shield on first 6s.');
+        notes.push('Armed opaque lower-third intro shield on first 6.5s.');
       }
     } else if (outroDetected && earlyScenes[0] && usableEnd - earlyScenes[0] >= 20 && earlyScenes[0] <= 3.6) {
-      // Gently advance past brief curb/address card when long interior tour remains
+      // Advance past brief curb/address card cleanly when an ending realtor card was detected
       headCutSec = Number((earlyScenes[0] + 0.12).toFixed(2));
-      coverOpeningLowerThird = true;
-      notes.push(`Advanced past opening curb shot (${headCutSec}s) + intro shield.`);
-    } else {
-      coverOpeningLowerThird = true;
+      notes.push(`Advanced past opening curb shot (${headCutSec}s) without darkening lower third.`);
     }
   }
 
@@ -295,7 +169,7 @@ export async function inspectSourceVideoForSafety(input: {
   // Spoken voiceover risk guard on realtor clips likely mentioning "Fresno / for sale" aloud
   let speechDetected = false;
   let forceMuteAudio = false;
-  if (input.hasAudio && (captionHasRealtorSignature || vision?.hasOpeningBurnedLocationOrPhone)) {
+  if (input.hasAudio && captionHasRealtorSignature) {
     const volStderr = await runFfmpegStderrSafe([
       '-hide_banner',
       '-threads',
@@ -328,7 +202,7 @@ export async function inspectSourceVideoForSafety(input: {
     coverOpeningLowerThird,
     speechDetected,
     audioAction: forceMuteAudio ? 'muted_speech_guard' : input.hasAudio ? 'remixed' : 'kept',
-    visionScanned: Boolean(vision),
+    visionScanned: false,
     visionBlockedReason,
     quarantined,
     notes,

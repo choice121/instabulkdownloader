@@ -446,6 +446,10 @@ const CTA_WORDING_POOL = [
   "Checking another market? Text the number in our bio with the city you want and we'll send open rentals.",
   "Want options in your city instead? Message the profile number with your area and we'll pull what's available.",
   "Ready to look in your area? Drop your city to the number in our profile and we'll send current openings.",
+  "Save this tour for your move — or drop your city below and text the number in our profile for open rentals.",
+  "Comparing areas? Save this walkthrough and message the profile number with the city you want to see next.",
+  "Comment the city you're searching in, then text the number in our profile so we can send matching rentals.",
+  "Bookmark this tour for later and text the number in our bio with your preferred city, beds, and timeline.",
 ];
 
 const PINNED_COMMENT_POOL = [
@@ -577,6 +581,7 @@ export interface ParsedPropertySpecs {
   hasAcreage?: boolean;
   isCustom?: boolean;
   hasBigYard?: boolean;
+  hasPool?: boolean;
   isManufactured?: boolean;
 }
 
@@ -617,6 +622,7 @@ export function parsePropertySpecsFromCaption(sourceCaption: string): ParsedProp
     hasAcreage: /\b(?:acre|acres)\b/i.test(text),
     isCustom: /\bcustom\s+home\b/i.test(text),
     hasBigYard: /\b(?:big|large|huge)\s+(?:back)?yard\b/i.test(text),
+    hasPool: /\b(?:swimming\s+pool|in-?ground\s+pool|private\s+pool|pool\s+home|\bpool\b)\b/i.test(text),
     isManufactured: /\b(?:manufactured|mobile)\s+home\b/i.test(text),
   };
 }
@@ -641,8 +647,10 @@ export function defaultPriceForMarket(
   else if (beds === 3 && baths >= 3) price = market.defaultPrice3x3;
   else if (beds >= 3) price = market.defaultPrice3x2;
 
-  // Adjust for 1-bath 3+ bed homes so pricing never feels inflated for 1 bathroom
-  if (beds >= 3 && baths === 1) {
+  // Adjust for 1-bath 3+ bed homes (extra realistic discount on rare 4bd/1ba layouts)
+  if (beds >= 4 && baths === 1) {
+    price -= market.defaultPrice4x2 >= 2000 ? 275 : 225;
+  } else if (beds >= 3 && baths === 1) {
     price -= market.defaultPrice3x2 >= 1750 ? 175 : 125;
   }
 
@@ -658,14 +666,17 @@ export function defaultPriceForMarket(
     else if (specs.sqft >= 1400 && beds >= 3) price += 100;
   }
 
-  // Mild realistic tiering for acreage / custom build / big yard / manufactured
+  // Mild realistic tiering for acreage / custom build / big yard / pool / manufactured
   if (specs?.hasAcreage || specs?.isCustom) {
-    price += 125;
+    price += specs.hasAcreage && specs.isCustom ? 200 : 125;
   } else if (specs?.hasBigYard) {
     price += 50;
   }
+  if (specs?.hasPool) {
+    price += 125;
+  }
   if (specs?.isManufactured && !(specs?.rawBeds && specs.rawBeds >= 5)) {
-    price -= 50;
+    price -= 125;
   }
 
   return roundToMeaningfulRent(price);
@@ -716,13 +727,27 @@ export async function recordRotationUsed(accountKey: string, plan: PropertyPostP
   const existing = await getRotationState(cleanKey);
   const now = Date.now();
   const cutoff48h = now - 48 * 60 * 60 * 1000;
-  const nextCtaHistory = [
-    ...existing.recent_cta_history.filter((entry) => entry && entry.at >= cutoff48h),
-    { text: plan.ctaLine, at: now },
-  ].slice(-12);
+  const trimmedCtas = existing.recent_cta_history.filter((entry) => entry && entry.at >= cutoff48h);
+  const lastCtaEntry = trimmedCtas[trimmedCtas.length - 1];
+  const isDuplicateBurst = Boolean(
+    lastCtaEntry && lastCtaEntry.text === plan.ctaLine && now - lastCtaEntry.at < 60_000 && existing.last_city === plan.city
+  );
+  const nextCtaHistory = isDuplicateBurst
+    ? [...trimmedCtas.slice(0, -1), { text: plan.ctaLine, at: now }].slice(-12)
+    : [...trimmedCtas, { text: plan.ctaLine, at: now }].slice(-12);
 
-  const nextHashtagHistory = [plan.hashtags, ...existing.recent_hashtag_sets].slice(0, 8);
+  const incomingSig = plan.hashtags.map((t) => t.toLowerCase()).join('|');
+  const dedupedHashtags = existing.recent_hashtag_sets.filter(
+    (set) => Array.isArray(set) && set.map((t) => String(t).toLowerCase()).join('|') !== incomingSig
+  );
+  const nextHashtagHistory = [plan.hashtags, ...dedupedHashtags].slice(0, 8);
   const nextRecentCities = [plan.city, ...existing.recent_cities.filter((c) => c !== plan.city)].slice(0, 10);
+  const nextOkcCounter =
+    plan.city === 'Oklahoma City'
+      ? isDuplicateBurst
+        ? existing.okc_counter
+        : existing.okc_counter + 1
+      : 0;
 
   await db.from('post_rotation_state').upsert(
     {
@@ -736,7 +761,7 @@ export async function recordRotationUsed(accountKey: string, plan: PropertyPostP
       recent_cta_history: nextCtaHistory,
       recent_hashtag_sets: nextHashtagHistory,
       recent_cities: nextRecentCities,
-      okc_counter: plan.city === 'Oklahoma City' ? existing.okc_counter + 1 : 0,
+      okc_counter: nextOkcCounter,
       updated_at: new Date(now).toISOString(),
     },
     { onConflict: 'account_key' }
@@ -1376,25 +1401,62 @@ function zonedWallTimeToUtcMs(
 }
 
 /**
- * Computes the next spaced schedule slot between 9:30 AM and 9:30 PM in US Central (America/Chicago),
- * capping at 5 posts per local day per account with optional stagger offset across sibling accounts.
+ * Computes the next spaced schedule slot between 9:15 AM and 9:45 PM in US Central (America/Chicago),
+ * defaulting to a healthier 3 posts/day/account cadence (configurable 2–5) with organic ±18–35m jitter
+ * so accounts never post on robotic :30/:50/:10 marks.
  */
 export function computeNextSpacedSlot(
   existingScheduledMs: number[],
   nowMs = Date.now(),
-  options?: { timeZone?: string; staggerMinutes?: number }
+  options?: {
+    timeZone?: string;
+    staggerMinutes?: number;
+    maxDailyPosts?: number;
+    jitterEnabled?: boolean;
+    seed?: string;
+  }
 ): number {
   const timeZone = options?.timeZone || DEFAULT_SCHEDULE_TIMEZONE;
   const staggerMinutes = Math.max(0, Math.min(55, Math.round(Number(options?.staggerMinutes) || 0)));
-  const WINDOW_HOURS: Array<[number, number]> = [
-    [9, 30],  // 9:30 AM US Central
-    [12, 30], // 12:30 PM US Central
-    [15, 30], // 3:30 PM US Central
-    [18, 30], // 6:30 PM US Central
-    [21, 30], // 9:30 PM US Central
-  ];
+  const maxDaily = Math.max(1, Math.min(MAX_DAILY_POSTS_PER_ACCOUNT, Math.round(Number(options?.maxDailyPosts) || 3)));
+  const jitterEnabled = options?.jitterEnabled !== false;
+
+  const WINDOW_HOURS: Array<[number, number]> =
+    maxDaily <= 2
+      ? [
+          [11, 15], // Midday discovery
+          [18, 45], // Evening second-chance
+        ]
+      : maxDaily === 3
+        ? [
+            [10, 15], // Morning discovery
+            [14, 30], // Afternoon discovery
+            [19, 15], // Evening second-chance
+          ]
+        : [
+            [9, 30],  // 9:30 AM US Central
+            [12, 30], // 12:30 PM US Central
+            [15, 30], // 3:30 PM US Central
+            [18, 30], // 6:30 PM US Central
+            [21, 30], // 9:30 PM US Central
+          ];
+
   const minLeadMs = 15 * 60 * 1000;
-  const minGapMs = 2.0 * 60 * 60 * 1000;
+  const minGapMs = 2.5 * 60 * 60 * 1000;
+
+  const computeJitterMinutes = (dayKey: string, slotIdx: number): number => {
+    if (!jitterEnabled) return 0;
+    const key = `${dayKey}:${slotIdx}:${staggerMinutes}:${options?.seed || 'mba'}`;
+    let h = 2166136261;
+    for (let i = 0; i < key.length; i += 1) {
+      h ^= key.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    const u = Math.abs(h) % 1000;
+    // Magnitude 18..35 min, deterministic random sign so schedule looks organic and stays repeatable
+    const mag = 18 + (u % 18);
+    return (u & 1) === 0 ? mag : -mag;
+  };
 
   const baseParts = getZonedParts(nowMs, timeZone);
   for (let dayOffset = 0; dayOffset < 30; dayOffset += 1) {
@@ -1405,10 +1467,13 @@ export function computeNextSpacedSlot(
     const targetDayKey = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
 
     const onThisDay = existingScheduledMs.filter((ts) => getZonedDayKey(ts, timeZone) === targetDayKey);
-    if (onThisDay.length >= MAX_DAILY_POSTS_PER_ACCOUNT) continue;
+    if (onThisDay.length >= maxDaily) continue;
 
-    for (const [hr, min] of WINDOW_HOURS) {
-      const candidate = zonedWallTimeToUtcMs(y, m, d, hr, min, timeZone) + staggerMinutes * 60 * 1000;
+    for (let slotIdx = 0; slotIdx < WINDOW_HOURS.length; slotIdx += 1) {
+      const [hr, min] = WINDOW_HOURS[slotIdx];
+      const jitterMs = computeJitterMinutes(targetDayKey, slotIdx) * 60 * 1000;
+      const candidate =
+        zonedWallTimeToUtcMs(y, m, d, hr, min, timeZone) + staggerMinutes * 60 * 1000 + jitterMs;
       if (candidate < nowMs + minLeadMs) continue;
       const tooClose = onThisDay.some((ts) => Math.abs(ts - candidate) < minGapMs);
       if (!tooClose) return candidate;

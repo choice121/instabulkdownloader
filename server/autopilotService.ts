@@ -14,7 +14,6 @@ import {
   DEFAULT_SCHEDULE_TIMEZONE,
   generatePropertyPostPlan,
   getZonedDayKey,
-  recordRotationUsed,
   validatePropertyPostPlan,
 } from './postComposer';
 import { getTikTokDraftsStatus, scheduleCloudAssetForTikTokInbox } from './tiktokDrafts';
@@ -53,6 +52,8 @@ export interface StartAutopilotInput {
   audioRemixMode?: 'library_music' | 'original' | 'unique_remix' | 'mute';
   postType?: PropertyPostType;
   style?: PropertyPostStyle;
+  maxDailyPosts?: number;
+  jitterEnabled?: boolean;
 }
 
 interface TargetAccount {
@@ -84,6 +85,8 @@ export async function startCloudAutopilotJob(input: StartAutopilotInput): Promis
     input.postType === 'executive' || input.postType === 'reach' ? input.postType : 'standard';
   const style: PropertyPostStyle =
     input.style === 'emoji_c' || input.style === 'facebook_stripped' ? input.style : 'reach_v2';
+  const maxDailyPosts = Math.max(1, Math.min(5, Math.round(Number(input.maxDailyPosts) || 3)));
+  const jitterEnabled = input.jitterEnabled !== false;
 
   // Resolve target accounts/channels with staggered 20-minute offsets so sibling accounts never collide
   const targets: TargetAccount[] = [];
@@ -164,6 +167,17 @@ export async function startCloudAutopilotJob(input: StartAutopilotInput): Promis
     existingSlotsByTarget.set(t.id, existingTs);
   }
 
+  // Track source shortcodes scheduled or posted across sibling accounts within the last 72h
+  const dedupWindowMs = 72 * 60 * 60 * 1000;
+  const recentCrossAccountShortcodes = new Set<string>();
+  const nowCheck = Date.now();
+  for (const a of allAssets) {
+    const refTs = a.scheduledFor || a.postedAt || a.sharedAt || 0;
+    if (refTs && Math.abs(nowCheck - refTs) <= dedupWindowMs && a.shortcode) {
+      recentCrossAccountShortcodes.add(a.shortcode.toLowerCase());
+    }
+  }
+
   const jobId = crypto.randomUUID();
   const job: CloudAutopilotJobStatus = {
     jobId,
@@ -189,13 +203,42 @@ export async function startCloudAutopilotJob(input: StartAutopilotInput): Promis
       for (let i = 0; i < candidates.length; i += 1) {
         const asset = candidates[i];
         const target = targets[i % targets.length];
+        if (asset.shortcode && recentCrossAccountShortcodes.has(asset.shortcode.toLowerCase())) {
+          job.skippedQuarantined = (job.skippedQuarantined || 0) + 1;
+          job.results.push({
+            assetId: asset.id,
+            owner: asset.owner,
+            city: asset.postPlan ? `${asset.postPlan.city}, ${asset.postPlan.state}` : '-',
+            accountLabel: target.label,
+            scheduledFor: 0,
+            status: 'quarantined',
+            error: 'Skipped: same source clip already scheduled/posted on another account within 72h.',
+          });
+          job.processedItems += 1;
+          job.updatedAt = Date.now();
+          continue;
+        }
         const slotPool = existingSlotsByTarget.get(target.id) || [];
         const dueAtMs = computeNextSpacedSlot(slotPool, Date.now(), {
           timeZone,
           staggerMinutes: target.staggerMinutes,
+          maxDailyPosts,
+          jitterEnabled,
+          seed: `${target.id}:${asset.shortcode || asset.id}`,
         });
         const targetDayKey = getZonedDayKey(dueAtMs, timeZone);
-        const slotIndexInDay = slotPool.filter((ts) => getZonedDayKey(ts, timeZone) === targetDayKey).length;
+        const dayCount = slotPool.filter((ts) => getZonedDayKey(ts, timeZone) === targetDayKey).length;
+        // In 3/day mode, slots 0-1 are discovery and slot 2 is second_chance; in 2/day, 0 discovery + 1 second_chance
+        const slotIndexInDay =
+          maxDailyPosts <= 2
+            ? dayCount >= 1
+              ? 3
+              : 0
+            : maxDailyPosts === 3
+              ? dayCount >= 2
+                ? 3
+                : dayCount
+              : dayCount;
 
         job.currentLabel = `Safety Scan & Remaster ${i + 1}/${candidates.length}: @${asset.owner} -> ${target.label}`;
         job.updatedAt = Date.now();
@@ -287,7 +330,9 @@ export async function startCloudAutopilotJob(input: StartAutopilotInput): Promis
             });
           }
 
-          await recordRotationUsed(target.id, activePlan).catch(() => {});
+          if (asset.shortcode) {
+            recentCrossAccountShortcodes.add(asset.shortcode.toLowerCase());
+          }
           slotPool.push(dueAtMs);
           existingSlotsByTarget.set(target.id, slotPool);
 

@@ -654,3 +654,430 @@ export async function reconcilePublishedBufferPosts(): Promise<{
 
   return { checked, cleaned, errors };
 }
+
+// ---------------------------------------------------------------------------
+// Buffer Official Engagement / Comment Hub (Direct TikTok Comment Replies!)
+// ---------------------------------------------------------------------------
+export type CommentIntent =
+  | 'hot_lead'
+  | 'location_question'
+  | 'screening_question'
+  | 'details_question'
+  | 'other';
+
+export interface BufferCommentItem {
+  id: string;
+  channelId: string;
+  channelName: string;
+  postId: string | null;
+  text: string;
+  status: string;
+  authorUsername: string;
+  authorName: string;
+  publicUrl: string;
+  publishedAt: string | null;
+  repliedAt: string | null;
+  isOwnEngagement: boolean;
+  intent: CommentIntent;
+  detectedCity: string | null;
+  contactUrl: string;
+  suggestedReply: string;
+}
+
+export interface BufferCommentInboxResponse {
+  configured: boolean;
+  supportsDirectReply: boolean;
+  supportsPinning: boolean;
+  countsByChannel: Array<{ channelId: string; channelName: string; unrepliedCount: number; limit: number }>;
+  totalUnreplied: number;
+  comments: BufferCommentItem[];
+  cityDemand: Array<{ city: string; count: number }>;
+}
+
+const KNOWN_DEMAND_CITIES = [
+  'Oklahoma City',
+  'OKC',
+  'Dallas',
+  'Houston',
+  'San Antonio',
+  'Fort Worth',
+  'Austin',
+  'Charlotte',
+  'Raleigh',
+  'Atlanta',
+  'Savannah',
+  'Phoenix',
+  'Tulsa',
+  'Edmond',
+  'Norman',
+  'Kansas City',
+  'Cleveland',
+  'Columbus',
+  'Cincinnati',
+  'Knoxville',
+  'Nashville',
+  'Memphis',
+  'Louisville',
+  'Tampa',
+  'Orlando',
+  'Jacksonville',
+  'Las Vegas',
+  'St. Louis',
+  'Chicago',
+  'Detroit',
+  'Baltimore',
+  'Miami',
+];
+
+function channelNameToSrcSlug(channelName: string): string {
+  const n = channelName.toLowerCase();
+  if (n.includes('rentagain')) return 'rentagain';
+  if (n.includes('solutions') || n.includes('crs')) return 'crs';
+  if (n.includes('choiceproperties')) return 'choiceprop';
+  return n.replace(/[^a-z0-9]/g, '').slice(0, 16) || 'tiktok';
+}
+
+function detectCityMention(text: string): string | null {
+  const lower = text.toLowerCase();
+  for (const c of KNOWN_DEMAND_CITIES) {
+    const escaped = c.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`\\b${escaped}\\b`, 'i').test(lower)) {
+      return c === 'OKC' ? 'Oklahoma City' : c;
+    }
+  }
+  return null;
+}
+
+function classifyCommentIntent(text: string): CommentIntent {
+  const t = text.trim().toLowerCase();
+  if (/(evict|broken lease|credit|background|second chance|felon|denied|section 8|voucher|deposit)/i.test(t)) {
+    return 'screening_question';
+  }
+  if (/(where|located|location|what city|which city|address|area|neighborhood|okc|dallas|houston|cleveland|charlotte|tulsa|atlanta|phoenix)/i.test(t)) {
+    return 'location_question';
+  }
+  if (/(interested|want this|need this|sign me up|how do i apply|how to apply|i want|available\??|still open)/i.test(t)) {
+    return 'hot_lead';
+  }
+  if (/(info|detail|more info|price|how much|rent|bedroom|bath|room|sqft|down|move in|pet|dogs?|cats?)/i.test(t)) {
+    return 'details_question';
+  }
+  return 'other';
+}
+
+function buildCompliantSuggestedReply(input: {
+  intent: CommentIntent;
+  channelName: string;
+  detectedCity: string | null;
+  authorUsername: string;
+}): { contactUrl: string; suggestedReply: string } {
+  const src = channelNameToSrcSlug(input.channelName);
+  const cityParam = input.detectedCity ? `&city=${encodeURIComponent(input.detectedCity)}` : '';
+  const contactUrl = `https://choice-properties-site.pages.dev/chat?src=${src}${cityParam}`;
+  const area = input.detectedCity || 'your preferred area';
+
+  // Compliant: no literal phone digits, no banned marketing claims, clean /chat link (no prefilled SMS body)
+  switch (input.intent) {
+    case 'screening_question':
+      return {
+        contactUrl,
+        suggestedReply: `Different rental backgrounds are reviewed privately. Reach out directly at our profile link (${contactUrl}) with ${area}, bedrooms, and move-in timeframe so we can share current options.`,
+      };
+    case 'location_question':
+      return {
+        contactUrl,
+        suggestedReply: `We cover multiple cities including ${area}. Message us through the link in our profile (${contactUrl}) with your target neighborhood, bedroom count, and budget to check current openings.`,
+      };
+    case 'hot_lead':
+      return {
+        contactUrl,
+        suggestedReply: `Happy to share current availability in ${area}. Tap our profile link (${contactUrl}) and send your preferred city, bedrooms, and move-in date.`,
+      };
+    case 'details_question':
+      return {
+        contactUrl,
+        suggestedReply: `Sent you the easiest way to get full details — reach our team at ${contactUrl} with ${area}, bed count, and target budget so we can match open homes.`,
+      };
+    default:
+      return {
+        contactUrl,
+        suggestedReply: `Thanks for watching! If you're searching in ${area}, connect with us directly at ${contactUrl} with your city and bedroom needs.`,
+      };
+  }
+}
+
+export async function listBufferComments(options?: {
+  status?: 'unreplied' | 'replied' | 'dismissed' | 'all';
+  channelId?: string;
+  limit?: number;
+}): Promise<BufferCommentInboxResponse> {
+  const { apiKey } = await resolveBufferApiKey();
+  if (!apiKey) {
+    return {
+      configured: false,
+      supportsDirectReply: false,
+      supportsPinning: false,
+      countsByChannel: [],
+      totalUnreplied: 0,
+      comments: [],
+      cityDemand: [],
+    };
+  }
+
+  const statusInfo = await getBufferStatus();
+  if (!statusInfo.channels.length) {
+    return {
+      configured: true,
+      supportsDirectReply: false,
+      supportsPinning: false,
+      countsByChannel: [],
+      totalUnreplied: 0,
+      comments: [],
+      cityDemand: [],
+    };
+  }
+
+  const orgId = statusInfo.channels[0].organizationId;
+  const channelMap = new Map(statusInfo.channels.map((c) => [c.id, c.displayName || c.name]));
+  const allChannelIds = statusInfo.channels.map((c) => c.id);
+  const selectedChannelIds =
+    options?.channelId && options.channelId !== 'all' && channelMap.has(options.channelId)
+      ? [options.channelId]
+      : allChannelIds;
+  const first = Math.max(1, Math.min(50, Math.round(Number(options?.limit) || 35)));
+  const wantedStatus = options?.status && options.status !== 'all' ? options.status : null;
+
+  const countsQuery = `query Counts($orgId: OrganizationId!, $channelIds: [ChannelId!]!) {
+    engagementCountsByChannelIds(input: { organizationId: $orgId, channelIds: $channelIds, engagementType: comment }) {
+      counts {
+        channelId
+        count
+        limit
+      }
+    }
+  }`;
+
+  const filtersBlock = wantedStatus ? `, filters: { status: ${wantedStatus} }` : '';
+  const inboxQuery = `query Inbox($orgId: OrganizationId!, $channelIds: [ChannelId!]!, $first: Int!) {
+    engagementInboxByChannelIds(input: { organizationId: $orgId, channelIds: $channelIds, engagementType: comment${filtersBlock} }, first: $first) {
+      edges {
+        node {
+          id
+          channelId
+          text
+          status
+          author {
+            username
+            name
+          }
+          publicUrl
+          publishedAt
+          repliedAt
+          isOwnEngagement
+          ... on Comment {
+            postId
+          }
+        }
+      }
+    }
+  }`;
+
+  const [countsData, inboxData] = await Promise.all([
+    bufferGraphql<{
+      engagementCountsByChannelIds?: {
+        counts?: Array<{ channelId: string; count: number; limit: number }>;
+      };
+    }>(apiKey, countsQuery, { orgId, channelIds: allChannelIds }).catch(
+      (): {
+        engagementCountsByChannelIds?: {
+          counts?: Array<{ channelId: string; count: number; limit: number }>;
+        };
+      } => ({})
+    ),
+    bufferGraphql<{
+      engagementInboxByChannelIds?: {
+        edges?: Array<{
+          node: {
+            id: string;
+            channelId: string;
+            postId?: string | null;
+            text?: string;
+            status?: string;
+            author?: { username?: string; name?: string };
+            publicUrl?: string;
+            publishedAt?: string | null;
+            repliedAt?: string | null;
+            isOwnEngagement?: boolean;
+          };
+        }>;
+      };
+    }>(apiKey, inboxQuery, { orgId, channelIds: selectedChannelIds, first }),
+  ]);
+
+  const countsByChannel = (countsData?.engagementCountsByChannelIds?.counts || []).map((row) => ({
+    channelId: row.channelId,
+    channelName: channelMap.get(row.channelId) || row.channelId,
+    unrepliedCount: Number(row.count) || 0,
+    limit: Number(row.limit) || 99,
+  }));
+  const totalUnreplied = countsByChannel.reduce((sum, c) => sum + c.unrepliedCount, 0);
+
+  const demandMap = new Map<string, number>();
+  const comments: BufferCommentItem[] = (inboxData?.engagementInboxByChannelIds?.edges || [])
+    .map((e) => e.node)
+    .filter((n) => n && !n.isOwnEngagement)
+    .map((n) => {
+      const channelName = channelMap.get(n.channelId) || n.channelId;
+      const text = String(n.text || '');
+      const detectedCity = detectCityMention(text);
+      if (detectedCity) {
+        demandMap.set(detectedCity, (demandMap.get(detectedCity) || 0) + 1);
+      }
+      const intent = classifyCommentIntent(text);
+      const { contactUrl, suggestedReply } = buildCompliantSuggestedReply({
+        intent,
+        channelName,
+        detectedCity,
+        authorUsername: n.author?.username || '',
+      });
+      return {
+        id: n.id,
+        channelId: n.channelId,
+        channelName,
+        postId: n.postId || null,
+        text,
+        status: String(n.status || 'unreplied'),
+        authorUsername: n.author?.username || '',
+        authorName: n.author?.name || n.author?.username || 'Viewer',
+        publicUrl: n.publicUrl || '',
+        publishedAt: n.publishedAt || null,
+        repliedAt: n.repliedAt || null,
+        isOwnEngagement: Boolean(n.isOwnEngagement),
+        intent,
+        detectedCity,
+        contactUrl,
+        suggestedReply,
+      };
+    });
+
+  const cityDemand = Array.from(demandMap.entries())
+    .map(([city, count]) => ({ city, count }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 12);
+
+  return {
+    configured: true,
+    supportsDirectReply: true,
+    supportsPinning: false, // Buffer + TikTok Content API do not expose comment pinning
+    countsByChannel,
+    totalUnreplied,
+    comments,
+    cityDemand,
+  };
+}
+
+export async function replyToBufferComment(input: {
+  engagementId: string;
+  text: string;
+}): Promise<{ ok: boolean; engagementId: string; status: string; usageRemaining?: number | null }> {
+  const { apiKey } = await resolveBufferApiKey();
+  if (!apiKey) throw new Error('Buffer API key not configured.');
+  const engagementId = String(input.engagementId || '').trim();
+  const text = String(input.text || '').trim();
+  if (!engagementId) throw new Error('Missing comment engagementId.');
+  if (!text) throw new Error('Reply text cannot be empty.');
+  if (text.length > 500) throw new Error('TikTok comment reply must be 500 characters or fewer.');
+
+  const mutation = `mutation ReplyComment($input: ReplyToEngagementInput!) {
+    replyToEngagement(input: $input) {
+      __typename
+      ... on ReplyToEngagementSuccess {
+        engagement {
+          id
+          status
+          repliedAt
+        }
+      }
+      ... on LimitReachedError {
+        message
+      }
+      ... on VoidMutationError {
+        message
+      }
+    }
+  }`;
+
+  const data = await bufferGraphql<{
+    replyToEngagement?: {
+      __typename?: string;
+      engagement?: { id: string; status?: string };
+      message?: string;
+    };
+  }>(apiKey, mutation, {
+    input: {
+      engagementId,
+      engagementType: 'comment',
+      text,
+    },
+  });
+
+  if (data.replyToEngagement?.__typename !== 'ReplyToEngagementSuccess') {
+    throw new Error(
+      data.replyToEngagement?.message ||
+        `Buffer reply failed (${data.replyToEngagement?.__typename || 'unknown error'}).`
+    );
+  }
+  return {
+    ok: true,
+    engagementId: data.replyToEngagement.engagement?.id || engagementId,
+    status: data.replyToEngagement.engagement?.status || 'replied',
+  };
+}
+
+export async function dismissBufferComment(input: {
+  engagementId: string;
+  dismiss: boolean;
+}): Promise<{ ok: boolean; engagementId: string; status: string }> {
+  const { apiKey } = await resolveBufferApiKey();
+  if (!apiKey) throw new Error('Buffer API key not configured.');
+  const engagementId = String(input.engagementId || '').trim();
+  if (!engagementId) throw new Error('Missing comment engagementId.');
+
+  const mutation = input.dismiss
+    ? `mutation Dismiss($input: DismissEngagementInput!) {
+        dismissEngagement(input: $input) {
+          __typename
+          ... on DismissEngagementSuccess { engagement { id status } }
+          ... on VoidMutationError { message }
+        }
+      }`
+    : `mutation Undismiss($input: UndismissEngagementInput!) {
+        undismissEngagement(input: $input) {
+          __typename
+          ... on UndismissEngagementSuccess { engagement { id status } }
+          ... on VoidMutationError { message }
+        }
+      }`;
+
+  const data = await bufferGraphql<{
+    dismissEngagement?: { __typename?: string; engagement?: { id: string; status?: string }; message?: string };
+    undismissEngagement?: { __typename?: string; engagement?: { id: string; status?: string }; message?: string };
+  }>(apiKey, mutation, {
+    input: {
+      engagementId,
+      engagementType: 'comment',
+    },
+  });
+
+  const payload = input.dismiss ? data.dismissEngagement : data.undismissEngagement;
+  const expectedType = input.dismiss ? 'DismissEngagementSuccess' : 'UndismissEngagementSuccess';
+  if (payload?.__typename !== expectedType) {
+    throw new Error(payload?.message || 'Could not update comment status in Buffer.');
+  }
+  return {
+    ok: true,
+    engagementId: payload.engagement?.id || engagementId,
+    status: payload.engagement?.status || (input.dismiss ? 'dismissed' : 'unreplied'),
+  };
+}
+

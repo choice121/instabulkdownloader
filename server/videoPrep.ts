@@ -168,8 +168,14 @@ export async function preparePropertyVideoAsset(input: {
         : 0;
     const isOlderOrSoftSource =
       minSourceDim < 900 || (bitsPerPixelPerFrame > 0 && bitsPerPixelPerFrame < 0.06);
+    const isLowResSource = minSourceDim < 700;
     const isHdrSource =
       probe.colorTransfer === 'smpte2084' || probe.colorTransfer === 'arib-std-b67';
+    if (isLowResSource) {
+      guard.safetyReport.notes.push(
+        `Low-resolution source (${probe.width}x${probe.height}) — consider re-downloading via 1080p DASH.`
+      );
+    }
 
     const filterStages: string[] = [];
     let currentLabel = '[0:v]';
@@ -306,7 +312,16 @@ export async function preparePropertyVideoAsset(input: {
 
     const rawSelectedDur = clipDuration !== null ? clipDuration : Math.max(1.5, duration - startSec);
     const estOutputDur = Math.max(1.5, rawSelectedDur / speedFactor);
-    const maxRateK = targetFps >= 60 ? 12000 : 10000;
+    // Adaptive bitrate/CRF so crisp 1080p gets full HD detail (~16-26 MB)
+    // while soft/legacy fallback clips stay sharp around 8-18 MB instead of bloating to 44 MB.
+    const targetCrf = isLowResSource ? '22' : minSourceDim < 1000 ? '20' : '19';
+    const maxRateK = isLowResSource
+      ? 3600
+      : minSourceDim < 1000
+        ? 5800
+        : targetFps >= 60
+          ? 10500
+          : 8500;
     args.push(
       '-filter_complex',
       filterComplex,
@@ -319,7 +334,7 @@ export async function preparePropertyVideoAsset(input: {
       '-preset',
       'fast',
       '-crf',
-      '18',
+      targetCrf,
       '-profile:v',
       'high',
       '-level:v',
@@ -348,7 +363,7 @@ export async function preparePropertyVideoAsset(input: {
         '-map',
         '1:a:0',
         '-af',
-        `atrim=start=${selectedMusic.startOffsetSec.toFixed(2)}:duration=${estOutputDur.toFixed(2)},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.45,afade=t=out:st=${fadeOutStart.toFixed(2)}:d=${fadeOutDur.toFixed(2)},loudnorm=I=-14:TP=-1.5:LRA=10`,
+        `atrim=start=${selectedMusic.startOffsetSec.toFixed(2)}:duration=${estOutputDur.toFixed(2)},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.45,afade=t=out:st=${fadeOutStart.toFixed(2)}:d=${fadeOutDur.toFixed(2)},loudnorm=I=-14:TP=-1.8:LRA=10,aresample=48000,alimiter=limit=-1.6dB:attack=5:release=50:level=disabled`,
         '-c:a',
         'aac',
         '-b:a',
@@ -369,7 +384,7 @@ export async function preparePropertyVideoAsset(input: {
         '-map',
         '0:a?',
         '-af',
-        `aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,asetrate=${shiftedRate},aresample=48000,atempo=${tempoAdjust.toFixed(4)},loudnorm=I=-14:TP=-1.5:LRA=11`,
+        `aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,asetrate=${shiftedRate},aresample=48000,atempo=${tempoAdjust.toFixed(4)},loudnorm=I=-14:TP=-1.8:LRA=11,aresample=48000,alimiter=limit=-1.6dB:attack=5:release=50:level=disabled`,
         '-c:a',
         'aac',
         '-b:a',
@@ -385,7 +400,7 @@ export async function preparePropertyVideoAsset(input: {
         '-map',
         '0:a?',
         '-af',
-        `${audioTempo}loudnorm=I=-14:TP=-1.5:LRA=11`,
+        `${audioTempo}loudnorm=I=-14:TP=-1.8:LRA=11,aresample=48000,alimiter=limit=-1.6dB:attack=5:release=50:level=disabled`,
         '-c:a',
         'aac',
         '-b:a',

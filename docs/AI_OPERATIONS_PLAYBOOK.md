@@ -11,7 +11,7 @@ This manual trains **any AI coding agent or operator** to run, maintain, edit, p
 - **Backend:** Express (`server.ts`, port `3000`, `"dev": "tsx server.ts"`, `"start": "tsx server.ts"`)
 - **Media Engine:** System `/usr/bin/ffmpeg` + `/usr/bin/ffprobe` (preferred!) with `ffmpeg-static`/`ffprobe-static` fallback; bundled `assets/fonts/Poppins-ExtraBold.ttf` & `Poppins-Bold.ttf` (OFL 1.1) + 12 CC0-1.0 instrumental tracks in `assets/music/`
 - **Database & Private Media Vault:** Supabase isolated **`mba`** PostgreSQL schema + private bucket **`mba-cloud-vault`** (`public: false`)
-- **AI Safety Scan (optional):** `@google/genai` (`gemini-helium` via `ai.interactions.create`) when `GEMINI_API_KEY` is present; safely skips to deterministic FFmpeg checks when absent.
+- **Safety Scan:** Deterministic FFmpeg checks (`blackdetect`, `freezedetect`, scene detection, speech-band `silencedetect`) + realtor caption signatures; zero external AI API key required.
 
 ### Supabase `mba` Schema Tables (Never touch `public` or `auth`)
 | Table | Purpose |
@@ -40,7 +40,7 @@ This manual trains **any AI coding agent or operator** to run, maintain, edit, p
 | :--- | :--- |
 | `server.ts` | Express API routes, boot-time `autoBootstrapCloudEnv()`, `startVaultScheduleDispatcher()` |
 | `server/postComposer.ts` | Approved markets & geo-pods, `parsePropertySpecsFromCaption()`, `defaultPriceForMarket()`, `roundToMeaningfulRent()`, `selectRotatedHashtags()`, `validatePropertyPostPlan()`, `generatePropertyPostPlan()`, `rebuildPlanText()`, `computeNextSpacedSlot()` |
-| `server/videoGuard.ts` | Hands-off safety shield: outro card `blackdetect`/`freezedetect`, opening burned-text/realtor regex, Gemini Vision 4-frame audit, speech cadence mute guard, post-render tail check |
+| `server/videoGuard.ts` | Hands-off safety shield: outro card `blackdetect`/`freezedetect`, opening burned-text/realtor signature regex, speech cadence mute guard, post-render tail check |
 | `server/videoPrep.ts` | Adaptive high-quality `1080×1920` FFmpeg renderer (`useRaw: true`), Lanczos scaling, old-vs-new restoration, boxless pure white outlined Poppins overlays, BT.709 tags, `library_music` CC0-1.0 mixer (`48 kHz 192k` AAC), 45 MB Supabase fallback |
 | `server/musicLibrary.ts` | Rotates 12 bundled CC0-1.0 instrumental tracks (`assets/music/manifest.json`) by post intent (`daytime` / `evening`) with deterministic start offsets |
 | `server/mediaAnalyzer.ts` | Resolves `FFMPEG_BIN`, `FFPROBE_BIN`, `OVERLAY_FONT_PRIMARY_FILE`/`OVERLAY_FONT_SECONDARY_FILE`, detailed ffprobe & signalstats |
@@ -162,14 +162,14 @@ Every clip goes through `preparePropertyVideoAsset()` (`server/videoPrep.ts`) **
 
 ### Handling NEWEST Clips (Realtor Outro Cards, Burned Text & Voiceovers)
 `inspectSourceVideoForSafety()` (`server/videoGuard.ts`) automatically runs:
-1. **Trailing Realtor Outro Auto-Trim:** scans the tail window with `blackdetect` (top 24% black canvas typical of DRE business cards) + `freezedetect` + optional Gemini Vision 4-frame check (`hasOutroBusinessCard`) and hard-cuts before the outro begins.
-2. **Opening Burned-Text Shield:** checks Vision (`hasOpeningBurnedLocationOrPhone`) + caption signatures (`02362184`, `559-917-0085`, `downtown realty`, `listing courtesy`, `erik vazquez`, `dre #`, Central Valley cities: `fresno`, `visalia`, `clovis`, `sanger`, `reedley`, `madera`, `tulare`, `hanford`, `bakersfield`, `modesto`, `stockton`, `merced`, `turlock`, `central valley`). Either cleanly cuts at the first interior scene transition (`1.8–5.0s`) or arms an opaque frosted lower-third shield (`drawbox=x=70:y=1385:w=940:h=345:color=black@0.88:enable='lt(t,6.5)'`).
-3. **Speech Narration Mute Guard:** if realtor signatures/opening stamped text exist on an audio clip, bandpass `280–3000 Hz` `silencedetect` detects voiceover cadence (`>= 4` pauses) and auto-mutes narration so California "for sale" audio never plays.
-4. **Quarantine Gate:** blocks upload if persistent mid-video branding is detected, clip is a non-tour talking-head/slide, or remaining clean walkthrough is `< 11.5s`.
+1. **Trailing Realtor Outro Auto-Trim:** scans the tail window with `blackdetect` (top 24% black canvas typical of DRE business cards) + `freezedetect` and hard-cuts before the outro begins.
+2. **Opening Burned-Text Shield:** checks explicit realtor caption signatures (`02362184`, `559-917-0085`, `downtown realty`, `listing courtesy`, `erik vazquez`, `dre #`). Either cleanly cuts at the first interior scene transition (`1.8–5.0s`) or arms an opaque frosted lower-third shield (`drawbox=x=70:y=1385:w=940:h=345:color=black@0.88:enable='lt(t,6.5)'`) ONLY when a realtor signature is detected (never blindly on city keywords alone).
+3. **Speech Narration Mute Guard:** if realtor signatures exist on an audio clip, bandpass `280–3000 Hz` `silencedetect` detects voiceover cadence (`>= 4` pauses) and auto-mutes narration so California "for sale" audio never plays.
+4. **Quarantine Gate:** blocks upload if remaining clean walkthrough is `< 11.5s`.
 5. **Post-Render Tail Audit (`verifyPreparedVideoSafety`):** re-scans the final `1.8s` of the rendered MP4 for black/frozen frames and blocks upload if anything slipped through (`< 11s` also blocked).
 
 ### Handling OLDEST Clips (Clean Shorter Tours & Lower Resolution)
-- If an old clip has **no** outro card, **no** realtor/Central Valley caption signature, and **no** Vision warning:
+- If an old clip has **no** outro card and **no** explicit realtor caption signature:
   - `openingTextRisk` stays `false` → **NO** black shield box and **NO** unnecessary intro cut!
   - Only gentle originality head/tail trim (`0.35–1.05s` head, `0.25–0.55s` tail when long enough) runs so the full clean walkthrough shines.
 - If an old clip **is** lower-resolution (`min(width, height) < 900`) or heavily compressed (`bpp < 0.06`):
